@@ -216,8 +216,13 @@ func TestRunCancelApprovalAtomicityAndRaces(t *testing.T) {
 
 		now := time.Now().UTC()
 		cancelled, err := runs.CancelRunAndDenyPendingApprovals(ctx, user.ID, runID, now)
-		if err != nil || cancelled.Status != biz.RunCancelled || cancelled.FinishedAt == nil {
+		if err != nil || cancelled.Status != biz.RunCancelled || cancelled.FinishedAt == nil ||
+			cancelled.LeaseOwner != "" || cancelled.LeaseExpiresAt != nil {
 			t.Fatalf("Cancel retry = %#v, %v", cancelled, err)
+		}
+		cancelEvents, err := runs.ListEventsByTypes(ctx, user.ID, runID, 0, 20, []string{"run.cancelled"})
+		if err != nil || len(cancelEvents) != 1 || cancelEvents[0].Payload["reason"] != "user_cancelled" {
+			t.Fatalf("Cancel events = %#v, %v", cancelEvents, err)
 		}
 		denied, err := approvals.GetApproval(ctx, user.ID, pending.ID)
 		if err != nil || denied.Status != biz.ApprovalDenied || denied.DecidedBy == nil || *denied.DecidedBy != user.ID ||

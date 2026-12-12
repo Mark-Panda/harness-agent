@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -155,13 +157,18 @@ func ParseZip(data []byte, fallbackName string) (*Package, error) {
 
 	raw := make([]rawFile, 0, len(reader.File))
 	seen := make(map[string]struct{}, len(reader.File))
+	var bufferedTotal int64
 	for _, entry := range reader.File {
 		if entry.FileInfo().IsDir() {
 			continue
 		}
-		// 符号链接会绕过路径白名单，直接拒绝。
-		if entry.Mode()&0o170000 == 0o120000 {
+		// 符号链接与非常规文件会绕过路径白名单，直接拒绝。
+		mode := entry.Mode()
+		if mode&fs.ModeSymlink != 0 {
 			return nil, fmt.Errorf("%w: symbolic link is not allowed: %s", ErrInvalidPackage, entry.Name)
+		}
+		if mode&fs.ModeType != 0 {
+			return nil, fmt.Errorf("%w: non-regular file is not allowed: %s", ErrInvalidPackage, entry.Name)
 		}
 		cleaned, err := normalizePath(entry.Name)
 		if err != nil {
@@ -174,12 +181,17 @@ func ParseZip(data []byte, fallbackName string) (*Package, error) {
 		if len(raw) >= MaxFiles {
 			return nil, fmt.Errorf("%w: file count exceeds %d", ErrInvalidPackage, MaxFiles)
 		}
-		// 以流式读取并限制单文件大小，避免解压炸弹。
+		// 以流式读取并同时受单文件上限与总解压上限约束，避免先缓冲 200 MiB 再校验总大小。
+		remaining := MaxTotalBytes - bufferedTotal
+		readCap := int64(MaxFileBytes)
+		if remaining < readCap {
+			readCap = remaining
+		}
 		opened, err := entry.Open()
 		if err != nil {
 			return nil, fmt.Errorf("%w: open %s: %v", ErrInvalidPackage, cleaned, err)
 		}
-		content, err := io.ReadAll(io.LimitReader(opened, MaxFileBytes+1))
+		content, err := io.ReadAll(io.LimitReader(opened, readCap+1))
 		closeErr := opened.Close()
 		if err != nil {
 			return nil, fmt.Errorf("%w: read %s: %v", ErrInvalidPackage, cleaned, err)
@@ -189,6 +201,10 @@ func ParseZip(data []byte, fallbackName string) (*Package, error) {
 		}
 		if len(content) > MaxFileBytes {
 			return nil, fmt.Errorf("%w: file %s exceeds %d bytes", ErrInvalidPackage, cleaned, MaxFileBytes)
+		}
+		bufferedTotal += int64(len(content))
+		if bufferedTotal > MaxTotalBytes {
+			return nil, fmt.Errorf("%w: package exceeds %d bytes", ErrInvalidPackage, MaxTotalBytes)
 		}
 		raw = append(raw, rawFile{name: cleaned, content: content})
 	}
@@ -243,10 +259,10 @@ func ParseZip(data []byte, fallbackName string) (*Package, error) {
 		description = firstParagraph(body)
 	}
 	if len(description) > MaxDescriptionLength {
-		description = description[:MaxDescriptionLength]
+		description = truncateUTF8Bytes(description, MaxDescriptionLength)
 	}
 	if len(body) > MaxPromptBytes {
-		body = body[:MaxPromptBytes]
+		body = truncateUTF8Bytes(body, MaxPromptBytes)
 	}
 	if strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("%w: SKILL.md body is required", ErrInvalidPackage)
@@ -285,10 +301,10 @@ func ParseMarkdown(content []byte, fallbackName string) (*Package, error) {
 		description = firstParagraph(body)
 	}
 	if len(description) > MaxDescriptionLength {
-		description = description[:MaxDescriptionLength]
+		description = truncateUTF8Bytes(description, MaxDescriptionLength)
 	}
 	if len(body) > MaxPromptBytes {
-		body = body[:MaxPromptBytes]
+		body = truncateUTF8Bytes(body, MaxPromptBytes)
 	}
 	if strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("%w: SKILL.md body is required", ErrInvalidPackage)
@@ -372,13 +388,14 @@ type frontmatter struct {
 // parseFrontmatter 解析以 --- 包裹的 YAML frontmatter，并返回正文。
 func parseFrontmatter(content []byte) (frontmatter, string, error) {
 	text := strings.TrimPrefix(string(content), "\uFEFF")
-	if !strings.HasPrefix(text, "---") {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
 		return frontmatter{}, text, nil
 	}
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	end := -1
 	for index := 1; index < len(lines); index++ {
-		if strings.TrimSpace(lines[index]) == "---" {
+		// 仅识别顶格 --- 作为结束分隔符，避免 YAML 多行块内缩进的 --- 提前截断 frontmatter。
+		if strings.TrimRight(lines[index], " \t") == "---" {
 			end = index
 			break
 		}
@@ -391,6 +408,18 @@ func parseFrontmatter(content []byte) (frontmatter, string, error) {
 		return frontmatter{}, "", fmt.Errorf("%w: invalid frontmatter: %v", ErrInvalidPackage, err)
 	}
 	return meta, strings.Join(lines[end+1:], "\n"), nil
+}
+
+// truncateUTF8Bytes 在不超过 maxBytes 字节的前提下沿 UTF-8 字符边界安全截断，避免入库产生非法字节序列。
+func truncateUTF8Bytes(value string, maxBytes int) string {
+	if maxBytes <= 0 || len(value) <= maxBytes {
+		return value
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
 }
 
 // firstParagraph 从正文提取首个非标题段落，作为缺失 description 时的兜底。

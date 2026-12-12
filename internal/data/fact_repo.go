@@ -197,8 +197,16 @@ func (r *FactRepository) saveFact(ctx context.Context, fact biz.MemoryFact, expe
 			Select("COALESCE(MAX(version), 0)").Scan(&latest).Error; err != nil {
 			return err
 		}
-		// 期望版本必须仍是最大版本，防止并发任务用旧版本覆盖新事实。
-		if latest != expectedVersion {
+		if expectedVersion == 0 {
+			// 调用方期望当前无生效事实：若并发已写入生效事实则冲突；
+			// 若仅有历史软删记录（valid_to IS NOT NULL），则沿用 latest+1 继续递增版本号，
+			// 允许已删除的 fact_key 再次被写入或提炼。
+			if lockErr == nil {
+				return nil
+			}
+			record.Version = latest + 1
+		} else if lockErr != nil || active.Version != expectedVersion || latest != expectedVersion {
+			// 期望版本必须仍是生效且最大版本，防止并发任务用旧版本覆盖新事实。
 			return nil
 		}
 		if lockErr == nil {

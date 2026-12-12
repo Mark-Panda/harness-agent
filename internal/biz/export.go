@@ -329,14 +329,15 @@ func (s *ExportService) allMessages(ctx context.Context, userID, sessionID uuid.
 		if err != nil {
 			return nil, err
 		}
-		// 仓储按时间倒序返回，导出需要正序。
-		for index := len(page.Items) - 1; index >= 0; index-- {
-			messages = append(messages, page.Items[index])
-		}
-		if page.NextCursor == "" {
+		messages = append(messages, page.Items...)
+		if page.NextCursor == "" || page.NextCursor == cursor {
 			break
 		}
 		cursor = page.NextCursor
+	}
+	// 仓储按时间倒序分页返回：全部收集后再整体反转，保证跨页（>100 条）消息严格按时间正序输出。
+	for left, right := 0, len(messages)-1; left < right; left, right = left+1, right-1 {
+		messages[left], messages[right] = messages[right], messages[left]
 	}
 	return messages, nil
 }

@@ -134,8 +134,8 @@ agent:
     per_user_concurrency: 2
     # 单供应商模型调用并发上限。
     per_provider_concurrency: 20
-    # 并发槽位租约，超时后自动回收崩溃实例占用的槽位。
-    concurrency_lease: 6m
+    # 并发槽位租约，超时后自动回收崩溃实例占用的槽位；运行期间会自动续租。
+    concurrency_lease: 16m
   # 标准技能包脚本执行护栏。
   skills:
     # 是否允许在本机进程执行标准技能包内的脚本；仅开发环境允许开启。
@@ -195,8 +195,8 @@ agent:
     token: ${SANDBOX_TOKEN}
     # 是否允许明文 HTTP 连接 Sandbox Runner，仅限内网调试。
     allow_insecure: ${SANDBOX_ALLOW_INSECURE}
-    # 单次 Sandbox 调用超时；不得小于内置工具的 timeout，否则工具超时会被截断。
-    timeout: 30s
+    # 单次 Sandbox 调用超时；不得小于内置工具与默认 MCP 超时，否则工具超时会被截断。
+    timeout: 60s
     # Sandbox 响应允许的最大字节数。
     max_response_bytes: 1048576
   # 用户、Agent 与供应商的每日预算上限；填 0 表示该维度不限制。

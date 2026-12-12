@@ -173,6 +173,26 @@ func TestToolApprovalRepositoryLifecycle(t *testing.T) {
 	if err := adminDB.Raw("SELECT COUNT(*) FROM tool_approvals WHERE run_id = ?", runID).Scan(&rowCount).Error; err != nil || rowCount != 1 {
 		t.Fatalf("approval rows = %d, %v", rowCount, err)
 	}
+	t.Run("persist business error result_json on ApprovalFailed", func(t *testing.T) {
+		bizApproval, err := approvals.CreateApproval(ctx, biz.ToolApproval{
+			RunID: runID, UserID: userA.ID, ToolCallID: "biz-err-call", ToolName: "mcp_admin_delete",
+			Arguments: json.RawMessage(`{"id":"missing"}`), RiskLevel: "high", IdempotencyKey: "biz-err-idem",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := approvals.DecideApproval(ctx, userA.ID, runID, bizApproval.ID, biz.ApprovalDecisionApprove, userA.ID, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := approvals.ClaimApprovalExecution(ctx, userA.ID, runID, bizApproval.ID, fence, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		failed, err := approvals.FinishApprovalExecution(ctx, userA.ID, bizApproval.ID, biz.ApprovalFailed,
+			json.RawMessage(`{"error":"record_not_found","id":"missing"}`), "tool_business_error", "record not found", time.Now().UTC())
+		if err != nil || failed.Status != biz.ApprovalFailed || !strings.Contains(string(failed.ResultJSON), "record_not_found") {
+			t.Fatalf("FinishApprovalExecution(ApprovalFailed) = %#v, %v", failed, err)
+		}
+	})
 	t.Run("persist and deduplicate only the same MCP target", func(t *testing.T) {
 		target := mcp.ToolIdentity{ServerID: uuid.New(), OriginalName: "delete", EndpointFingerprint: strings.Repeat("a", 64)}
 		request := biz.ToolApproval{

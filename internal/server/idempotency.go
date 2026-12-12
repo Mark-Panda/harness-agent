@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Mark-Panda/harness-agent/internal/biz"
@@ -17,8 +18,8 @@ import (
 // idempotencyKeyHeader 是客户端提供幂等键的请求头。
 const idempotencyKeyHeader = "Idempotency-Key"
 
-// maxIdempotentBodyBytes 限制参与指纹计算的请求体大小，与写接口上限保持一致。
-const maxIdempotentBodyBytes = 4*1024*1024 + 64*1024
+// maxIdempotentBodyBytes 限制参与指纹计算的请求体大小，覆盖 12 MiB 技能包上传及 multipart 开销。
+const maxIdempotentBodyBytes = 13 * 1024 * 1024
 
 // idempotencyStoreTimeout 限制完成落库的等待时间，避免连接异常时长期占用请求。
 const idempotencyStoreTimeout = 5 * time.Second
@@ -26,7 +27,7 @@ const idempotencyStoreTimeout = 5 * time.Second
 // withIdempotency 包装写接口：按 Idempotency-Key 做指纹校验、并发生效与结果回放。
 func withIdempotency(service *biz.IdempotencyService, resourceType string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get(idempotencyKeyHeader)
+		key := strings.TrimSpace(r.Header.Get(idempotencyKeyHeader))
 		if service == nil || key == "" {
 			next(w, r)
 			return
@@ -51,8 +52,12 @@ func withIdempotency(service *biz.IdempotencyService, resourceType string, next 
 			return
 		}
 		if outcome.Replay {
-			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Idempotency-Replayed", "true")
+			if outcome.Status == http.StatusNoContent || len(outcome.Body) == 0 {
+				w.WriteHeader(outcome.Status)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(outcome.Status)
 			_, _ = w.Write(outcome.Body)
 			return

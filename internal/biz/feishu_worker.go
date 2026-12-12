@@ -253,6 +253,9 @@ func (w *FeishuEventWorker) loop(ctx context.Context) {
 
 // ProcessOne 认领并处理至多一个飞书事件任务。
 func (w *FeishuEventWorker) ProcessOne(ctx context.Context) (bool, error) {
+	if IsDraining() {
+		return false, nil
+	}
 	job, claimed, err := w.jobs.Claim(ctx, w.config.WorkerID, FeishuEventJobType, w.config.Lease, w.clock())
 	if err != nil {
 		return false, err
@@ -547,9 +550,14 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 	if err != nil {
 		return "", err
 	}
+	idempotencyKey := "feishu:" + messageEvent.MessageID
+	if record.AppID != "" {
+		// 按飞书应用维度区分幂等键，避免同一用户的多个机器人在同群同时被 @ 时互相冲突丢回复。
+		idempotencyKey = "feishu:" + record.AppID + ":" + messageEvent.MessageID
+	}
 	run, err := w.runs.Create(ctx, principal, CreateRunInput{
 		SessionID: session.ID, AgentID: routeAgentID, AgentVersion: routeAgentVersion,
-		Mode: routeMode, IdempotencyKey: "feishu:" + messageEvent.MessageID,
+		Mode: routeMode, IdempotencyKey: idempotencyKey,
 		TriggerMessageID: &stored.ID,
 	})
 	if err != nil {

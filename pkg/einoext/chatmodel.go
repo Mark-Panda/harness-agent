@@ -14,6 +14,10 @@ import (
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // usageState 在 WithTools 产生的副本之间共享调用用量。
@@ -29,13 +33,15 @@ type usageState struct {
 // ChatModel 把现有模型路由适配为 Eino ToolCallingChatModel。
 // 路由层继续负责候选切换、重试、熔断、Attempt 持久化与预算。
 type ChatModel struct {
-	router    *model.Router
-	specs     []react.ToolSpec
-	emitter   Emitter
-	state     *usageState
-	maxCalls  int
-	maxTokens int
-	maxCost   float64
+	router        *model.Router
+	specs         []react.ToolSpec
+	emitter       Emitter
+	state         *usageState
+	maxCalls      int
+	maxTokens     int
+	maxCost       float64
+	contextBudget int
+	trim          func([]react.Message, int) []react.Message
 }
 
 // NewChatModel 构造 Eino 模型适配器；maxCalls、maxTokens、maxCost 为零时对应限制关闭。
@@ -44,6 +50,34 @@ func NewChatModel(router *model.Router, emitter Emitter, maxCalls, maxTokens int
 		router: router, emitter: emitter, state: &usageState{},
 		maxCalls: maxCalls, maxTokens: maxTokens, maxCost: maxCost,
 	}
+}
+
+// SeedUsage 注入审批恢复或崩溃恢复前已落库的步数、Token 与费用累计值。
+func (m *ChatModel) SeedUsage(calls, inputTokens, outputTokens int, cost float64) {
+	if m == nil || m.state == nil {
+		return
+	}
+	if calls > 0 {
+		m.state.calls.Add(int64(calls))
+	}
+	if inputTokens > 0 {
+		m.state.inputTokens.Add(int64(inputTokens))
+	}
+	if outputTokens > 0 {
+		m.state.outputTokens.Add(int64(outputTokens))
+	}
+	if cost > 0 {
+		addCost(m.state, cost)
+	}
+}
+
+// SetContextTrim 注入上下文预算裁剪器，供续写与收尾调用在追加指令前控制 Prompt 大小。
+func (m *ChatModel) SetContextTrim(budget int, trim func([]react.Message, int) []react.Message) {
+	if m == nil {
+		return
+	}
+	m.contextBudget = budget
+	m.trim = trim
 }
 
 // WithTools 返回绑定工具定义的不可变副本，符合 Eino 并发安全约定。
@@ -59,6 +93,7 @@ func (m *ChatModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingCh
 	return &ChatModel{
 		router: m.router, specs: specs, emitter: m.emitter, state: m.state,
 		maxCalls: m.maxCalls, maxTokens: m.maxTokens, maxCost: m.maxCost,
+		contextBudget: m.contextBudget, trim: m.trim,
 	}, nil
 }
 
@@ -95,35 +130,46 @@ func (s *streamSender) Err() error {
 
 // Generate 执行一次非流式模型调用并记录 Attempt 用量与消息事件。
 func (m *ChatModel) Generate(ctx context.Context, input []*schema.Message, _ ...einomodel.Option) (*schema.Message, error) {
+	// 发起新一轮模型调用前若累计预算已耗尽（如恢复后历史用量已超限），立即拒绝。
+	if budgetErr := m.budgetExceededError(); budgetErr != nil {
+		return nil, budgetErr
+	}
 	if m.stepLimitReached() {
 		return m.summarize(ctx, input)
 	}
 	step := m.beginStep(ctx)
-	completion, err := m.router.Complete(ctx, ToReactMessages(input), m.specs)
+	callCtx, llmSpan := startLLMSpan(ctx, step, false)
+	defer llmSpan.End()
+	completion, err := m.router.Complete(callCtx, ToReactMessages(input), m.specs)
 	// 每次实际模型调用都立即计入用量，错误与截断路径也不会漏记 Token。
 	m.recordUsage(completion)
 	if err != nil {
+		finishLLMSpan(llmSpan, completion, err)
 		m.finishStep(ctx, step, completion, err)
 		return nil, err
 	}
 	if reasonErr := completionResponseError(completion); reasonErr != nil {
+		finishLLMSpan(llmSpan, completion, reasonErr)
 		m.finishStep(ctx, step, completion, reasonErr)
 		return nil, reasonErr
 	}
 	// 输出被长度截断时先请求一次续写，避免把半截答案直接返回用户。
 	if isLengthFinish(completion) && len(completion.ToolCalls) == 0 {
-		completion, err = m.continueCompletion(ctx, ToReactMessages(input), completion)
+		completion, err = m.continueCompletion(callCtx, ToReactMessages(input), completion)
 		if err != nil {
+			finishLLMSpan(llmSpan, completion, err)
 			m.finishStep(ctx, step, completion, err)
 			return nil, err
 		}
 		if emptyErr := completionResponseError(completion); emptyErr != nil {
+			finishLLMSpan(llmSpan, completion, emptyErr)
 			m.finishStep(ctx, step, completion, emptyErr)
 			return nil, emptyErr
 		}
 	}
 	// 步骤完成事件在续写合并后发出，Token 口径包含两次真实调用。
 	normalizeToolCallIDs(&completion)
+	finishLLMSpan(llmSpan, completion, nil)
 	m.finishStep(ctx, step, completion, nil)
 	m.setLastContent(completion.Content)
 	if budgetErr := m.emitAssistant(ctx, completion); budgetErr != nil {
@@ -135,6 +181,10 @@ func (m *ChatModel) Generate(ctx context.Context, input []*schema.Message, _ ...
 // Stream 执行一次流式模型调用；文本增量通过 StreamReader 交给 Eino，
 // 完整助手消息在流结束后以 message.created 事件持久化。
 func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, _ ...einomodel.Option) (*schema.StreamReader[*schema.Message], error) {
+	// 发起新一轮模型调用前若累计预算已耗尽（如恢复后历史用量已超限），立即拒绝。
+	if budgetErr := m.budgetExceededError(); budgetErr != nil {
+		return nil, budgetErr
+	}
 	if m.stepLimitReached() {
 		return m.summarizeStream(ctx, input), nil
 	}
@@ -142,9 +192,11 @@ func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, _ ...ei
 	reader, writer := schema.Pipe[*schema.Message](16)
 	go func() {
 		defer writer.Close()
+		callCtx, llmSpan := startLLMSpan(ctx, step, false)
+		defer llmSpan.End()
 		sender := &streamSender{writer: writer}
 		messages := ToReactMessages(input)
-		completion, err := m.router.CompleteStream(ctx, messages, m.specs, func(delta string) {
+		completion, err := m.router.CompleteStream(callCtx, messages, m.specs, func(delta string) {
 			if delta == "" {
 				return
 			}
@@ -158,26 +210,30 @@ func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, _ ...ei
 		})
 		m.recordUsage(completion)
 		if err != nil {
+			finishLLMSpan(llmSpan, completion, err)
 			m.finishStep(ctx, step, completion, err)
 			sender.send(nil, err)
 			return
 		}
 		// 内容审核、工具调用截断与空回答必须在执行工具前终止，避免产生非预期副作用。
 		if reasonErr := completionResponseError(completion); reasonErr != nil {
+			finishLLMSpan(llmSpan, completion, reasonErr)
 			m.finishStep(ctx, step, completion, reasonErr)
 			sender.send(nil, reasonErr)
 			return
 		}
 		// 输出被长度截断时续写一次，把两段文本合并成同一条助手消息。
 		if isLengthFinish(completion) && len(completion.ToolCalls) == 0 {
-			continued, contErr := m.continueStream(ctx, messages, step, completion, sender)
+			continued, contErr := m.continueStream(callCtx, messages, step, completion, sender)
 			if contErr != nil {
+				finishLLMSpan(llmSpan, continued, contErr)
 				m.finishStep(ctx, step, continued, contErr)
 				sender.send(nil, contErr)
 				return
 			}
 			completion = continued
 			if emptyErr := completionResponseError(completion); emptyErr != nil {
+				finishLLMSpan(llmSpan, completion, emptyErr)
 				m.finishStep(ctx, step, completion, emptyErr)
 				sender.send(nil, emptyErr)
 				return
@@ -185,6 +241,7 @@ func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, _ ...ei
 		}
 		// 步骤事件在续写合并后发出，Token 口径与真实调用一致。
 		normalizeToolCallIDs(&completion)
+		finishLLMSpan(llmSpan, completion, nil)
 		m.finishStep(ctx, step, completion, nil)
 		// 预算耗尽必须在发送工具调用帧之前终止，避免 Eino 继续执行工具产生副作用。
 		m.setLastContent(completion.Content)
@@ -225,23 +282,34 @@ func (m *ChatModel) stepLimitReached() bool {
 }
 
 // summarize 在步数耗尽后执行一次不带工具的收尾调用，返回最终结论文本。
-func (m *ChatModel) summarize(ctx context.Context, input []*schema.Message) (*schema.Message, error) {
-	step := m.beginFinalStep(ctx)
-	completion, err := m.router.Complete(ctx, m.summaryMessages(input), nil)
-	m.recordUsage(completion)
-	m.finishStep(ctx, step, completion, err)
+func summaryValidationError(completion react.Completion, err error) error {
 	if err != nil {
-		return nil, fmt.Errorf("%w: final summary failed: %w", react.ErrStepLimit, err)
+		return fmt.Errorf("%w: final summary failed: %w", react.ErrStepLimit, err)
 	}
 	// 收尾答案被截断、审核拦截或为空时不能当作有效结论返回。
 	if reasonErr := completionResponseError(completion); reasonErr != nil {
-		return nil, reasonErr
+		return reasonErr
 	}
 	if len(completion.ToolCalls) > 0 {
-		return nil, fmt.Errorf("%w: final summary returned tool calls", react.ErrIncompleteToolCall)
+		return fmt.Errorf("%w: final summary returned tool calls", react.ErrIncompleteToolCall)
 	}
 	if isLengthFinish(completion) {
-		return nil, fmt.Errorf("%w: final summary truncated", react.ErrStepLimit)
+		return fmt.Errorf("%w: final summary truncated", react.ErrStepLimit)
+	}
+	return nil
+}
+
+func (m *ChatModel) summarize(ctx context.Context, input []*schema.Message) (*schema.Message, error) {
+	step := m.beginFinalStep(ctx)
+	callCtx, llmSpan := startLLMSpan(ctx, step, true)
+	defer llmSpan.End()
+	completion, err := m.router.Complete(callCtx, m.summaryMessages(input), nil)
+	m.recordUsage(completion)
+	finalErr := summaryValidationError(completion, err)
+	finishLLMSpan(llmSpan, completion, finalErr)
+	m.finishStep(ctx, step, completion, finalErr)
+	if finalErr != nil {
+		return nil, finalErr
 	}
 	m.setLastContent(completion.Content)
 	if budgetErr := m.emitAssistant(ctx, completion); budgetErr != nil {
@@ -257,7 +325,9 @@ func (m *ChatModel) summarizeStream(ctx context.Context, input []*schema.Message
 		defer writer.Close()
 		sender := &streamSender{writer: writer}
 		step := m.beginFinalStep(ctx)
-		completion, err := m.router.CompleteStream(ctx, m.summaryMessages(input), nil, func(delta string) {
+		callCtx, llmSpan := startLLMSpan(ctx, step, true)
+		defer llmSpan.End()
+		completion, err := m.router.CompleteStream(callCtx, m.summaryMessages(input), nil, func(delta string) {
 			if delta == "" {
 				return
 			}
@@ -269,21 +339,11 @@ func (m *ChatModel) summarizeStream(ctx context.Context, input []*schema.Message
 			}
 		})
 		m.recordUsage(completion)
-		m.finishStep(ctx, step, completion, err)
-		if err != nil {
-			sender.send(nil, fmt.Errorf("%w: final summary failed: %w", react.ErrStepLimit, err))
-			return
-		}
-		if reasonErr := completionResponseError(completion); reasonErr != nil {
-			sender.send(nil, reasonErr)
-			return
-		}
-		if len(completion.ToolCalls) > 0 {
-			sender.send(nil, fmt.Errorf("%w: final summary returned tool calls", react.ErrIncompleteToolCall))
-			return
-		}
-		if isLengthFinish(completion) {
-			sender.send(nil, fmt.Errorf("%w: final summary truncated", react.ErrStepLimit))
+		finalErr := summaryValidationError(completion, err)
+		finishLLMSpan(llmSpan, completion, finalErr)
+		m.finishStep(ctx, step, completion, finalErr)
+		if finalErr != nil {
+			sender.send(nil, finalErr)
 			return
 		}
 		m.setLastContent(completion.Content)
@@ -301,7 +361,9 @@ func (m *ChatModel) summarizeStream(ctx context.Context, input []*schema.Message
 // summaryMessages 在原始上下文后追加禁止继续调用工具的收尾指令。
 func (m *ChatModel) summaryMessages(input []*schema.Message) []react.Message {
 	messages := ToReactMessages(input)
-	return append(messages, react.Message{Role: react.RoleUser, Content: stepLimitInstruction})
+	suffix := react.Message{Role: react.RoleUser, Content: stepLimitInstruction}
+	messages = m.trimWithReserve(messages, react.EstimateTextTokens(suffix.Content)+8)
+	return append(messages, suffix)
 }
 
 // beginFinalStep 为收尾调用分配独立步序号并标注 final，便于前端展示。
@@ -375,10 +437,13 @@ func (m *ChatModel) continueStream(ctx context.Context, messages []react.Message
 	return merged, nil
 }
 
-// continuationAllowed 校验续写不会突破步数上限且存在可续写的半截内容。
+// continuationAllowed 校验续写不会突破步数与预算上限且存在可续写的半截内容。
 func (m *ChatModel) continuationAllowed(partial react.Completion) error {
 	if strings.TrimSpace(partial.Content) == "" {
 		return fmt.Errorf("%w: output truncated", react.ErrStepLimit)
+	}
+	if budgetErr := m.budgetExceededError(); budgetErr != nil {
+		return budgetErr
 	}
 	// 当前调用已计入 calls，续写是第 calls+1 次真实调用。
 	if m.maxCalls > 0 && int(m.state.calls.Load())+1 > m.maxCalls {
@@ -387,9 +452,24 @@ func (m *ChatModel) continuationAllowed(partial react.Completion) error {
 	return nil
 }
 
-// continuationMessages 把半截回答与续写指令追加到原上下文后。
+// continuationMessages 先为续写后缀预留预算再裁剪历史，最后追加半截回答与续写指令。
+// 必须先裁剪原历史再追加，避免把半截回答当成旧轮次裁掉。
 func (m *ChatModel) continuationMessages(messages []react.Message, partial react.Completion) []react.Message {
-	return react.ContinuationMessages(messages, partial)
+	reserve := react.EstimateTextTokens(partial.Content) + react.EstimateTextTokens(react.TextContinuationInstruction) + 16
+	base := m.trimWithReserve(messages, reserve)
+	return react.ContinuationMessages(base, partial)
+}
+
+// trimWithReserve 在追加续写或收尾指令前按剩余预算裁剪基础上下文。
+func (m *ChatModel) trimWithReserve(messages []react.Message, reserve int) []react.Message {
+	if m.trim == nil || m.contextBudget <= 0 || len(messages) == 0 {
+		return messages
+	}
+	target := m.contextBudget - reserve
+	if target < 1 {
+		target = 1
+	}
+	return m.trim(messages, target)
 }
 
 // mergeContinuation 合并续写结果与用量；调用次数已在 recordUsage 中按真实调用累计。
@@ -412,8 +492,8 @@ func (m *ChatModel) setLastContent(content string) {
 }
 
 func (m *ChatModel) beginStep(ctx context.Context) int {
-	// 每轮模型调用开始前重置工具重复计数，重复阈值只作用于同一批次。
-	resetLoopGuard(ctx)
+	// 推进循环守卫轮次，保留跨轮滑动窗口以拦截跨轮及 A/B 交替死循环。
+	advanceLoopGuardRound(ctx)
 	if m.emitter == nil {
 		return 0
 	}
@@ -449,11 +529,13 @@ func (m *ChatModel) recordUsage(completion react.Completion) {
 }
 
 // emitAssistant 检查 Token/费用预算并发出一条助手消息事件。
-// 用量已在 recordUsage 中按真实调用累计，这里不再重复计数。
+// 当本轮已经生成最终纯文本回答（无 ToolCalls）时，增量已推送给用户，必须保留并落库该回答，
+// 仅在仍需继续调用工具时以预算超限终止，避免已完整展示给用户的答案被丢弃并报错。
 func (m *ChatModel) emitAssistant(ctx context.Context, completion react.Completion) error {
-	if m.budgetExceeded() {
-		inputTokens, outputTokens, cost := m.state.inputTokens.Load(), m.state.outputTokens.Load(), math.Float64frombits(m.state.costBits.Load())
-		return fmt.Errorf("%w: tokens=%d cost=%.4f", react.ErrBudgetExceeded, inputTokens+outputTokens, cost)
+	if len(completion.ToolCalls) > 0 {
+		if budgetErr := m.budgetExceededError(); budgetErr != nil {
+			return budgetErr
+		}
 	}
 	emitter, ok := EmitterFromContext(ctx)
 	if !ok || emitter == nil {
@@ -466,6 +548,15 @@ func (m *ChatModel) emitAssistant(ctx context.Context, completion react.Completi
 	EmitMessage(ctx, emitter.NextMessageIndex(), string(react.RoleAssistant),
 		completion.Content, "", "", ToolCallPayload(calls))
 	return nil
+}
+
+// budgetExceededError 返回结构化预算超限错误；未超限时返回 nil。
+func (m *ChatModel) budgetExceededError() error {
+	if !m.budgetExceeded() {
+		return nil
+	}
+	inputTokens, outputTokens, cost := m.state.inputTokens.Load(), m.state.outputTokens.Load(), math.Float64frombits(m.state.costBits.Load())
+	return fmt.Errorf("%w: tokens=%d cost=%.4f", react.ErrBudgetExceeded, inputTokens+outputTokens, cost)
 }
 
 // budgetExceeded 判断累计 Token 或估算费用是否超过配置上限。
@@ -550,6 +641,34 @@ func addCost(state *usageState, value float64) {
 		if state.costBits.CompareAndSwap(oldBits, math.Float64bits(next)) {
 			return
 		}
+	}
+}
+
+// startLLMSpan 为单次 ReAct 模型步骤建立 OpenTelemetry 子 Span。
+func startLLMSpan(ctx context.Context, step int, final bool) (context.Context, trace.Span) {
+	return otel.Tracer("harness-agent/agent").Start(ctx, "agent.llm.call",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.Int("agent.step", step),
+			attribute.Bool("agent.llm.final", final),
+		),
+	)
+}
+
+// finishLLMSpan 回填模型用量与结束原因并在失败时标记错误状态。
+func finishLLMSpan(span trace.Span, completion react.Completion, err error) {
+	if span == nil {
+		return
+	}
+	span.SetAttributes(
+		attribute.Int("agent.llm.input_tokens", completion.Usage.InputTokens),
+		attribute.Int("agent.llm.output_tokens", completion.Usage.OutputTokens),
+		attribute.String("agent.llm.finish_reason", completion.FinishReason),
+		attribute.Int("agent.llm.tool_calls", len(completion.ToolCalls)),
+	)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 	}
 }
 

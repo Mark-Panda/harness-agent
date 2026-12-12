@@ -24,10 +24,18 @@ type ReactConfig struct {
 	Emitter Emitter
 	// MaxSteps 最大模型调用步数。
 	MaxSteps int
+	// InitialSteps 审批恢复或崩溃恢复前已完成的模型步数。
+	InitialSteps int
 	// MaxTotalTokens 输入加输出 Token 上限，零表示不限制。
 	MaxTotalTokens int
+	// InitialInputTokens 恢复前累计输入 Token。
+	InitialInputTokens int
+	// InitialOutputTokens 恢复前累计输出 Token。
+	InitialOutputTokens int
 	// MaxCost 估算费用上限，零表示不限制。
 	MaxCost float64
+	// InitialCost 恢复前累计估算费用。
+	InitialCost float64
 	// LoopThreshold 连续重复工具调用阈值。
 	LoopThreshold int
 	// ContextBudget 每次模型调用前的 Prompt Token 预算。
@@ -55,6 +63,8 @@ func NewReactAgent(ctx context.Context, config ReactConfig) (*ReactAgent, error)
 		maxSteps = 12
 	}
 	chatModel := NewChatModel(config.Router, config.Emitter, maxSteps, config.MaxTotalTokens, config.MaxCost)
+	chatModel.SeedUsage(config.InitialSteps, config.InitialInputTokens, config.InitialOutputTokens, config.InitialCost)
+	chatModel.SetContextTrim(config.ContextBudget, config.Trim)
 	tools := WrapRegistry(config.Registry, config.Emitter)
 	agent, err := einoagent.NewAgent(ctx, &einoagent.AgentConfig{
 		ToolCallingModel: chatModel,
@@ -97,11 +107,13 @@ func (a *ReactAgent) Run(ctx context.Context, messages []react.Message) (react.R
 	if a.emitter != nil {
 		ctx = WithEmitter(ctx, a.emitter)
 	}
-	// 循环守卫按模型轮次重置，避免跨轮累计把合法轮询误判为死循环。
+	// 循环守卫采用跨轮滑动窗口，拦截跨轮与 A/B 交替死循环。
 	ctx = WithLoopGuard(ctx, NewLoopGuard(a.loopThreshold))
+	toolErrors := &toolErrorCollector{}
+	ctx = withToolErrorCollector(ctx, toolErrors)
 	stream, err := a.agent.Stream(ctx, ToSchemaMessages(messages))
 	if err != nil {
-		return a.result(ctx, messages, "", err)
+		return a.result(ctx, messages, "", toolErrors.Merge(err))
 	}
 	defer stream.Close()
 	var content strings.Builder
@@ -111,7 +123,7 @@ func (a *ReactAgent) Run(ctx context.Context, messages []react.Message) (react.R
 			break
 		}
 		if recvErr != nil {
-			return a.result(ctx, messages, content.String(), recvErr)
+			return a.result(ctx, messages, content.String(), toolErrors.Merge(recvErr))
 		}
 		if chunk == nil || chunk.Content == "" {
 			continue

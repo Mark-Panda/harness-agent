@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
 	"github.com/Mark-Panda/harness-agent/pkg/mcp"
@@ -103,13 +104,13 @@ func (t *fileTool) Spec() react.ToolSpec {
 	case builtinToolWriteFile:
 		return react.ToolSpec{
 			Name:        t.name,
-			Description: "写入文本文件，自动创建父目录并原子替换；高风险，需要人工审批。",
+			Description: "写入文本文件，自动创建父目录并原子替换；中风险，需要人工审批。",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"相对根目录的文件路径"},"content":{"type":"string","description":"完整文件内容"}},"required":["path","content"],"additionalProperties":false}`),
 		}
 	case builtinToolEditFile:
 		return react.ToolSpec{
 			Name:        t.name,
-			Description: "在文本文件中替换指定字符串；old_string 必须唯一或显式 replace_all（高风险，需要人工审批）。",
+			Description: "在文本文件中替换指定字符串；old_string 必须唯一或显式 replace_all（中风险，需要人工审批）。",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"相对根目录的文件路径"},"old_string":{"type":"string","description":"待替换的原文"},"new_string":{"type":"string","description":"替换后的内容"},"replace_all":{"type":"boolean","description":"是否替换全部匹配；默认要求唯一匹配"}},"required":["path","old_string","new_string"],"additionalProperties":false}`),
 		}
 	case builtinToolListDir:
@@ -682,12 +683,13 @@ func compileGlob(pattern string) (*regexp.Regexp, error) {
 		switch normalized[index] {
 		case '*':
 			if index+1 < len(normalized) && normalized[index+1] == '*' {
-				builder.WriteString(".*")
 				index += 2
-				// "**/" 同时匹配零层目录，保证 **/*.go 能命中根目录文件。
+				// "**/" 仅匹配零层或多层完整目录前缀，避免退化为 ".*" 误匹配同目录文件名后缀。
 				if index < len(normalized) && normalized[index] == '/' {
 					builder.WriteString("(?:.*/)?")
 					index++
+				} else {
+					builder.WriteString(".*")
 				}
 				continue
 			}
@@ -697,8 +699,9 @@ func compileGlob(pattern string) (*regexp.Regexp, error) {
 			builder.WriteString("[^/]")
 			index++
 		default:
-			builder.WriteString(regexp.QuoteMeta(string(normalized[index])))
-			index++
+			r, width := utf8.DecodeRuneInString(normalized[index:])
+			builder.WriteString(regexp.QuoteMeta(string(r)))
+			index += width
 		}
 	}
 	builder.WriteString("$")

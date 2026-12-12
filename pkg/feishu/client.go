@@ -143,6 +143,9 @@ func (c *Client) TenantAccessToken(ctx context.Context) (string, error) {
 	if err := c.do(ctx, http.MethodPost, "/open-apis/auth/v3/tenant_access_token/internal", payload, &response, false); err != nil {
 		return "", err
 	}
+	if response.Code != 0 {
+		return "", &APIError{Code: response.Code, Message: safeMessage(response.Msg)}
+	}
 	if response.TenantAccessToken == "" {
 		return "", fmt.Errorf("feishu token response is empty: code=%d", response.Code)
 	}
@@ -341,6 +344,11 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, payload, 
 	}
 	if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
 		return &APIError{StatusCode: response.StatusCode, RetryAfter: parseRetryAfter(response.Header.Get("Retry-After"))}
+	}
+	if response.StatusCode >= 400 {
+		var envelope apiResponse
+		_ = json.Unmarshal(raw, &envelope)
+		return &APIError{StatusCode: response.StatusCode, Code: envelope.Code, Message: safeMessage(envelope.Msg)}
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("decode feishu response: status=%d", response.StatusCode)

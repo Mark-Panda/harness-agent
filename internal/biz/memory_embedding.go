@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,13 @@ type EmbeddingHealthReporter interface {
 
 // embeddingUnavailableBackoff 是向量化模型不可用时的回填暂停时长。
 const embeddingUnavailableBackoff = 5 * time.Minute
+
+// ErrEmbeddingProviderBusy 供应商并发舱壁已满，向量化任务应退避后重试。
+var ErrEmbeddingProviderBusy = errors.New("embedding provider concurrency is full")
+
+// maxEmbeddingInputBytes 与 model.Client.Embed 的 32KB 单条输入上限对齐，
+// 防止超长消息在调用前直接被拒绝并误把全平台 embedding 标记为不可用。
+const maxEmbeddingInputBytes = 32 * 1024
 
 // MemoryContentHash 计算记忆来源内容哈希。
 func MemoryContentHash(content string) string {
@@ -139,18 +147,31 @@ func (i *MemoryIndexer) MaybeEnqueue(ctx context.Context, userID, sessionID uuid
 			return err
 		}
 	}
-	ids := make([]uuid.UUID, 0, len(recent))
-	for _, message := range recent {
+	filtered := make([]Message, 0, len(recent))
+	// ListRecentMessages 按时间倒序返回（最新在前）；先逆序恢复正序，再按时间稳定升序排列，
+	// 保证 MessageIDs 末尾始终是最新的消息，避免 EnqueueMemory 去重键锁死在最早消息上。
+	for index := len(recent) - 1; index >= 0; index-- {
+		message := recent[index]
 		if !embeddableRole(message.Role) || strings.TrimSpace(message.Content) == "" {
 			continue
 		}
 		if !clearedAt.IsZero() && !message.CreatedAt.After(clearedAt) {
 			continue
 		}
-		ids = append(ids, message.ID)
+		filtered = append(filtered, message)
 	}
-	if len(ids) == 0 {
+	if len(filtered) == 0 {
 		return nil
+	}
+	sort.SliceStable(filtered, func(left, right int) bool {
+		if !filtered[left].CreatedAt.Equal(filtered[right].CreatedAt) {
+			return filtered[left].CreatedAt.Before(filtered[right].CreatedAt)
+		}
+		return false
+	})
+	ids := make([]uuid.UUID, 0, len(filtered))
+	for _, message := range filtered {
+		ids = append(ids, message.ID)
 	}
 	task := MemoryTask{UserID: userID, SessionID: sessionID, MessageIDs: ids, Versions: versions}
 	if err := i.queue.EnqueueMemory(ctx, task, i.clock()); err != nil {
@@ -200,6 +221,7 @@ func embeddableRole(role MessageRole) bool {
 type LLMEmbeddingGenerator struct {
 	providers ProviderCredentialRepository
 	opener    CredentialOpener
+	limiter   model.ConcurrencyLimiter
 	timeout   time.Duration
 }
 
@@ -214,7 +236,15 @@ func NewLLMEmbeddingGenerator(providers ProviderCredentialRepository, opener Cre
 	return &LLMEmbeddingGenerator{providers: providers, opener: opener, timeout: timeout}, nil
 }
 
+// WithLimiter 注入供应商级并发舱壁，防止后台向量化高峰与在线对话争抢限流配额。
+func (g *LLMEmbeddingGenerator) WithLimiter(limiter model.ConcurrencyLimiter) *LLMEmbeddingGenerator {
+	g.limiter = limiter
+	return g
+}
+
 // Embed 调用索引绑定的 embedding 模型并校验维度。
+// 超长输入先按 32KB UTF-8 边界截断；若供应商仍返回上下文超限则对过长文本逐轮折半重试，
+// 避免单条超长消息击穿整批向量化并毒化全平台 embedding 健康状态。
 func (g *LLMEmbeddingGenerator) Embed(ctx context.Context, index EmbeddingIndex, inputs []string) (EmbeddingResult, error) {
 	if len(inputs) == 0 {
 		return EmbeddingResult{}, fmt.Errorf("%w: embedding inputs are empty", ErrInvalidConfig)
@@ -233,14 +263,32 @@ func (g *LLMEmbeddingGenerator) Embed(ctx context.Context, index EmbeddingIndex,
 	if err != nil || len(plaintext) == 0 {
 		return EmbeddingResult{}, fmt.Errorf("%w: decrypt provider credential", ErrEmbeddingModelUnavailable)
 	}
+	release, acquired := acquireProviderSlot(ctx, g.limiter, index.ProviderID)
+	if !acquired {
+		return EmbeddingResult{}, ErrEmbeddingProviderBusy
+	}
+	defer release()
 	client, err := model.NewClient(provider.BaseURL, string(plaintext), g.timeout)
 	if err != nil {
 		return EmbeddingResult{}, fmt.Errorf("%w: %v", ErrEmbeddingModelUnavailable, err)
 	}
-	response, err := client.Embed(ctx, model.EmbeddingRequest{Model: index.Model, Inputs: inputs, Dimensions: index.Dimension})
-	if err != nil {
-		// 认证、参数与维度错误重试无意义，其余错误交给任务退避。
-		if errors.Is(err, model.ErrAuthentication) || errors.Is(err, model.ErrPermanent) || errors.Is(err, model.ErrCapability) {
+	bounded := make([]string, len(inputs))
+	for i, input := range inputs {
+		bounded[i] = truncateUTF8Bytes(input, maxEmbeddingInputBytes)
+	}
+	var response model.EmbeddingResponse
+	for attempt := 0; ; attempt++ {
+		response, err = client.Embed(ctx, model.EmbeddingRequest{Model: index.Model, Inputs: bounded, Dimensions: index.Dimension})
+		if err == nil {
+			break
+		}
+		// 供应商侧 embedding 上下文窗口可能小于 32KB；折半收缩较长文本后重试，不污染全局可用性状态。
+		if errors.Is(err, model.ErrContextExceeded) && attempt < 4 && shrinkLongestInputs(bounded, 512) {
+			continue
+		}
+		// 认证、参数与能力错误重试无意义，其余错误交给任务退避；上下文超限不视为模型不可用。
+		if !errors.Is(err, model.ErrContextExceeded) &&
+			(errors.Is(err, model.ErrAuthentication) || errors.Is(err, model.ErrPermanent) || errors.Is(err, model.ErrCapability)) {
 			return EmbeddingResult{}, fmt.Errorf("%w: %v", ErrEmbeddingModelUnavailable, err)
 		}
 		return EmbeddingResult{}, err
@@ -251,6 +299,31 @@ func (g *LLMEmbeddingGenerator) Embed(ctx context.Context, index EmbeddingIndex,
 		}
 	}
 	return EmbeddingResult{Vectors: response.Embeddings, InputTokens: response.InputTokens}, nil
+}
+
+// shrinkLongestInputs 把当前输入中最长文本按 UTF-8 边界折半，返回是否发生了实际收缩。
+func shrinkLongestInputs(inputs []string, minBytes int) bool {
+	longest := 0
+	for _, item := range inputs {
+		if len(item) > longest {
+			longest = len(item)
+		}
+	}
+	if longest <= minBytes {
+		return false
+	}
+	target := longest / 2
+	if target < minBytes {
+		target = minBytes
+	}
+	shrunk := false
+	for i, item := range inputs {
+		if len(item) > target {
+			inputs[i] = truncateUTF8Bytes(item, target)
+			shrunk = true
+		}
+	}
+	return shrunk
 }
 
 // MemoryEmbedWorkerConfig 是向量化 Worker 配置。
@@ -406,6 +479,9 @@ func (w *MemoryEmbedWorker) loop(ctx context.Context) {
 
 // ProcessOne 认领并处理至多一个向量化任务。
 func (w *MemoryEmbedWorker) ProcessOne(ctx context.Context) (bool, error) {
+	if IsDraining() {
+		return false, nil
+	}
 	job, claimed, err := w.jobs.Claim(ctx, w.config.WorkerID, w.config.JobType, w.config.Lease, w.clock())
 	if err != nil {
 		return false, err
@@ -419,6 +495,8 @@ func (w *MemoryEmbedWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 解析任务、读取来源消息并按索引版本批量写入向量，全程续约并遵守 fencing 租约。
 func (w *MemoryEmbedWorker) handle(ctx context.Context, job Job) {
+	finishJob := beginJob()
+	defer finishJob("done")
 	runCtx, lease := beginJobLease(ctx, w.jobs, job, w.config.WorkerID, w.config.Lease, w.config.Heartbeat, w.clock)
 	defer lease.stop()
 	logLeaseLost := func(err error) {
@@ -538,7 +616,8 @@ func (w *MemoryEmbedWorker) embedMessages(ctx context.Context, userID, sessionID
 		}
 		inputs := make([]string, 0, len(batch))
 		for _, message := range batch {
-			inputs = append(inputs, message.Content)
+			// 只截断送入 embedding 接口的文本；sourceHash 仍基于原始正文，保证去重与变更检测一致。
+			inputs = append(inputs, truncateUTF8Bytes(message.Content, maxEmbeddingInputBytes))
 		}
 		if err := checkBackgroundBudget(ctx, w.budgets, userID, index.ProviderID); err != nil {
 			return err

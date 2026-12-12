@@ -21,10 +21,15 @@ const runEventReconnectDelay = time.Second
 type RunEventBus struct {
 	// client Redis 客户端，支持单机与集群。
 	client redis.UniversalClient
-	// mu 保护 subscribers。
+	// mu 保护 subscribers 与 activePubSub。
 	mu sync.Mutex
 	// subscribers Run ID 到等待者集合。
 	subscribers map[uuid.UUID]map[chan struct{}]struct{}
+	// activePubSub 当前活跃的 Redis 订阅连接，供 Close 及时中断读取。
+	activePubSub *redis.PubSub
+	// ctx / cancel 取消在途订阅与重连请求。
+	ctx    context.Context
+	cancel context.CancelFunc
 	// stop 关闭信号。
 	stop chan struct{}
 	// once 保证 Close 幂等。
@@ -36,9 +41,12 @@ func NewRunEventBus(client redis.UniversalClient) *RunEventBus {
 	if client == nil {
 		return nil
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	bus := &RunEventBus{
 		client:      client,
 		subscribers: map[uuid.UUID]map[chan struct{}]struct{}{},
+		ctx:         ctx,
+		cancel:      cancel,
 		stop:        make(chan struct{}),
 	}
 	go bus.subscribeLoop()
@@ -86,12 +94,24 @@ func (b *RunEventBus) Subscribe(runID uuid.UUID) (<-chan struct{}, func()) {
 	}
 }
 
-// Close 停止订阅协程；重复调用安全。
+// Close 停止订阅协程并关闭活跃 PubSub 连接；重复调用安全。
 func (b *RunEventBus) Close() {
 	if b == nil {
 		return
 	}
-	b.once.Do(func() { close(b.stop) })
+	b.once.Do(func() {
+		if b.cancel != nil {
+			b.cancel()
+		}
+		close(b.stop)
+		b.mu.Lock()
+		active := b.activePubSub
+		b.activePubSub = nil
+		b.mu.Unlock()
+		if active != nil {
+			_ = active.Close()
+		}
+	})
 }
 
 // fanout 向本实例等待者发送非阻塞信号；通道缓冲为 1，重复通知会被合并。
@@ -114,12 +134,23 @@ func (b *RunEventBus) subscribeLoop() {
 			return
 		default:
 		}
-		pubsub := b.client.PSubscribe(context.Background(), runEventChannelPrefix+"*")
+		pubsub := b.client.PSubscribe(b.ctx, runEventChannelPrefix+"*")
+		b.mu.Lock()
+		select {
+		case <-b.stop:
+			b.mu.Unlock()
+			_ = pubsub.Close()
+			return
+		default:
+			b.activePubSub = pubsub
+		}
+		b.mu.Unlock()
 		// Receive 等待订阅确认，避免把确认前的事件当作已订阅。
-		subscribeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		subscribeCtx, cancel := context.WithTimeout(b.ctx, 5*time.Second)
 		_, err := pubsub.Receive(subscribeCtx)
 		cancel()
 		if err != nil {
+			b.clearPubSub(pubsub)
 			_ = pubsub.Close()
 			if !b.waitReconnect() {
 				return
@@ -127,17 +158,37 @@ func (b *RunEventBus) subscribeLoop() {
 			continue
 		}
 		channels := pubsub.Channel()
-		for message := range channels {
-			runID := strings.TrimPrefix(message.Channel, runEventChannelPrefix)
-			if parsed, parseErr := uuid.Parse(runID); parseErr == nil {
-				b.fanout(parsed)
+	loop:
+		for {
+			select {
+			case <-b.stop:
+				b.clearPubSub(pubsub)
+				_ = pubsub.Close()
+				return
+			case message, ok := <-channels:
+				if !ok {
+					break loop
+				}
+				runID := strings.TrimPrefix(message.Channel, runEventChannelPrefix)
+				if parsed, parseErr := uuid.Parse(runID); parseErr == nil {
+					b.fanout(parsed)
+				}
 			}
 		}
+		b.clearPubSub(pubsub)
 		_ = pubsub.Close()
 		if !b.waitReconnect() {
 			return
 		}
 	}
+}
+
+func (b *RunEventBus) clearPubSub(pubsub *redis.PubSub) {
+	b.mu.Lock()
+	if b.activePubSub == pubsub {
+		b.activePubSub = nil
+	}
+	b.mu.Unlock()
 }
 
 // waitReconnect 等待重连间隔；总线已关闭时返回 false。

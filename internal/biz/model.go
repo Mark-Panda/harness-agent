@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"math"
 	"strings"
 	"time"
 
@@ -184,8 +185,10 @@ func (s *ModelService) validate(ctx context.Context, model *Model) error {
 	if model.Status != ModelEnabled && model.Status != ModelDisabled {
 		return invalid("unsupported model status")
 	}
-	if model.InputPricePerMillion < 0 || model.OutputPricePerMillion < 0 {
-		return invalid("model prices cannot be negative")
+	if math.IsNaN(model.InputPricePerMillion) || math.IsInf(model.InputPricePerMillion, 0) ||
+		math.IsNaN(model.OutputPricePerMillion) || math.IsInf(model.OutputPricePerMillion, 0) ||
+		model.InputPricePerMillion < 0 || model.OutputPricePerMillion < 0 {
+		return invalid("model prices must be finite and non-negative")
 	}
 	// 启用模型必须有可信核验来源与核验时间，且供应商处于启用状态。
 	if model.Status == ModelEnabled {

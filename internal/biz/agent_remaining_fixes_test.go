@@ -71,13 +71,13 @@ func TestRestrictSharedGroupToolsKeepsOnlyLowRisk(t *testing.T) {
 	if len(filtered.List()) != 1 {
 		t.Fatalf("filtered tool count = %d, want 1", len(filtered.List()))
 	}
-	if restrictSharedGroupTools(nil) != nil {
-		t.Fatal("nil registry must stay nil")
+	if empty := restrictSharedGroupTools(nil); empty == nil || len(empty.List()) != 0 {
+		t.Fatalf("nil registry must collapse to non-nil empty registry, got %#v", empty)
 	}
-	if restrictSharedGroupTools(sharedGroupTestRegistry{tools: []react.Tool{
+	if empty := restrictSharedGroupTools(sharedGroupTestRegistry{tools: []react.Tool{
 		sharedGroupTestTool{name: "shell", risk: "high"},
-	}}) != nil {
-		t.Fatal("registry without low risk tools must collapse to nil")
+	}}); empty == nil || len(empty.List()) != 0 {
+		t.Fatalf("registry without low risk tools must collapse to non-nil empty registry, got %#v", empty)
 	}
 }
 

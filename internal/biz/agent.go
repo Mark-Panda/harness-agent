@@ -632,8 +632,38 @@ func (s *AgentService) validate(ctx context.Context, agent *Agent, publishing bo
 	if err := uniqueUUIDs(agent.UserSkillIDs); err != nil {
 		return err
 	}
+	if err := uniqueUUIDs(agent.UserSkillOptOuts); err != nil {
+		return err
+	}
 	if err := uniqueUUIDs(agent.MCPIDs); err != nil {
 		return err
+	}
+	// 草稿创建/更新阶段即校验所有引用及显式移除的 user_skill_id 均归属当前用户，
+	// 阻止通过单列外键建立跨租户引用或探测他人的私有技能 UUID 存在性。
+	if !publishing {
+		checkedUserSkills := make([]uuid.UUID, 0, len(agent.UserSkillIDs)+len(agent.UserSkillOptOuts))
+		seenUserSkills := make(map[uuid.UUID]struct{}, len(agent.UserSkillIDs)+len(agent.UserSkillOptOuts))
+		for _, id := range agent.UserSkillIDs {
+			if _, ok := seenUserSkills[id]; !ok {
+				seenUserSkills[id] = struct{}{}
+				checkedUserSkills = append(checkedUserSkills, id)
+			}
+		}
+		for _, id := range agent.UserSkillOptOuts {
+			if _, ok := seenUserSkills[id]; !ok {
+				seenUserSkills[id] = struct{}{}
+				checkedUserSkills = append(checkedUserSkills, id)
+			}
+		}
+		if len(checkedUserSkills) > 0 {
+			owned, err := s.repo.ListUserSkillsByIDs(ctx, agent.UserID, checkedUserSkills)
+			if err != nil {
+				return err
+			}
+			if len(owned) != len(checkedUserSkills) {
+				return invalid("agent references unknown user skills")
+			}
+		}
 	}
 	if len(agent.BuiltinTools) > 32 {
 		return invalid("an agent supports at most 32 builtin tools")

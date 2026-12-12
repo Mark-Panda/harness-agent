@@ -251,16 +251,20 @@ export async function streamRunEvents(
   let dataLines: string[] = [];
   let eventId = 0;
 
-  // dispatch 派发完整的 SSE 帧；心跳不产生 Run 事件。
+  // dispatch 派发完整的 SSE 帧；心跳不产生 Run 事件，每帧结束后重置 eventId 避免无 id 帧继承上一帧序号。
   const dispatch = () => {
     if (dataLines.length === 0) {
       eventName = "message";
+      eventId = 0;
       return;
     }
     const raw = dataLines.join("\n");
+    const seq = eventId;
+    const name = eventName;
     dataLines = [];
-    if (eventName === "heartbeat") {
-      eventName = "message";
+    eventName = "message";
+    eventId = 0;
+    if (name === "heartbeat") {
       return;
     }
     let parsed: Record<string, unknown> = {};
@@ -269,36 +273,53 @@ export async function streamRunEvents(
     } catch {
       parsed = { raw };
     }
-    options.onEvent({ seq: eventId, event: eventName, data: parsed });
-    eventName = "message";
+    options.onEvent({ seq, event: name, data: parsed });
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  const processBlock = (block: string) => {
+    if (!block) {
+      return;
     }
-    buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() ?? "";
-    for (const block of blocks) {
-      for (const line of block.split("\n")) {
-        if (line.startsWith(":")) {
-          continue;
-        }
-        if (line.startsWith("event:")) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trimStart());
-        } else if (line.startsWith("id:")) {
-          const parsed = Number.parseInt(line.slice(3).trim(), 10);
-          if (!Number.isNaN(parsed) && parsed > 0) {
-            eventId = parsed;
-          }
+    for (const line of block.split("\n")) {
+      if (line.startsWith(":")) {
+        continue;
+      }
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      } else if (line.startsWith("id:")) {
+        const parsed = Number.parseInt(line.slice(3).trim(), 10);
+        if (!Number.isNaN(parsed) && parsed > 0) {
+          eventId = parsed;
         }
       }
-      dispatch();
     }
+    dispatch();
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      // 先拼接再归一化，保留末尾孤立 \r 等待下一 chunk 合并，避免跨 chunk 的 \r\n 被误拆为 \n\n。
+      buffer = (buffer + decoder.decode(value, { stream: true }))
+        .replace(/\r\n/g, "\n")
+        .replace(/\r(?!$)/g, "\n");
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        processBlock(block);
+      }
+    }
+    const trailing = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    for (const block of trailing.split("\n\n")) {
+      processBlock(block);
+    }
+  } finally {
+    reader.releaseLock();
   }
-  dispatch();
 }

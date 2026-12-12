@@ -434,11 +434,17 @@ func run() error {
 			return err
 		}
 	}
+	// 统一供应商并发舱壁：在线执行 Worker 与后台摘要/向量化/重排/事实/技能提炼共用同一限流器。
+	providerLimiter, err := data.NewRedisConcurrencyLimiter(redisClient, cfg.Agent.Worker.PerProviderConcurrency, cfg.Agent.Worker.ConcurrencyLease.Duration, 100*time.Millisecond)
+	if err != nil {
+		return err
+	}
 	if cfg.Agent.Memory.Vector.Enabled {
 		embeddingGenerator, err = biz.NewLLMEmbeddingGenerator(catalogRepository, credentialKeys, cfg.Agent.Memory.Vector.EmbeddingTimeout.Duration)
 		if err != nil {
 			return err
 		}
+		embeddingGenerator.WithLimiter(providerLimiter)
 		memoryIndexer, err = biz.NewMemoryIndexer(sessionRepository, memoryRepository, jobRepository, biz.MemoryIndexerConfig{
 			RecentMessages: cfg.Agent.Memory.Vector.RecentMessages,
 		}, slog.Default(), nil, memoryRepository)
@@ -451,6 +457,7 @@ func run() error {
 			if err != nil {
 				return err
 			}
+			memoryReranker.WithLimiter(providerLimiter)
 			reranker = memoryReranker
 		}
 		memoryRetriever, err = biz.NewMemoryRetriever(memoryRepository, memoryRepository, embeddingGenerator, reranker, biz.MemoryRetrieverConfig{
@@ -827,8 +834,12 @@ func run() error {
 		return err
 	}
 	workerContext, stopWorker := context.WithCancel(context.Background())
-	defer stopWorker()
 	var workers sync.WaitGroup
+	// 在任何启动失败提前返回前先停止并等待已起后台协程退出，避免 defer 关闭 DB/Redis 时仍有在途查询。
+	defer func() {
+		stopWorker()
+		workers.Wait()
+	}()
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
@@ -856,25 +867,36 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		providerLimiter, err := data.NewRedisConcurrencyLimiter(redisClient, cfg.Agent.Worker.PerProviderConcurrency, cfg.Agent.Worker.ConcurrencyLease.Duration, 100*time.Millisecond)
-		if err != nil {
-			return err
-		}
-		executionWorker, err := biz.NewExecutionWorker(biz.ExecutionWorkerDependencies{
+		workerDeps := biz.ExecutionWorkerDependencies{
 			Jobs: jobRepository, Runs: runRepository, Sessions: sessionRepository,
 			SessionPolicies: sessionRepository,
 			Providers:       catalogRepository, Opener: credentialKeys,
 			Attempts: data.NewModelCallRepository(appDB), Steps: stepRepository,
 			Approvals: approvalRepository, Budgets: budgetService, HotMessages: hotMessages, MCPs: catalogRepository,
-			MCPCache:  mcpClientCache,
-			Summaries: summaryRepository, SummaryTrigger: summaryPlanner,
-			Memory: memoryRetriever, MemoryTrigger: memoryIndexer,
-			Facts: factService, FactTrigger: factIndexer,
+			MCPCache:      mcpClientCache,
+			Summaries:     summaryRepository,
 			Attachments:   attachmentRepository,
 			SkillBundles:  skillBundleRepository,
 			GlobalLimiter: globalLimiter, UserLimiter: userLimiter,
 			Health: routeHealth, Sandbox: sandboxRunner,
-		}, biz.WorkerConfig{
+		}
+		// 仅在非 nil 时赋给接口字段，避免 Go typed-nil 接口导致关闭某记忆模块后出现空指针 Panic。
+		if summaryPlanner != nil {
+			workerDeps.SummaryTrigger = summaryPlanner
+		}
+		if memoryRetriever != nil {
+			workerDeps.Memory = memoryRetriever
+		}
+		if memoryIndexer != nil {
+			workerDeps.MemoryTrigger = memoryIndexer
+		}
+		if factService != nil {
+			workerDeps.Facts = factService
+		}
+		if factIndexer != nil {
+			workerDeps.FactTrigger = factIndexer
+		}
+		executionWorker, err := biz.NewExecutionWorker(workerDeps, biz.WorkerConfig{
 			WorkerID: workerID, Concurrency: cfg.Agent.Worker.Concurrency,
 			PollInterval: cfg.Agent.Worker.PollInterval.Duration, Lease: cfg.Agent.Worker.Lease.Duration,
 			Heartbeat: cfg.Agent.Worker.Heartbeat.Duration, CancelPoll: cfg.Agent.Worker.CancelPoll.Duration,
@@ -947,12 +969,8 @@ func run() error {
 		}()
 	}
 	if cfg.Agent.Memory.Summary.Enabled {
-		// 摘要 Worker 复用 Run 的模型候选与凭证解密能力，并受供应商并发舱壁约束。
-		summaryLimiter, err := data.NewRedisConcurrencyLimiter(redisClient, cfg.Agent.Worker.PerProviderConcurrency, cfg.Agent.Worker.ConcurrencyLease.Duration, 100*time.Millisecond)
-		if err != nil {
-			return err
-		}
-		generator, err := biz.NewSummaryLLMGenerator(runRepository, catalogRepository, credentialKeys, budgetService, summaryLimiter, biz.SummaryLLMConfig{
+		// 摘要 Worker 复用 Run 的模型候选与凭证解密能力，并受统一供应商并发舱壁约束。
+		generator, err := biz.NewSummaryLLMGenerator(runRepository, catalogRepository, credentialKeys, budgetService, providerLimiter, biz.SummaryLLMConfig{
 			MaxInputBytes: cfg.Agent.Memory.Summary.MaxInputBytes, MaxMessageBytes: cfg.Agent.Memory.Summary.MaxMessageBytes,
 			MaxOutputTokens: cfg.Agent.Memory.Summary.MaxOutputTokens, Temperature: cfg.Agent.Memory.Summary.Temperature,
 			RequestTimeout: cfg.Agent.Memory.Summary.RequestTimeout.Duration,
@@ -1036,7 +1054,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		factExtractor.WithUsageRecorder(budgetRepository).WithBudgetChecker(budgetService)
+		factExtractor.WithUsageRecorder(budgetRepository).WithBudgetChecker(budgetService).WithLimiter(providerLimiter)
 		factWorker, err := biz.NewFactExtractionWorker(biz.FactExtractionWorkerDependencies{
 			Jobs: jobRepository, Messages: sessionRepository, Facts: factService, Extractor: factExtractor,
 			Logger: slog.Default(),
@@ -1074,7 +1092,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		skillExtractor.WithUsageRecorder(budgetRepository).WithBudgetChecker(budgetService)
+		skillExtractor.WithUsageRecorder(budgetRepository).WithBudgetChecker(budgetService).WithLimiter(providerLimiter)
 		skillSynthesisWorker, err := biz.NewSkillSynthesisWorker(biz.SkillSynthesisWorkerDependencies{
 			Jobs: jobRepository, Settings: userSkillRepository, Sessions: sessionRepository, UserSkills: userSkillService,
 			Runs:      userSkillRepository,
@@ -1161,9 +1179,11 @@ func run() error {
 	app := kratos.New(
 		kratos.Name("harness-agent"),
 		kratos.Server(httpServer, grpcServer),
-		// 停机顺序：先 readiness 摘流，再等待在途任务收敛，最后取消领取并等待 Worker 退出。
+		// 停机顺序：先 readiness 摘流、通知 SSE 结束并禁止领取新任务，再等待在途任务收敛，最后取消上下文。
 		kratos.BeforeStop(func(ctx context.Context) error {
 			server.SetReady(false)
+			server.SignalShutdown()
+			biz.BeginDraining()
 			deadline := time.NewTimer(10 * time.Second)
 			defer deadline.Stop()
 			ticker := time.NewTicker(100 * time.Millisecond)

@@ -601,6 +601,9 @@ func (w *SummaryWorker) loop(ctx context.Context) {
 
 // ProcessOne 认领并处理至多一个摘要任务。
 func (w *SummaryWorker) ProcessOne(ctx context.Context) (bool, error) {
+	if IsDraining() {
+		return false, nil
+	}
 	job, claimed, err := w.jobs.Claim(ctx, w.config.WorkerID, w.config.JobType, w.config.Lease, w.clock())
 	if err != nil {
 		return false, err
@@ -891,35 +894,54 @@ func (w *SummaryWorker) enqueueUncoveredTail(ctx context.Context, task SummaryTa
 	if w.queue == nil {
 		return nil
 	}
-	active, found, err := w.summaries.GetActiveSummary(ctx, task.UserID, task.SessionID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return nil
-	}
 	end := MessagePosition{CreatedAt: task.EndAt, ID: task.EndMessageID}
-	covered := active.Boundary()
-	if !end.After(covered) {
-		return nil
-	}
-	messages, err := w.messages.ListSummarizableMessages(ctx, task.UserID, task.SessionID, task.SourceMessageIDs)
-	if err != nil {
-		return err
-	}
-	tail := make([]Message, 0, len(messages))
-	for _, message := range messages {
-		position := MessagePosition{CreatedAt: message.CreatedAt, ID: message.ID}
-		if position.After(covered) && !position.After(end) {
-			tail = append(tail, message)
+	var (
+		active SessionSummary
+		latest int64
+		tail   []Message
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		beforeVersion, err := w.summaries.LatestSummaryVersion(ctx, task.UserID, task.SessionID)
+		if err != nil {
+			return err
 		}
-	}
-	if len(tail) == 0 {
-		return nil
-	}
-	latest, err := w.summaries.LatestSummaryVersion(ctx, task.UserID, task.SessionID)
-	if err != nil {
-		return err
+		foundActive, found, err := w.summaries.GetActiveSummary(ctx, task.UserID, task.SessionID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		covered := foundActive.Boundary()
+		if !end.After(covered) {
+			return nil
+		}
+		messages, err := w.messages.ListSummarizableMessages(ctx, task.UserID, task.SessionID, task.SourceMessageIDs)
+		if err != nil {
+			return err
+		}
+		candidateTail := make([]Message, 0, len(messages))
+		for _, message := range messages {
+			position := MessagePosition{CreatedAt: message.CreatedAt, ID: message.ID}
+			if position.After(covered) && !position.After(end) {
+				candidateTail = append(candidateTail, message)
+			}
+		}
+		if len(candidateTail) == 0 {
+			return nil
+		}
+		afterVersion, err := w.summaries.LatestSummaryVersion(ctx, task.UserID, task.SessionID)
+		if err != nil {
+			return err
+		}
+		if afterVersion == beforeVersion {
+			active, latest, tail = foundActive, afterVersion, candidateTail
+			break
+		}
+		// 并发期间摘要版本推进：重读最新生效摘要并重算未覆盖尾部，避免重叠摘要。
+		if attempt == 1 {
+			return nil
+		}
 	}
 	ids := make([]uuid.UUID, 0, len(tail))
 	for _, message := range tail {

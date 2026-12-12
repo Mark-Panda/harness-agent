@@ -338,10 +338,26 @@ func (s *platformGRPCServer) CreateAgent(ctx context.Context, request *harnessv1
 	if err != nil {
 		return nil, err
 	}
+	modelPolicyID, err := optionalUUID(request.ModelPolicyId)
+	if err != nil {
+		return nil, err
+	}
+	skillIDs, err := parseUUIDList(request.GetSkillIds())
+	if err != nil {
+		return nil, err
+	}
+	userSkillIDs, err := parseUUIDList(request.GetUserSkillIds())
+	if err != nil {
+		return nil, err
+	}
+	mcpIDs, err := parseUUIDList(request.GetMcpIds())
+	if err != nil {
+		return nil, err
+	}
 	agent, err := s.platform.Agents.Create(ctx, principal, biz.Agent{
 		Name: request.GetName(), Description: request.GetDescription(), Mode: biz.AgentMode(request.GetMode()),
-		ModelPolicyID: optionalUUID(request.ModelPolicyId), ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
-		SkillIDs: parseUUIDList(request.GetSkillIds()), UserSkillIDs: parseUUIDList(request.GetUserSkillIds()), MCPIDs: parseUUIDList(request.GetMcpIds()),
+		ModelPolicyID: modelPolicyID, ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
+		SkillIDs: skillIDs, UserSkillIDs: userSkillIDs, MCPIDs: mcpIDs,
 		BuiltinTools: request.GetBuiltinTools(),
 	})
 	if err != nil {
@@ -360,6 +376,26 @@ func (s *platformGRPCServer) UpdateAgent(ctx context.Context, request *harnessv1
 	if err != nil {
 		return nil, err
 	}
+	modelPolicyID, err := optionalUUID(request.ModelPolicyId)
+	if err != nil {
+		return nil, err
+	}
+	skillIDs, err := parseUUIDList(request.GetSkillIds())
+	if err != nil {
+		return nil, err
+	}
+	userSkillIDs, err := parseUUIDList(request.GetUserSkillIds())
+	if err != nil {
+		return nil, err
+	}
+	userSkillOptOuts, err := parseUUIDList(request.GetUserSkillOptouts())
+	if err != nil {
+		return nil, err
+	}
+	mcpIDs, err := parseUUIDList(request.GetMcpIds())
+	if err != nil {
+		return nil, err
+	}
 	// 可选并发令牌：未传时保持旧行为，传了则与当前草稿的 updated_at 严格比较。
 	var updatedAt time.Time
 	if request.GetUpdatedAt() != nil {
@@ -375,9 +411,9 @@ func (s *platformGRPCServer) UpdateAgent(ctx context.Context, request *harnessv1
 	}
 	agent, err := s.platform.Agents.Update(ctx, principal, biz.Agent{
 		ID: agentID, Description: request.GetDescription(), Mode: biz.AgentMode(request.GetMode()),
-		ModelPolicyID: optionalUUID(request.ModelPolicyId), ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
-		SkillIDs: parseUUIDList(request.GetSkillIds()), UserSkillIDs: parseUUIDList(request.GetUserSkillIds()),
-		UserSkillOptOuts: parseUUIDList(request.GetUserSkillOptouts()), MCPIDs: parseUUIDList(request.GetMcpIds()),
+		ModelPolicyID: modelPolicyID, ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
+		SkillIDs: skillIDs, UserSkillIDs: userSkillIDs,
+		UserSkillOptOuts: userSkillOptOuts, MCPIDs: mcpIDs,
 		UpdatedAt:    updatedAt,
 		BuiltinTools: resolveBuiltinToolsUpdate(request.GetReplaceBuiltinTools(), request.GetBuiltinTools(), currentBuiltinTools),
 	})
@@ -471,6 +507,9 @@ func (s *platformGRPCServer) ListAgents(ctx context.Context, request *harnessv1.
 		return nil, err
 	}
 	limit := int(request.GetLimit())
+	if limit == 0 {
+		limit = 20
+	}
 	if limit < 1 || limit > 100 {
 		return nil, status.Error(codes.InvalidArgument, "invalid_page_limit")
 	}
@@ -491,8 +530,12 @@ func (s *platformGRPCServer) CreateSession(ctx context.Context, request *harness
 	if err != nil {
 		return nil, err
 	}
+	agentID, err := optionalUUID(request.AgentId)
+	if err != nil {
+		return nil, err
+	}
 	session, err := s.platform.Sessions.Create(ctx, principal, biz.Session{
-		AgentID: optionalUUID(request.AgentId), Title: request.GetTitle(), Source: biz.SessionSource(request.GetSource()),
+		AgentID: agentID, Title: request.GetTitle(), Source: biz.SessionSource(request.GetSource()),
 	})
 	if err != nil {
 		return nil, grpcError(err)
@@ -559,6 +602,9 @@ func (s *platformGRPCServer) ListSessions(ctx context.Context, request *harnessv
 		return nil, err
 	}
 	limit := int(request.GetLimit())
+	if limit == 0 {
+		limit = 20
+	}
 	if limit < 1 || limit > 100 {
 		return nil, status.Error(codes.InvalidArgument, "invalid_page_limit")
 	}
@@ -601,6 +647,9 @@ func (s *platformGRPCServer) ListMessages(ctx context.Context, request *harnessv
 		return nil, err
 	}
 	limit := int(request.GetLimit())
+	if limit == 0 {
+		limit = 20
+	}
 	if limit < 1 || limit > 100 {
 		return nil, status.Error(codes.InvalidArgument, "invalid_page_limit")
 	}
@@ -624,16 +673,16 @@ func parseUUID(value string) (uuid.UUID, error) {
 	return id, nil
 }
 
-// optionalUUID 解析可选字符串 ID，空值返回 nil。
-func optionalUUID(value *string) *uuid.UUID {
+// optionalUUID 解析可选字符串 ID；未提供或空串返回 nil，非法格式返回 InvalidArgument。
+func optionalUUID(value *string) (*uuid.UUID, error) {
 	if value == nil || *value == "" {
-		return nil
+		return nil, nil
 	}
-	id, err := uuid.Parse(*value)
+	id, err := parseUUID(*value)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return &id
+	return &id, nil
 }
 
 // optionalInt 转换可选整型指针。
@@ -645,15 +694,17 @@ func optionalInt(value *int32) *int {
 	return &converted
 }
 
-// parseUUIDList 解析 ID 列表，忽略非法项由领域层统一报错。
-func parseUUIDList(values []string) []uuid.UUID {
+// parseUUIDList 解析 ID 列表，任一非法项立即返回 InvalidArgument，禁止静默丢弃。
+func parseUUIDList(values []string) ([]uuid.UUID, error) {
 	result := make([]uuid.UUID, 0, len(values))
 	for _, value := range values {
-		if id, err := uuid.Parse(value); err == nil {
-			result = append(result, id)
+		id, err := parseUUID(value)
+		if err != nil {
+			return nil, err
 		}
+		result = append(result, id)
 	}
-	return result
+	return result, nil
 }
 
 // fromProtoStruct 将 Protobuf Struct 转为领域 map；空值返回 nil。
@@ -844,8 +895,19 @@ func uuidStrings(values []uuid.UUID) []string {
 	return result
 }
 
+// requireUserSkills 在未装配用户技能服务时返回明确 gRPC 错误，避免空指针 Panic。
+func (s *platformGRPCServer) requireUserSkills() error {
+	if s.platform == nil || s.platform.UserSkills == nil {
+		return status.Error(codes.Unimplemented, "user_skills_unavailable")
+	}
+	return nil
+}
+
 // CreateUserSkill 处理用户手动创建技能草稿。
 func (s *platformGRPCServer) CreateUserSkill(ctx context.Context, request *harnessv1.CreateUserSkillRequest) (*harnessv1.CreateUserSkillResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -862,6 +924,9 @@ func (s *platformGRPCServer) CreateUserSkill(ctx context.Context, request *harne
 
 // UpdateUserSkill 处理用户技能草稿更新（仅 auto_generated 可修改）。
 func (s *platformGRPCServer) UpdateUserSkill(ctx context.Context, request *harnessv1.UpdateUserSkillRequest) (*harnessv1.UpdateUserSkillResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -882,6 +947,9 @@ func (s *platformGRPCServer) UpdateUserSkill(ctx context.Context, request *harne
 
 // GetUserSkill 处理用户技能读取。
 func (s *platformGRPCServer) GetUserSkill(ctx context.Context, request *harnessv1.GetUserSkillRequest) (*harnessv1.GetUserSkillResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -899,6 +967,9 @@ func (s *platformGRPCServer) GetUserSkill(ctx context.Context, request *harnessv
 
 // DeleteUserSkill 处理用户技能删除。
 func (s *platformGRPCServer) DeleteUserSkill(ctx context.Context, request *harnessv1.DeleteUserSkillRequest) (*harnessv1.DeleteUserSkillResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -915,6 +986,9 @@ func (s *platformGRPCServer) DeleteUserSkill(ctx context.Context, request *harne
 
 // PublishUserSkill 处理用户技能发布，使其可被 Agent 引用。
 func (s *platformGRPCServer) PublishUserSkill(ctx context.Context, request *harnessv1.PublishUserSkillRequest) (*harnessv1.PublishUserSkillResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -932,6 +1006,9 @@ func (s *platformGRPCServer) PublishUserSkill(ctx context.Context, request *harn
 
 // DisableUserSkill 处理用户技能停用。
 func (s *platformGRPCServer) DisableUserSkill(ctx context.Context, request *harnessv1.DisableUserSkillRequest) (*harnessv1.DisableUserSkillResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -949,6 +1026,9 @@ func (s *platformGRPCServer) DisableUserSkill(ctx context.Context, request *harn
 
 // ListUserSkills 处理用户技能列表查询。
 func (s *platformGRPCServer) ListUserSkills(ctx context.Context, request *harnessv1.ListUserSkillsRequest) (*harnessv1.ListUserSkillsResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -978,6 +1058,9 @@ func toProtoUserSkill(skill biz.UserSkill) *harnessv1.UserSkill {
 
 // GetUserSkillSynthesisSettings 读取当前用户的技能提炼设置。
 func (s *platformGRPCServer) GetUserSkillSynthesisSettings(ctx context.Context, request *harnessv1.GetUserSkillSynthesisSettingsRequest) (*harnessv1.GetUserSkillSynthesisSettingsResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -991,6 +1074,9 @@ func (s *platformGRPCServer) GetUserSkillSynthesisSettings(ctx context.Context, 
 
 // UpdateUserSkillSynthesisSettings 完整替换当前用户的技能提炼设置。
 func (s *platformGRPCServer) UpdateUserSkillSynthesisSettings(ctx context.Context, request *harnessv1.UpdateUserSkillSynthesisSettingsRequest) (*harnessv1.UpdateUserSkillSynthesisSettingsResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err
@@ -1016,6 +1102,9 @@ func (s *platformGRPCServer) UpdateUserSkillSynthesisSettings(ctx context.Contex
 
 // ListUserSkillSynthesisPolicies 列出当前用户可选的已发布提炼策略。
 func (s *platformGRPCServer) ListUserSkillSynthesisPolicies(ctx context.Context, _ *harnessv1.ListUserSkillSynthesisPoliciesRequest) (*harnessv1.ListUserSkillSynthesisPoliciesResponse, error) {
+	if err := s.requireUserSkills(); err != nil {
+		return nil, err
+	}
 	principal, err := grpcPrincipal(ctx)
 	if err != nil {
 		return nil, err

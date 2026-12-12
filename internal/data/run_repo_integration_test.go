@@ -98,8 +98,35 @@ func TestRunCreationRollsBackWhenEnqueueFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	created, err := service.Create(ctx, principal, input)
-	if err != nil || created.Status != biz.RunQueued || len(notified) != 1 || notified[0] != created.ID {
+	if err != nil || created.Status != biz.RunQueued || len(notified) != 0 {
 		t.Fatalf("retry after rollback = %#v, err=%v, notifications=%v", created, err, notified)
+	}
+	// 验证事务内 AppendEvent 通知严格延迟到外层事务提交后，回滚不触发通知。
+	runTx := NewRunCreationTransaction(appDB)
+	rollbackErr := errors.New("abort event tx")
+	if err := runTx(ctx, func(txCtx context.Context) error {
+		if _, err := runs.AppendEvent(txCtx, biz.RunEvent{
+			RunID: created.ID, UserID: user.ID, EventType: "run.note", Payload: map[string]any{"phase": "rollback"},
+		}); err != nil {
+			return err
+		}
+		return rollbackErr
+	}); !errors.Is(err, rollbackErr) {
+		t.Fatalf("rollback event tx err = %v, want %v", err, rollbackErr)
+	}
+	if len(notified) != 0 {
+		t.Fatalf("notifications after rolled-back event tx = %v, want empty", notified)
+	}
+	if err := runTx(ctx, func(txCtx context.Context) error {
+		_, err := runs.AppendEvent(txCtx, biz.RunEvent{
+			RunID: created.ID, UserID: user.ID, EventType: "run.note", Payload: map[string]any{"phase": "commit"},
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("commit event tx: %v", err)
+	}
+	if len(notified) != 1 || notified[0] != created.ID {
+		t.Fatalf("notifications after committed event tx = %v, want [%s]", notified, created.ID)
 	}
 	replayed, err := service.Create(ctx, principal, input)
 	if err != nil || replayed.ID != created.ID {

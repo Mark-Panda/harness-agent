@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -125,19 +126,172 @@ func TestTruncateToolOutputKeepsHeadAndTail(t *testing.T) {
 	}
 }
 
-// TestLoopGuardResetsPerRound 验证重复阈值只作用于当前模型轮次。
-func TestLoopGuardResetsPerRound(t *testing.T) {
-	guard := NewLoopGuard(2)
-	if content, err := guard.checkToolCall(context.Background(), "lookup", `{"q":"x"}`); err != nil || content != "" {
-		t.Fatalf("first call = %q, %v", content, err)
+// TestLoopGuardCrossTurnAndAlternatingLoop 验证滑动窗口可拦截跨轮重复与 A/B 交替死循环，
+// 同时允许经过有效进展滑出窗口后的合法再次调用。
+func TestLoopGuardCrossTurnAndAlternatingLoop(t *testing.T) {
+	guard := NewLoopGuard(3)
+	// 轮次 1、2：同一工具调用（JSON 空白与键序不同）累计 2 次，均放行。
+	guard.AdvanceRound()
+	if content, err := guard.checkToolCall(context.Background(), "lookup", `{"a":1, "b":2}`); err != nil || content != "" {
+		t.Fatalf("round 1 call = %q, %v", content, err)
 	}
-	if content, err := guard.checkToolCall(context.Background(), "lookup", `{"q":"x"}`); err != nil || content == "" {
-		t.Fatalf("repeated call should be corrected: %q, %v", content, err)
+	guard.AdvanceRound()
+	if content, err := guard.checkToolCall(context.Background(), "lookup", `{"b":2,"a":1}`); err != nil || content != "" {
+		t.Fatalf("round 2 call = %q, %v", content, err)
 	}
-	// 新一轮模型调用允许再次使用相同工具，合法轮询不得被跨轮累计拦截。
-	guard.ResetRound()
-	if content, err := guard.checkToolCall(context.Background(), "lookup", `{"q":"x"}`); err != nil || content != "" {
-		t.Fatalf("call after reset = %q, %v", content, err)
+	// 轮次 3：达到阈值 3，返回可纠偏提示；同轮并行多条重复也先返回纠偏，给模型修正机会。
+	guard.AdvanceRound()
+	if content, err := guard.checkToolCall(context.Background(), "lookup", `{"a":1,"b":2}`); err != nil || !strings.Contains(content, "repeated_tool_call") {
+		t.Fatalf("round 3 call should warn: %q, %v", content, err)
+	}
+	if content, err := guard.checkToolCall(context.Background(), "lookup", `{"a":1,"b":2}`); err != nil || !strings.Contains(content, "repeated_tool_call") {
+		t.Fatalf("same-round parallel duplicate should still warn: %q, %v", content, err)
+	}
+	// 轮次 4：模型忽略纠偏提示继续调用同一工具，触发 ErrToolLoop 终止。
+	guard.AdvanceRound()
+	if _, err := guard.checkToolCall(context.Background(), "lookup", `{"a":1,"b":2}`); !errors.Is(err, react.ErrToolLoop) {
+		t.Fatalf("round 4 repeated call err = %v, want ErrToolLoop", err)
+	}
+
+	// 验证 A/B 交替跨轮循环可被识别。
+	ab := NewLoopGuard(2)
+	ab.AdvanceRound()
+	if content, err := ab.checkToolCall(context.Background(), "tool_a", `{}`); err != nil || content != "" {
+		t.Fatalf("A1 = %q, %v", content, err)
+	}
+	ab.AdvanceRound()
+	if content, err := ab.checkToolCall(context.Background(), "tool_b", `{}`); err != nil || content != "" {
+		t.Fatalf("B1 = %q, %v", content, err)
+	}
+	ab.AdvanceRound()
+	if content, err := ab.checkToolCall(context.Background(), "tool_a", `{}`); err != nil || !strings.Contains(content, "repeated_tool_call") {
+		t.Fatalf("A2 should warn: %q, %v", content, err)
+	}
+	ab.AdvanceRound()
+	if _, err := ab.checkToolCall(context.Background(), "tool_a", `{}`); !errors.Is(err, react.ErrToolLoop) {
+		t.Fatalf("A3 err = %v, want ErrToolLoop", err)
+	}
+
+	// 验证经过足够多不同调用滑出窗口后，合法再次查询不再被拦截。
+	prog := NewLoopGuard(2)
+	prog.AdvanceRound()
+	if content, err := prog.checkToolCall(context.Background(), "status", `{}`); err != nil || content != "" {
+		t.Fatalf("initial status = %q, %v", content, err)
+	}
+	for i := 0; i < 12; i++ {
+		prog.AdvanceRound()
+		if content, err := prog.checkToolCall(context.Background(), "step", fmt.Sprintf(`{"i":%d}`, i)); err != nil || content != "" {
+			t.Fatalf("progress step %d = %q, %v", i, content, err)
+		}
+	}
+	prog.AdvanceRound()
+	if content, err := prog.checkToolCall(context.Background(), "status", `{}`); err != nil || content != "" {
+		t.Fatalf("status after window eviction = %q, %v", content, err)
+	}
+}
+
+// TestReactAgentFinalAnswerPreservedWhenBudgetExceeded 验证最终纯文本回答即使超出单 Run 预算，
+// 已推送给用户的答案仍会被落库并返回成功；而恢复前已超预算的新调用会在发请求前被拦截。
+func TestReactAgentFinalAnswerPreservedWhenBudgetExceeded(t *testing.T) {
+	var serverCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		serverCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"req-1\",\"choices\":[{\"delta\":{\"content\":\"完整最终答案\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	router, err := model.NewRouter([]model.Candidate{{
+		Priority: 1,
+		Ref: model.ModelRef{
+			ProviderID: "provider", ModelID: "model", RemoteModelName: "test-model",
+			ContextWindowTokens: 1_000_000, MaxOutputTokens: 4096, Tools: true,
+		},
+		BaseURL: server.URL, APIKey: "test-key",
+	}}, nil, model.RouterConfig{
+		MinContextTokens: 1_000_000, MaxAttemptsPerModel: 1, MaxAttemptsPerRun: 4,
+		MaxSwitchesPerRun: 1, RequestTimeout: 5 * time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := &testEmitter{}
+	agent, err := NewReactAgent(context.Background(), ReactConfig{
+		Router: router, Registry: testRegistry{}, Emitter: emitter,
+		MaxSteps: 4, MaxTotalTokens: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := agent.Run(context.Background(), []react.Message{{Role: react.RoleUser, Content: "hello"}})
+	if err != nil {
+		t.Fatalf("final answer must not fail after streaming: %v", err)
+	}
+	if result.Content != "完整最终答案" || len(emitter.messages) != 1 {
+		t.Fatalf("result = %#v, messages = %#v", result, emitter.messages)
+	}
+
+	// 恢复前历史累计 Token 已超预算时，禁止再发起新模型调用。
+	serverCalls.Store(0)
+	resumed, err := NewReactAgent(context.Background(), ReactConfig{
+		Router: router, Registry: testRegistry{}, Emitter: &testEmitter{},
+		MaxSteps: 4, MaxTotalTokens: 100, InitialInputTokens: 80, InitialOutputTokens: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resumed.Run(context.Background(), []react.Message{{Role: react.RoleUser, Content: "resume"}}); !errors.Is(err, react.ErrBudgetExceeded) {
+		t.Fatalf("resumed over-budget err = %v, want ErrBudgetExceeded", err)
+	}
+	if serverCalls.Load() != 0 {
+		t.Fatalf("resumed over-budget made %d model calls, want 0", serverCalls.Load())
+	}
+}
+
+// TestReactAgentSeedUsageContinuesStepLimitAndUsage 验证恢复注入历史步数与用量后，
+// 步数上限与最终汇报累计值均连续统计。
+func TestReactAgentSeedUsageContinuesStepLimitAndUsage(t *testing.T) {
+	var summaryBody atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		summaryBody.Store(string(raw))
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"req-final\",\"choices\":[{\"delta\":{\"content\":\"恢复收尾\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	router, err := model.NewRouter([]model.Candidate{{
+		Priority: 1,
+		Ref: model.ModelRef{
+			ProviderID: "provider", ModelID: "model", RemoteModelName: "test-model",
+			ContextWindowTokens: 1_000_000, MaxOutputTokens: 4096, Tools: true,
+		},
+		BaseURL: server.URL, APIKey: "test-key",
+	}}, nil, model.RouterConfig{
+		MinContextTokens: 1_000_000, MaxAttemptsPerModel: 1, MaxAttemptsPerRun: 4,
+		MaxSwitchesPerRun: 1, RequestTimeout: 5 * time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := NewReactAgent(context.Background(), ReactConfig{
+		Router: router, Registry: testRegistry{}, Emitter: &testEmitter{},
+		MaxSteps: 2, InitialSteps: 2, InitialInputTokens: 100, InitialOutputTokens: 50, InitialCost: 0.25,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := agent.Run(context.Background(), []react.Message{{Role: react.RoleUser, Content: "continue"}})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Steps != 3 || result.InputTokens != 120 || result.OutputTokens != 60 || result.EstimatedCost < 0.25 {
+		t.Fatalf("cumulative result = %#v", result)
+	}
+	if body, _ := summaryBody.Load().(string); !strings.Contains(body, "已达到工具调用步数上限") {
+		t.Fatalf("expected seeded step limit to trigger final summary, body = %s", body)
 	}
 }
 

@@ -479,13 +479,20 @@ func (s *FeishuIngestService) persistEnvelope(ctx context.Context, envelope feis
 	if err != nil {
 		return FeishuIngestResult{}, err
 	}
-	// 即便事件已存在也重新入队，修复上次入库成功但入队失败导致的丢任务；
+	if !inserted {
+		if existing, getErr := s.events.GetEvent(ctx, envelope.Header.EventID); getErr == nil {
+			switch existing.Status {
+			case FeishuEventProcessed, FeishuEventIgnored, FeishuEventDead:
+				return FeishuIngestResult{Accepted: true}, nil
+			}
+		}
+	}
+	// 即便事件已存在（且尚未终态）也重新入队，修复上次入库成功但入队失败导致的丢任务；
 	// Job 去重键保证同一事件只会有一个消费任务。
 	if err := s.enqueuer.EnqueueFeishuEvent(ctx, envelope.Header.EventID, s.now()); err != nil {
 		_ = s.events.MarkEventStatus(ctx, envelope.Header.EventID, FeishuEventFailed, "enqueue feishu event failed", s.now())
 		return FeishuIngestResult{}, err
 	}
-	_ = inserted
 	return FeishuIngestResult{Accepted: true}, nil
 }
 
@@ -507,11 +514,14 @@ func (s *FeishuIngestService) handle(ctx context.Context, verifier *feishu.Verif
 	}
 	plaintext, err := verifier.VerifyAndDecrypt(request)
 	if err != nil {
-		return FeishuIngestResult{}, err
+		if errors.Is(err, feishu.ErrSignatureInvalid) || errors.Is(err, feishu.ErrTimestampOutOfWindow) {
+			return FeishuIngestResult{}, err
+		}
+		return FeishuIngestResult{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	envelope, err := feishu.DecodeEnvelope(plaintext)
 	if err != nil {
-		return FeishuIngestResult{}, err
+		return FeishuIngestResult{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	// URL 验证请求必须在验签后校验 Verification Token，再原样返回 challenge。
 	if envelope.IsURLVerification() {

@@ -175,7 +175,11 @@ func (r *FeishuEventRepository) MarkEventStatus(ctx context.Context, eventID, st
 		updates["processed_at"] = now
 	}
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
-		return tx.Model(&feishuEventReceiptModel{}).Where("event_id = ?", eventID).Updates(updates).Error
+		query := tx.Model(&feishuEventReceiptModel{}).Where("event_id = ?", eventID)
+		if status != biz.FeishuEventProcessed && status != biz.FeishuEventIgnored && status != biz.FeishuEventDead {
+			query = query.Where("status NOT IN ?", []string{biz.FeishuEventProcessed, biz.FeishuEventIgnored, biz.FeishuEventDead})
+		}
+		return query.Updates(updates).Error
 	})
 	return catalogError("mark feishu event status", err)
 }
@@ -368,8 +372,9 @@ func (r *FeishuConversationRepositoryImpl) FindConversationForApp(ctx context.Co
 			return result.Error
 		}
 		// 话题键未命中时按根消息别名回退：主时间线首条 @ 以消息 ID 建会话，
-		// 飞书创建真实话题后追问携带 thread_id，此时需通过 root_id 找回同一绑定。
-		if rootMessageID == "" || rootMessageID == threadID {
+		// 飞书创建真实话题后追问携带 thread_id，或后续主时间线引用/重投仍携带 root_id == thread_id，
+		// 均需通过 root_message_id 找回同一绑定。
+		if rootMessageID == "" {
 			return nil
 		}
 		alias := externalBindingModel{}
@@ -813,10 +818,22 @@ func (r *FeishuOutboundRepository) updateOutboundClaim(ctx context.Context, oper
 	return catalogError(operation, err)
 }
 
-// UpdateOutboundMessageID 保存飞书回复消息 ID。
+// UpdateOutboundMessageID 原子保存飞书回复消息 ID 及 POST 元数据：
+// 卡片回复完成后清空 post_request_json 并记录指纹与更新时间，避免后续轮询重放 POST；
+// 文本回复保留 post_request_json 至 completeReply 完成（确保共享群聊 GroupText 不丢失），同时持久化 kind="text"。
 func (r *FeishuOutboundRepository) UpdateOutboundMessageID(ctx context.Context, outbound biz.FeishuOutbound, messageID string, now time.Time) error {
-	return r.updateOutboundClaim(ctx, "update feishu outbound message id", outbound, now,
-		map[string]any{"message_id": messageID, "updated_at": now})
+	updates := map[string]any{"message_id": messageID, "updated_at": now}
+	if outbound.Post != nil {
+		if outbound.Post.Request.Type == "text" {
+			updates["kind"] = "text"
+		} else {
+			updates["kind"] = "card"
+			updates["card_updated_at"] = now
+			updates["card_fingerprint"] = outbound.Post.CardFingerprint
+			updates["post_request_json"] = nil
+		}
+	}
+	return r.updateOutboundClaim(ctx, "update feishu outbound message id", outbound, now, updates)
 }
 
 // MarkOutboundCardUpdated 记录卡片成功更新时间与内容指纹，供跨副本更新节流与去重。
@@ -841,7 +858,8 @@ func (r *FeishuOutboundRepository) DeferOutbound(ctx context.Context, outbound b
 
 func feishuOutboundCompletion(now time.Time) map[string]any {
 	return map[string]any{
-		"status": "completed", "completed_at": now, "lease_owner": "", "lease_expires_at": nil, "updated_at": now,
+		"status": "completed", "completed_at": now, "post_request_json": nil,
+		"lease_owner": "", "lease_expires_at": nil, "updated_at": now,
 	}
 }
 

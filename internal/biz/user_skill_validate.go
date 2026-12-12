@@ -2,6 +2,7 @@ package biz
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -65,6 +66,9 @@ func validateSynthesizedSkill(candidate *SkillCandidate, sessions []Session, mes
 
 // validateSynthesizedSkillStructure 只校验不依赖会话证据的结构部分，供 CreateAuto 兜底。
 func validateSynthesizedSkillStructure(candidate SkillCandidate) error {
+	if math.IsNaN(candidate.Confidence) || math.IsInf(candidate.Confidence, 0) || candidate.Confidence < 0 || candidate.Confidence > 1 {
+		return invalid("skill confidence must be between 0 and 1")
+	}
 	name := strings.TrimSpace(candidate.Name)
 	if !synthesizedSkillNamePattern.MatchString(name) || utf8.RuneCountInString(name) > maxSynthesizedSkillNameLength {
 		return invalid("skill name must be kebab-case, 3-64 characters")
@@ -208,27 +212,33 @@ func validateSkillEvidence(evidence []SkillEvidence, sessions []Session, message
 	if len(evidence) < 2 {
 		return invalid("skill requires at least 2 evidence quotes")
 	}
-	titles := make(map[string]uuid.UUID, len(sessions))
+	titles := make(map[string][]uuid.UUID, len(sessions))
 	for _, session := range sessions {
 		title := strings.TrimSpace(session.Title)
 		if title == "" {
 			title = "(无标题)"
 		}
-		titles[normalizeEvidenceText(title)] = session.ID
+		key := normalizeEvidenceText(title)
+		titles[key] = append(titles[key], session.ID)
 	}
 	for _, item := range evidence {
 		quote := normalizeEvidenceText(item.Quote)
 		if utf8.RuneCountInString(quote) < minSynthesizedEvidenceQuoteRunes {
 			return invalid("evidence quote must contain at least %d characters", minSynthesizedEvidenceQuoteRunes)
 		}
-		sessionID, ok := titles[normalizeEvidenceText(item.Session)]
+		sessionIDs, ok := titles[normalizeEvidenceText(item.Session)]
 		if !ok {
 			return invalid("evidence session %q is not part of this synthesis run", item.Session)
 		}
 		found := false
-		for _, message := range messagesBySession[sessionID] {
-			if strings.Contains(normalizeEvidenceText(message.Content), quote) {
-				found = true
+		for _, sessionID := range sessionIDs {
+			for _, message := range messagesBySession[sessionID] {
+				if strings.Contains(normalizeEvidenceText(message.Content), quote) {
+					found = true
+					break
+				}
+			}
+			if found {
 				break
 			}
 		}

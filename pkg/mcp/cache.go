@@ -107,7 +107,10 @@ func (c *ClientCache) Get(ctx context.Context, key string, build func(context.Co
 					c.mu.Unlock()
 					return client, tools, nil
 				}
-				// 过期条目直接移除，由当前调用重新发现。
+				// 过期条目直接移除并释放自定义连接池，由当前调用重新发现。
+				if entry.client != nil {
+					entry.client.CloseIdleConnections()
+				}
 				delete(c.entries, key)
 			} else {
 				// 已有并发发现进行中，等待其完成后重新读取缓存。
@@ -157,6 +160,9 @@ func (c *ClientCache) Invalidate(key string) {
 		return
 	}
 	c.mu.Lock()
+	if entry := c.entries[key]; entry != nil && entry.client != nil {
+		entry.client.CloseIdleConnections()
+	}
 	delete(c.entries, key)
 	c.mu.Unlock()
 }
@@ -169,6 +175,9 @@ func (c *ClientCache) evictLocked() {
 	now := time.Now()
 	for key, entry := range c.entries {
 		if entry.ready == nil && !now.Before(entry.expires) {
+			if entry.client != nil {
+				entry.client.CloseIdleConnections()
+			}
 			delete(c.entries, key)
 		}
 	}
@@ -185,6 +194,9 @@ func (c *ClientCache) evictLocked() {
 		}
 		if oldestKey == "" {
 			return
+		}
+		if evicted := c.entries[oldestKey]; evicted != nil && evicted.client != nil {
+			evicted.client.CloseIdleConnections()
 		}
 		delete(c.entries, oldestKey)
 	}

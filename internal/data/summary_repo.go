@@ -503,7 +503,11 @@ func (r *SessionRepository) CountMessagesThrough(ctx context.Context, userID, se
 // ListSummaryCandidateSessions 按最近活跃时间返回需要检查摘要进度的会话。
 // 只返回活跃且未禁用记忆的会话；是否真正达到阈值由规划器再次判断。
 func (r *SessionRepository) ListSummaryCandidateSessions(ctx context.Context, limit int) ([]biz.SummarySessionRef, error) {
-	limit = NormalizeLimit(limit)
+	if limit <= 0 {
+		limit = 200
+	} else if limit > 500 {
+		limit = 500
+	}
 	var rows []struct {
 		UserID    uuid.UUID
 		SessionID uuid.UUID
@@ -512,7 +516,7 @@ func (r *SessionRepository) ListSummaryCandidateSessions(ctx context.Context, li
 		return tx.Raw(`
 SELECT s.user_id, s.id AS session_id
 FROM sessions s
-WHERE s.status = ? AND s.memory_policy <> ?
+WHERE s.status = ? AND s.memory_policy <> ? AND NOT s.feishu_group_projection
   AND EXISTS (
     SELECT 1 FROM messages m
     WHERE m.session_id = s.id AND m.user_id = s.user_id AND m.deleted_at IS NULL

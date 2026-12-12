@@ -292,7 +292,8 @@ func TestSnapshotUserSkillsInjected(t *testing.T) {
 		t.Fatal("user skill id must be parsed")
 	}
 	var builder strings.Builder
-	appendSkillSection(&builder, skills)
+	remaining := maxSkillsTotalTokens
+	appendSkillSection(&builder, skills, "测试头", &remaining)
 	if !strings.Contains(builder.String(), "测试技能") || !strings.Contains(builder.String(), "按步骤执行。") {
 		t.Fatalf("user skill prompt not injected: %s", builder.String())
 	}

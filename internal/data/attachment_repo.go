@@ -216,7 +216,6 @@ func (r *AttachmentRepository) AttachToMessage(ctx context.Context, userID, sess
 	if len(attachmentIDs) == 0 {
 		return nil
 	}
-	var affected int64
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
 		result := tx.Model(&attachmentModel{}).
 			Where("user_id = ? AND session_id = ? AND message_id IS NULL AND id IN ?", userID, sessionID, attachmentIDs).
@@ -224,14 +223,14 @@ func (r *AttachmentRepository) AttachToMessage(ctx context.Context, userID, sess
 		if result.Error != nil {
 			return result.Error
 		}
-		affected = result.RowsAffected
+		// 必须在事务内校验影响行数，任一附件缺失或已被并发绑定时整体回滚，避免留下半绑定状态。
+		if result.RowsAffected != int64(len(attachmentIDs)) {
+			return fmt.Errorf("%w: attachments are missing or already bound to a message", biz.ErrResourceConflict)
+		}
 		return nil
 	})
 	if err != nil {
 		return catalogError("attach attachments", err)
-	}
-	if affected != int64(len(attachmentIDs)) {
-		return fmt.Errorf("%w: attachments are missing or already bound to a message", biz.ErrResourceConflict)
 	}
 	return nil
 }

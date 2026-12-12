@@ -326,6 +326,9 @@ func (w *DeletionWorker) loop(ctx context.Context) {
 
 // ProcessOne 认领并处理至多一个删除请求。
 func (w *DeletionWorker) ProcessOne(ctx context.Context) (bool, error) {
+	if IsDraining() {
+		return false, nil
+	}
 	request, claimed, err := w.requests.Claim(ctx, w.config.WorkerID, w.config.Lease, w.clock())
 	if err != nil {
 		return false, err
@@ -339,11 +342,15 @@ func (w *DeletionWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 按资源类型执行清理，成功写完成事件，失败按预算退避。
 func (w *DeletionWorker) handle(ctx context.Context, request DeletionRequest) {
+	finishJob := beginJob()
+	jobOutcome := "success"
+	defer func() { finishJob(jobOutcome) }()
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// 单次 panic 不得终止进程：记录堆栈后把请求退回重试，避免请求停留在租约里无人推进。
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			jobOutcome = "failure"
 			w.logger.Error("deletion request panicked", "request_id", request.ID,
 				"panic", fmt.Sprint(recovered), "stack", string(debug.Stack()))
 			cancel()
@@ -406,10 +413,12 @@ func (w *DeletionWorker) handle(ctx context.Context, request DeletionRequest) {
 	}
 
 	if err != nil {
+		jobOutcome = "failure"
 		if errors.Is(err, ErrDeletionUnsupported) {
 			w.logger.Warn("deletion request is unsupported; failing permanently", "request_id", request.ID, "error", err)
+			// 传入零值 retryAt 告知仓储直接进入 failed，避免不支持的删除类型继续空转重试。
 			_ = w.requests.Fail(context.WithoutCancel(ctx), request.ID, w.config.WorkerID, request.FencingToken,
-				w.clock(), sanitizeExecutionError(err), w.clock())
+				time.Time{}, sanitizeExecutionError(err), w.clock())
 			return
 		}
 		retryAt := w.clock().Add(backoffDelay(request.Attempts))

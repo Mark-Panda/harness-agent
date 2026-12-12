@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
+	"github.com/Mark-Panda/harness-agent/pkg/einoext"
 	"github.com/Mark-Panda/harness-agent/pkg/mcp"
 	"github.com/google/uuid"
 )
@@ -56,7 +57,8 @@ func (w *ExecutionWorker) expiredRunSettlement(ctx context.Context, run Run) (Ru
 			return RunJobSettlement{}, err
 		}
 		for _, approval := range approvals {
-			if approval.Status == ApprovalExecuting {
+			if approval.Status == ApprovalExecuting ||
+				((approval.Status == ApprovalExecuted || approval.Status == ApprovalFailed) && approval.DeliveredAt == nil) {
 				return unknown, nil
 			}
 		}
@@ -200,7 +202,7 @@ func (w *ExecutionWorker) recoverUndispatchedReactTools(ctx context.Context, run
 		if message.Role != MessageAssistant || message.RunID == nil || *message.RunID != run.ID {
 			continue
 		}
-		for _, call := range messageToolCalls(message.ToolCalls) {
+		for _, call := range rawMessageToolCalls(message.ToolCalls) {
 			callOccurrences[call.ID]++
 			if _, exists := results[index][call.ID]; !exists {
 				recovered = append(recovered, reactToolRecovery{assistantID: message.ID, call: call})
@@ -252,9 +254,18 @@ func (w *ExecutionWorker) recoverUndispatchedReactTool(ctx context.Context, run 
 	key := approvalIdempotencyKey(run.ID, call.ID)
 	toolContext := mcp.WithIdempotencyKey(ctx, key)
 	toolContext = react.WithToolCall(toolContext, call.ID, call.Name)
-	output, invokeErr := tool.Invoke(toolContext, call.Arguments)
+	var (
+		output    json.RawMessage
+		invokeErr error
+	)
+	if len(call.Arguments) == 0 || !json.Valid(call.Arguments) {
+		// 原始工具调用参数不是合法 JSON 时绝不回退为空对象执行，避免无参默认触发副作用。
+		invokeErr = &react.InvalidArgumentsError{Detail: "tool arguments must be valid JSON"}
+	} else {
+		output, invokeErr = tool.Invoke(toolContext, call.Arguments)
+	}
 	status := "completed"
-	content := string(output)
+	content := einoext.TruncateToolOutput(string(output))
 	errorMessage := ""
 	if invokeErr != nil {
 		if errors.Is(invokeErr, react.ErrApprovalRequired) || errors.Is(invokeErr, react.ErrToolInfrastructure) {
@@ -274,7 +285,7 @@ func (w *ExecutionWorker) recoverUndispatchedReactTool(ctx context.Context, run 
 		errorMessage = sanitizeExecutionError(invokeErr)
 		payload := map[string]any{"error": status, "detail": errorMessage}
 		if len(output) > 0 {
-			payload["output"] = string(output)
+			payload["output"] = einoext.TruncateToolOutput(string(output))
 		}
 		encoded, _ := json.Marshal(payload)
 		content = string(encoded)
@@ -311,4 +322,20 @@ func missingReactToolResult(run Run, callID, toolName string, steps []ExecutionS
 		}
 	}
 	return nil
+}
+
+// rawMessageToolCalls 保留持久化工具调用中的原始参数字符串，不做空对象静默改写，
+// 供崩溃恢复路径检测畸形 JSON 并直接返回 InvalidArgumentsError。
+func rawMessageToolCalls(rawCalls []map[string]any) []react.ToolCall {
+	calls := make([]react.ToolCall, 0, len(rawCalls))
+	for _, raw := range rawCalls {
+		id, _ := raw["id"].(string)
+		name, _ := raw["name"].(string)
+		arguments, _ := raw["arguments"].(string)
+		if id == "" || name == "" {
+			continue
+		}
+		calls = append(calls, react.ToolCall{ID: id, Name: name, Arguments: json.RawMessage(arguments)})
+	}
+	return calls
 }

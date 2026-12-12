@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mark-Panda/harness-agent/internal/biz"
+	"github.com/Mark-Panda/harness-agent/internal/platform/observability"
 	"github.com/google/uuid"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -92,7 +94,11 @@ func (r *JobRepository) EnqueueRun(ctx context.Context, userID, runID uuid.UUID,
 	if availableAt.IsZero() {
 		availableAt = time.Now().UTC()
 	}
-	payload, err := json.Marshal(map[string]any{"run_id": runID.String(), "user_id": userID.String()})
+	jobPayload := map[string]any{"run_id": runID.String(), "user_id": userID.String()}
+	if carrier := observability.InjectTraceCarrier(ctx); len(carrier) > 0 {
+		jobPayload["trace"] = carrier
+	}
+	payload, err := json.Marshal(jobPayload)
 	if err != nil {
 		return err
 	}
@@ -207,15 +213,15 @@ func (r *JobRepository) EnqueueSummary(ctx context.Context, task biz.SummaryTask
 	}
 	if duplicated {
 		// 去重键可能指向已终止但未产出摘要的旧任务（生成被永久拒绝或版本落后被跳过），
-		// 仅“视为成功”会让同一来源范围被永久吸收，摘要再也无法推进；此处按尝试次数重新激活。
-		return r.rearmTerminalSummaryJob(ctx, dedupe, availableAt)
+		// 仅“视为成功”会让同一来源范围被永久吸收，摘要再也无法推进；此处按尝试次数重新激活并同步最新载荷（含 base_version）。
+		return r.rearmTerminalSummaryJob(ctx, dedupe, payload, availableAt)
 	}
 	return nil
 }
 
-// rearmTerminalSummaryJob 把同一来源指纹下已终止的摘要任务重新置为待处理。
+// rearmTerminalSummaryJob 把同一来源指纹下已终止的摘要任务重新置为待处理并刷新最新 payload。
 // attempts 保留并由领取流程递增，达到 max_attempts 后不再激活，避免永久失败的会话无限调用模型。
-func (r *JobRepository) rearmTerminalSummaryJob(ctx context.Context, dedupe string, availableAt time.Time) error {
+func (r *JobRepository) rearmTerminalSummaryJob(ctx context.Context, dedupe string, payload []byte, availableAt time.Time) error {
 	now := time.Now().UTC()
 	if availableAt.Before(now) {
 		availableAt = now
@@ -223,10 +229,11 @@ func (r *JobRepository) rearmTerminalSummaryJob(ctx context.Context, dedupe stri
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
 		return tx.Exec(`
 UPDATE jobs SET status = 'pending',
+  payload = ?::jsonb,
   available_at = GREATEST(?::timestamptz, ?::timestamptz + (LEAST(attempts, 10) * interval '1 minute')),
   lease_owner = '', lease_expires_at = NULL, last_error = '', updated_at = ?
 WHERE dedupe_key = ? AND status IN ('completed', 'failed', 'dead') AND attempts < max_attempts`,
-			availableAt, now, now, dedupe).Error
+			string(payload), availableAt, now, now, dedupe).Error
 	})
 	return catalogError("rearm summary job", err)
 }
@@ -354,6 +361,25 @@ func (r *JobRepository) Claim(ctx context.Context, workerID string, jobType stri
 	}
 	var record claimed
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		// 先将已耗尽尝试次数且租约过期的非 run:* 作业收割为 dead，
+		// 否则其滞留队头后 Claim 递增 attempts 会持续触发 CHECK (attempts <= max_attempts) 导致整条队列死锁。
+		reapQuery := `
+WITH expired_exhausted AS (
+  SELECT id FROM jobs
+  WHERE job_type = ?
+    AND status = 'running'
+    AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+    AND attempts >= max_attempts
+    AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'run:%')
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs SET status = 'dead',
+  last_error = CASE WHEN last_error = '' THEN 'worker lease expired on final attempt' ELSE last_error END,
+  completed_at = ?, lease_owner = '', lease_expires_at = NULL, updated_at = ?
+FROM expired_exhausted WHERE jobs.id = expired_exhausted.id`
+		if err := tx.Exec(reapQuery, jobType, now, now, now).Error; err != nil {
+			return err
+		}
 		// 先锁定可领取行，再更新租约与 fencing token；SKIP LOCKED 避免多 Worker 阻塞。
 		query := `
 WITH candidate AS (
@@ -361,8 +387,8 @@ WITH candidate AS (
     (j.attempts >= j.max_attempts OR j.payload->'run_settlement' IS NOT NULL OR j.status = 'dead')) AS settlement_only
   FROM jobs AS j
   WHERE j.job_type = ? AND (
-    (j.status = 'pending' AND j.available_at <= ?)
-    OR (j.status = 'running' AND (j.lease_expires_at IS NULL OR j.lease_expires_at < ?))
+    (j.status = 'pending' AND j.available_at <= ? AND (j.attempts < j.max_attempts OR (j.dedupe_key IS NOT NULL AND j.dedupe_key LIKE 'run:%')))
+    OR (j.status = 'running' AND (j.lease_expires_at IS NULL OR j.lease_expires_at < ?) AND (j.attempts < j.max_attempts OR (j.dedupe_key IS NOT NULL AND j.dedupe_key LIKE 'run:%')))
     OR (j.status = 'dead' AND j.dedupe_key LIKE 'run:%' AND EXISTS (
       SELECT 1 FROM agent_runs AS ar WHERE ar.user_id = j.user_id
         AND j.dedupe_key = 'run:' || ar.id::text
@@ -510,9 +536,7 @@ func (r *JobRepository) DeferRunSettlement(ctx context.Context, job biz.Job, set
 
 // Fail 记录失败：预算内退回 pending 并按指数退避延后，超出预算进入 dead 等待人工重放。
 func (r *JobRepository) Fail(ctx context.Context, jobID uuid.UUID, workerID string, fencingToken int64, retryAt time.Time, reason string, now time.Time) error {
-	if len(reason) > 1024 {
-		reason = reason[:1024]
-	}
+	reason = truncateValidUTF8Bytes(reason, 1024)
 	if retryAt.IsZero() {
 		retryAt = now
 	}
@@ -537,6 +561,20 @@ func (r *JobRepository) Fail(ctx context.Context, jobID uuid.UUID, workerID stri
 		return nil
 	})
 	return catalogError("fail job", err)
+}
+
+// truncateValidUTF8Bytes 在不超过 maxBytes 字节的前提下沿 UTF-8 字符边界安全截断，
+// 防止多字节字符被截断引发 PostgreSQL SQLSTATE 22021 拒绝写入。
+func truncateValidUTF8Bytes(value string, maxBytes int) string {
+	value = strings.ToValidUTF8(value, "")
+	if maxBytes <= 0 || len(value) <= maxBytes {
+		return value
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
 }
 
 // 编译期断言执行队列接口实现。

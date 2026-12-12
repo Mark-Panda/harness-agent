@@ -10,6 +10,7 @@ import (
 	"github.com/Mark-Panda/harness-agent/internal/biz"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // deletionRequestModel 对应 deletion_requests 表：异步删除编排记录。
@@ -165,10 +166,26 @@ func (r *DeletionRepository) Claim(ctx context.Context, workerID string, lease t
 	}
 	var record claimed
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		// 先将末次尝试且租约过期的删除请求收割为 failed，避免 Claim 递增 attempts 违反 CHECK (attempts <= max_attempts) 阻塞全队列。
+		reapQuery := `
+WITH expired_exhausted AS (
+  SELECT id FROM deletion_requests
+  WHERE status = 'running'
+    AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+    AND attempts >= max_attempts
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE deletion_requests SET status = 'failed',
+  last_error = CASE WHEN last_error = '' THEN 'deletion worker lease expired on final attempt' ELSE last_error END,
+  completed_at = ?, lease_owner = '', lease_expires_at = NULL, updated_at = ?
+FROM expired_exhausted WHERE deletion_requests.id = expired_exhausted.id`
+		if err := tx.Exec(reapQuery, now, now, now).Error; err != nil {
+			return err
+		}
 		query := `
 WITH candidate AS (
   SELECT id FROM deletion_requests
-  WHERE (
+  WHERE attempts < max_attempts AND (
     (status = 'pending' AND available_at <= ?)
     OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
   )
@@ -234,19 +251,18 @@ func (r *DeletionRepository) Complete(ctx context.Context, requestID uuid.UUID, 
 	return catalogError("complete deletion request", err)
 }
 
-// Fail 记录失败并在预算内退避，超出预算进入 failed。
+// Fail 记录失败并在预算内退避，超出预算或调用方传入零值 retryAt（永久性错误）时直接进入 failed。
 func (r *DeletionRepository) Fail(ctx context.Context, requestID uuid.UUID, workerID string, fencingToken int64, retryAt time.Time, reason string, now time.Time) error {
-	if len(reason) > 1024 {
-		reason = reason[:1024]
-	}
-	status := string(biz.DeletionPending)
+	reason = truncateValidUTF8Bytes(reason, 1024)
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
 		var record deletionRequestModel
-		if err := tx.First(&record, "id = ? AND status = 'running' AND lease_owner = ? AND fencing_token = ?",
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&record,
+			"id = ? AND status = 'running' AND lease_owner = ? AND fencing_token = ?",
 			requestID, workerID, fencingToken).Error; err != nil {
 			return err
 		}
-		if record.Attempts >= record.MaxAttempts {
+		status := string(biz.DeletionPending)
+		if retryAt.IsZero() || record.Attempts >= record.MaxAttempts {
 			status = string(biz.DeletionFailed)
 		}
 		updates := map[string]any{
@@ -257,7 +273,16 @@ func (r *DeletionRepository) Fail(ctx context.Context, requestID uuid.UUID, work
 		} else {
 			updates["completed_at"] = now
 		}
-		return tx.Model(&deletionRequestModel{}).Where("id = ?", requestID).Updates(updates).Error
+		result := tx.Model(&deletionRequestModel{}).
+			Where("id = ? AND status = 'running' AND lease_owner = ? AND fencing_token = ?", requestID, workerID, fencingToken).
+			Updates(updates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("%w: deletion lease is no longer valid", biz.ErrResourceConflict)
+		}
+		return nil
 	})
 	return catalogError("fail deletion request", err)
 }
@@ -441,16 +466,25 @@ func (e *DeletionExecutor) DeleteAccount(ctx context.Context, userID uuid.UUID) 
 			"DELETE FROM agent_runs WHERE user_id = ?",
 			"DELETE FROM memory_vectors WHERE user_id = ?",
 			"DELETE FROM memory_facts WHERE user_id = ?",
+			"DELETE FROM user_memory_state WHERE user_id = ?",
 			"DELETE FROM session_summaries WHERE user_id = ?",
+			"DELETE FROM attachments WHERE user_id = ?",
 			"DELETE FROM messages WHERE user_id = ?",
 			"DELETE FROM session_members WHERE user_id = ?",
 			"DELETE FROM sessions WHERE user_id = ?",
 			"DELETE FROM agent_mcps WHERE user_id = ?",
 			"DELETE FROM agent_skills WHERE user_id = ?",
+			"DELETE FROM user_skill_files WHERE user_id = ?",
+			"DELETE FROM user_skill_revisions WHERE user_id = ?",
+			"DELETE FROM user_skill_synthesis_runs WHERE user_id = ?",
+			"DELETE FROM user_skill_synthesis_settings WHERE user_id = ?",
+			"DELETE FROM user_skill_synthesis_state WHERE user_id = ?",
+			"DELETE FROM user_skills WHERE user_id = ?",
 			// Agent 维度预算按 scope_id 关联用户 Agent，必须在删除 agents 之前清理，否则成为孤儿计数。
 			"DELETE FROM usage_counters WHERE scope = 'user' AND scope_id = ?",
 			"DELETE FROM usage_counters WHERE scope = 'agent' AND scope_id IN (SELECT id FROM agents WHERE user_id = ?)",
 			"DELETE FROM agents WHERE user_id = ?",
+			"DELETE FROM feishu_bots WHERE owner_user_id = ?",
 			"DELETE FROM idempotency_keys WHERE user_id = ?",
 			"DELETE FROM refresh_tokens WHERE user_id = ?",
 			// 事件在身份解析前被忽略时不会绑定 user_id；按发言人 open_id 关联清理，

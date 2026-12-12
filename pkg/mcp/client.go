@@ -180,6 +180,22 @@ func NewClient(endpoint, authHeader, authValue string, timeout time.Duration, op
 	return NewClientWithHeaders(endpoint, headers, timeout, options...)
 }
 
+// newSafeMCPTransport 构造共享的安全 MCP Transport：禁用代理，并在拨号期强制校验解析后的 IP。
+func newSafeMCPTransport(allowPrivate bool) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	if transport.MaxIdleConnsPerHost < 32 {
+		transport.MaxIdleConnsPerHost = 32
+	}
+	transport.DialContext = safeDialContextWithPolicy(30*time.Second, allowPrivate)
+	return transport
+}
+
+var (
+	publicMCPTransport  = newSafeMCPTransport(false)
+	privateMCPTransport = newSafeMCPTransport(true)
+)
+
 // NewClientWithHeaders 使用完整鉴权头集合构造 MCP 客户端；端点必须是 HTTPS 且不包含用户信息。
 func NewClientWithHeaders(endpoint string, authHeaders http.Header, timeout time.Duration, options ...Option) (*Client, error) {
 	parsed, err := url.Parse(strings.TrimSpace(endpoint))
@@ -189,26 +205,38 @@ func NewClientWithHeaders(endpoint string, authHeaders http.Header, timeout time
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	// MCP 不允许通过代理访问，且拨号阶段再次校验解析后的 IP，防御 DNS 重绑定与内网探测。
-	transport.Proxy = nil
 	client := &Client{endpoint: parsed.String(), authHeaders: authHeaders.Clone()}
-	// 拨号策略在构造完成后读取 allowPrivate，确保 WithAllowPrivateEndpoints 能生效。
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return safeDialContextWithPolicy(timeout, client.allowPrivate)(ctx, network, address)
-	}
-	client.http = &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			// 禁止重定向，避免凭证被转发到未准入的地址。
-			return http.ErrUseLastResponse
-		},
-	}
 	for _, option := range options {
 		option(client)
 	}
+	if client.http == nil {
+		transport := publicMCPTransport
+		if client.allowPrivate {
+			transport = privateMCPTransport
+		}
+		client.http = &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				// 禁止重定向，避免凭证被转发到未准入的地址。
+				return http.ErrUseLastResponse
+			},
+		}
+	}
 	return client, nil
+}
+
+// CloseIdleConnections 释放自定义 Transport 的空闲连接；共享 Transport 不受影响。
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.http == nil || c.http.Transport == nil {
+		return
+	}
+	if c.http.Transport == publicMCPTransport || c.http.Transport == privateMCPTransport {
+		return
+	}
+	if closer, ok := c.http.Transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 // safeDialContext 在拨号前解析并校验目标 IP，默认拒绝内网、回环、链路本地与元数据地址。
@@ -229,22 +257,33 @@ func safeDialContextWithPolicy(timeout time.Duration, allowPrivate bool) func(ct
 			if !allowedMCPIP(ip, allowPrivate) {
 				return nil, fmt.Errorf("%w: private or metadata address", ErrInvalidEndpoint)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr != nil {
+				return nil, fmt.Errorf("%w: dial failed: %w", ErrTransport, dialErr)
+			}
+			return conn, nil
 		}
 		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("%w: resolve host", ErrTransport)
 		}
+		allowedCount := 0
+		var lastDialErr error
 		for _, resolved := range ips {
 			if !allowedMCPIP(resolved.IP, allowPrivate) {
 				continue
 			}
+			allowedCount++
 			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
+			lastDialErr = dialErr
 		}
-		return nil, fmt.Errorf("%w: no address available", ErrInvalidEndpoint)
+		if allowedCount == 0 {
+			return nil, fmt.Errorf("%w: private or metadata address", ErrInvalidEndpoint)
+		}
+		return nil, fmt.Errorf("%w: dial failed: %w", ErrTransport, lastDialErr)
 	}
 }
 
@@ -512,6 +551,9 @@ func (c *Client) notifyLocked(ctx context.Context, method string, params any) er
 	c.applyAuth(request)
 	response, err := c.http.Do(request)
 	if err != nil {
+		if errors.Is(err, ErrInvalidEndpoint) {
+			return fmt.Errorf("%w: blocked endpoint", ErrInvalidEndpoint)
+		}
 		return fmt.Errorf("%w: transport failure", ErrTransport)
 	}
 	defer response.Body.Close()
@@ -573,6 +615,10 @@ func (c *Client) roundTrip(ctx context.Context, id int64, sessionID, method stri
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
+		// 拨号前被 SSRF 拦截时从未建立 TCP 连接，不得归类为 ErrTransport（否则上层误判为副作用未知并进入人工对账）。
+		if errors.Is(err, ErrInvalidEndpoint) {
+			return rpcResponse{}, "", fmt.Errorf("%w: blocked endpoint", ErrInvalidEndpoint)
+		}
 		return rpcResponse{}, "", fmt.Errorf("%w: transport failure", ErrTransport)
 	}
 	defer response.Body.Close()

@@ -327,7 +327,7 @@ func (r *ToolApprovalRepository) FinishApprovalExecution(ctx context.Context, us
 		updates := map[string]any{
 			"status": string(status), "error_code": errorCode, "error_message": errorMessage, "updated_at": now,
 		}
-		if status == biz.ApprovalExecuted && len(result) > 0 && json.Valid(result) {
+		if len(result) > 0 && json.Valid(result) {
 			updates["result_json"] = datatypes.JSON(result)
 		}
 		resultRow := tx.Model(&toolApprovalModel{}).

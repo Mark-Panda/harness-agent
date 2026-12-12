@@ -602,6 +602,9 @@ func (w *FactExtractionWorker) loop(ctx context.Context) {
 
 // ProcessOne 认领并处理至多一个事实提取任务。
 func (w *FactExtractionWorker) ProcessOne(ctx context.Context) (bool, error) {
+	if IsDraining() {
+		return false, nil
+	}
 	job, claimed, err := w.jobs.Claim(ctx, w.config.WorkerID, w.config.JobType, w.config.Lease, w.clock())
 	if err != nil {
 		return false, err
@@ -615,6 +618,8 @@ func (w *FactExtractionWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 加载来源消息、提取事实并按策略写入，全程续约并在关键写入前检查 fencing 租约。
 func (w *FactExtractionWorker) handle(ctx context.Context, job Job) {
+	finishJob := beginJob()
+	defer finishJob("done")
 	runCtx, lease := beginJobLease(ctx, w.jobs, job, w.config.WorkerID, w.config.Lease, w.config.Heartbeat, w.clock)
 	defer lease.stop()
 	logLeaseLost := func(err error) {

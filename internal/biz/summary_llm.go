@@ -75,7 +75,7 @@ func (g *SummaryLLMGenerator) WithUsageRecorder(recorder UsageRecorder) *Summary
 	return g
 }
 
-// resolvedSummaryModel 是解密后可用于摘要调用的模型与凭证。
+// resolvedSummaryModel 是解密后可用于摘要/事实提取调用的模型与凭证。
 type resolvedSummaryModel struct {
 	providerID      uuid.UUID
 	modelID         string
@@ -86,30 +86,56 @@ type resolvedSummaryModel struct {
 	maxOutput       int
 	inputPrice      float64
 	outputPrice     float64
+	disableThinking bool
 }
 
 // summaryContextSafetyMarginTokens 为 Token 估算误差与供应商协议开销预留固定安全余量。
 const summaryContextSafetyMarginTokens = 256
 
-// Summarize 解析模型候选、按 Token 分块生成并进行分层归并。
+// Summarize 按策略优先级解析合规模型候选，并在主候选失败或限流时自动回退至备选候选。
 func (g *SummaryLLMGenerator) Summarize(ctx context.Context, userID, sessionID uuid.UUID, previous string, messages []Message) (SummaryGeneration, error) {
 	if len(messages) == 0 {
 		return SummaryGeneration{}, fmt.Errorf("%w: summary requires at least one message", ErrSummaryPermanent)
 	}
-	resolved, err := resolveSessionModel(ctx, g.runs, g.providers, g.opener, userID, sessionID)
+	candidates, err := resolveSessionModels(ctx, g.runs, g.providers, g.opener, userID, sessionID)
 	if err != nil {
 		return SummaryGeneration{}, err
 	}
-	if g.limiter != nil {
-		release, acquired, err := g.limiter.TryAcquire(ctx, "provider:"+resolved.providerID.String())
-		if err != nil {
-			// 舱壁存储故障时降级放行，与执行 Worker 的失败开放策略一致。
-		} else if !acquired {
-			return SummaryGeneration{}, ErrSummaryProviderBusy
-		} else if release != nil {
-			defer release()
+	var lastTemporary error
+	var lastTerminal error
+	for _, resolved := range candidates {
+		generation, callErr := g.summarizeWithCandidate(ctx, userID, previous, messages, resolved)
+		if callErr == nil {
+			return generation, nil
+		}
+		if ctx.Err() != nil {
+			return SummaryGeneration{}, ctx.Err()
+		}
+		if errors.Is(callErr, ErrBudgetExceeded) {
+			return SummaryGeneration{}, callErr
+		}
+		if errors.Is(callErr, ErrSummaryPermanent) || errors.Is(callErr, ErrSummaryModelUnavailable) {
+			lastTerminal = callErr
+		} else {
+			lastTemporary = callErr
 		}
 	}
+	if lastTemporary != nil {
+		return SummaryGeneration{}, lastTemporary
+	}
+	if lastTerminal != nil {
+		return SummaryGeneration{}, lastTerminal
+	}
+	return SummaryGeneration{}, fmt.Errorf("%w: no compatible candidate succeeded", ErrSummaryModelUnavailable)
+}
+
+// summarizeWithCandidate 使用单个已解析候选执行分块摘要与分层归并。
+func (g *SummaryLLMGenerator) summarizeWithCandidate(ctx context.Context, userID uuid.UUID, previous string, messages []Message, resolved resolvedSummaryModel) (SummaryGeneration, error) {
+	release, acquired := acquireProviderSlot(ctx, g.limiter, resolved.providerID)
+	if !acquired {
+		return SummaryGeneration{}, ErrSummaryProviderBusy
+	}
+	defer release()
 	client, err := model.NewClient(resolved.baseURL, resolved.apiKey, g.config.RequestTimeout)
 	if err != nil {
 		return SummaryGeneration{}, fmt.Errorf("%w: %v", ErrSummaryModelUnavailable, err)
@@ -314,7 +340,7 @@ func (g *SummaryLLMGenerator) call(ctx context.Context, client *model.Client, re
 		Model: model.ModelRef{
 			ProviderID: resolved.providerID.String(), ModelID: resolved.modelID,
 			RemoteModelName: resolved.remoteModelName, ContextWindowTokens: resolved.contextWindow,
-			MaxOutputTokens: resolved.maxOutput,
+			MaxOutputTokens: resolved.maxOutput, DisableThinking: resolved.disableThinking,
 		},
 		Temperature: g.config.Temperature, MaxOutputTokens: maxOutput,
 	}
@@ -354,29 +380,33 @@ func (g *SummaryLLMGenerator) call(ctx context.Context, client *model.Client, re
 	return response, nil
 }
 
-// resolveSessionModel 读取会话最近一次 Run 的模型快照并解密首个可用候选凭证。
-// 摘要与事实提取共用同一解析逻辑，保证异步记忆任务与执行路由使用一致的模型来源。
-func resolveSessionModel(ctx context.Context, runs RunRepository, providers ProviderCredentialRepository,
-	opener CredentialOpener, userID, sessionID uuid.UUID) (resolvedSummaryModel, error) {
+// resolveSessionModels 读取会话最近一次 Run 的模型快照，按优先级解析所有满足合规约束的可用候选。
+// 摘要与事实提取共用同一解析逻辑，确保数据区域、最小上下文窗口与思考关闭能力与主链路保持一致。
+func resolveSessionModels(ctx context.Context, runs RunRepository, providers ProviderCredentialRepository,
+	opener CredentialOpener, userID, sessionID uuid.UUID) ([]resolvedSummaryModel, error) {
 	page, err := runs.ListRuns(ctx, userID, sessionID, 1, "")
 	if err != nil {
-		return resolvedSummaryModel{}, err
+		return nil, err
 	}
 	if len(page.Items) == 0 {
-		return resolvedSummaryModel{}, fmt.Errorf("%w: session has no run to inherit a model policy", ErrSummaryModelUnavailable)
+		return nil, fmt.Errorf("%w: session has no run to inherit a model policy", ErrSummaryModelUnavailable)
 	}
 	encoded, err := json.Marshal(page.Items[0].ModelPolicySnapshot)
 	if err != nil {
-		return resolvedSummaryModel{}, fmt.Errorf("%w: encode policy snapshot", ErrSummaryPermanent)
+		return nil, fmt.Errorf("%w: encode policy snapshot", ErrSummaryPermanent)
 	}
 	var document policySnapshotDocument
 	if err := json.Unmarshal(encoded, &document); err != nil || len(document.Candidates) == 0 {
-		return resolvedSummaryModel{}, fmt.Errorf("%w: policy snapshot has no candidates", ErrSummaryModelUnavailable)
+		return nil, fmt.Errorf("%w: policy snapshot has no candidates", ErrSummaryModelUnavailable)
 	}
-	// 与执行路由保持相同优先级顺序，摘要优先使用主候选模型。
+	// 与执行路由保持相同优先级顺序，优先使用主候选并在故障时回退至备选候选。
 	sort.SliceStable(document.Candidates, func(i, j int) bool {
 		return document.Candidates[i].Priority < document.Candidates[j].Priority
 	})
+	credentials := make(map[uuid.UUID]string)
+	bases := make(map[uuid.UUID]string)
+	unavailable := make(map[uuid.UUID]bool)
+	resolved := make([]resolvedSummaryModel, 0, len(document.Candidates))
 	for _, candidate := range document.Candidates {
 		providerID, err := uuid.Parse(candidate.ProviderID)
 		if err != nil {
@@ -385,28 +415,61 @@ func resolveSessionModel(ctx context.Context, runs RunRepository, providers Prov
 		if _, err := uuid.Parse(candidate.ModelID); err != nil {
 			continue
 		}
-		if candidate.ContextWindowTokens < MinGenerationContextTokens || candidate.MaxOutputTokens <= 0 {
+		if candidate.ContextWindowTokens < MinGenerationContextTokens ||
+			candidate.ContextWindowTokens < document.MinContextTokens ||
+			candidate.MaxOutputTokens <= 0 {
 			continue
 		}
-		provider, credential, err := providers.GetProviderCredential(ctx, providerID)
-		if err != nil || provider.Status != ProviderEnabled {
+		// 数据区域合规硬过滤：与主链路 buildCandidates 保持一致，防止后台摘要/事实提取泄露至不合规区域。
+		if region, regionErr := candidateDataRegion(candidate.Constraints); regionErr != nil ||
+			(region != "" && candidate.DataRegion != region) {
 			continue
 		}
-		if candidate.ProviderBaseURL != "" && candidate.ProviderBaseURL != provider.BaseURL {
+		if unavailable[providerID] {
 			continue
 		}
-		plaintext, err := opener.Open(credential.KeyVersion, credential.Encrypted)
-		if err != nil || len(plaintext) == 0 {
+		apiKey, exists := credentials[providerID]
+		if !exists {
+			provider, credential, err := providers.GetProviderCredential(ctx, providerID)
+			if err != nil || provider.Status != ProviderEnabled {
+				unavailable[providerID] = true
+				continue
+			}
+			plaintext, err := opener.Open(credential.KeyVersion, credential.Encrypted)
+			if err != nil || len(plaintext) == 0 {
+				unavailable[providerID] = true
+				continue
+			}
+			apiKey = string(plaintext)
+			credentials[providerID] = apiKey
+			bases[providerID] = provider.BaseURL
+		}
+		baseURL := bases[providerID]
+		if candidate.ProviderBaseURL != "" && candidate.ProviderBaseURL != baseURL {
 			continue
 		}
-		return resolvedSummaryModel{
+		resolved = append(resolved, resolvedSummaryModel{
 			providerID: providerID, modelID: candidate.ModelID, remoteModelName: candidate.RemoteModelName,
-			baseURL: provider.BaseURL, apiKey: string(plaintext),
+			baseURL: baseURL, apiKey: apiKey,
 			contextWindow: candidate.ContextWindowTokens, maxOutput: candidate.MaxOutputTokens,
 			inputPrice: candidate.InputPricePerMillion, outputPrice: candidate.OutputPricePerMillion,
-		}, nil
+			disableThinking: candidate.Capabilities.DisableThinking,
+		})
 	}
-	return resolvedSummaryModel{}, fmt.Errorf("%w: no compatible enabled provider with decryptable credential", ErrSummaryModelUnavailable)
+	if len(resolved) == 0 {
+		return nil, fmt.Errorf("%w: no compatible enabled provider with decryptable credential", ErrSummaryModelUnavailable)
+	}
+	return resolved, nil
+}
+
+// resolveSessionModel 返回优先级最高的首个合规候选，兼容单候选调用方与单测。
+func resolveSessionModel(ctx context.Context, runs RunRepository, providers ProviderCredentialRepository,
+	opener CredentialOpener, userID, sessionID uuid.UUID) (resolvedSummaryModel, error) {
+	models, err := resolveSessionModels(ctx, runs, providers, opener, userID, sessionID)
+	if err != nil {
+		return resolvedSummaryModel{}, err
+	}
+	return models[0], nil
 }
 
 // toSummaryMessages 把领域消息转换为摘要输入，保留群聊发言人归属。

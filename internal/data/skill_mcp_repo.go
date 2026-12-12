@@ -199,7 +199,10 @@ func (r *CatalogRepository) UpdateMCP(ctx context.Context, actorID uuid.UUID, mc
 		"risk_level": mcp.RiskLevel, "status": mcp.Status,
 		"tool_timeouts": marshalToolTimeouts(mcp.ToolTimeouts), "updated_at": time.Now().UTC(),
 	}
-	if credential != nil {
+	if mcp.AuthType == "none" {
+		updates["auth_credentials_encrypted"] = nil
+		updates["key_version"] = ""
+	} else if credential != nil {
 		updates["auth_credentials_encrypted"] = credential.Encrypted
 		updates["key_version"] = credential.KeyVersion
 	}

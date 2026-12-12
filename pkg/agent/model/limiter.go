@@ -10,3 +10,17 @@ type ConcurrencyLimiter interface {
 	// TryAcquire 非阻塞获取槽位；未获得时返回 false。
 	TryAcquire(ctx context.Context, key string) (release func(), acquired bool, err error)
 }
+
+// ConcurrencyLease 表示支持主动续租的并发槽位，供长任务在心跳中刷新租约。
+type ConcurrencyLease interface {
+	// Renew 刷新当前槽位的租约时长。
+	Renew(ctx context.Context) error
+	// Release 释放当前槽位，重复调用幂等。
+	Release()
+}
+
+// RenewableConcurrencyLimiter 是支持显式续租的并发舱壁可选扩展接口。
+type RenewableConcurrencyLimiter interface {
+	// TryAcquireLease 非阻塞获取可续租槽位；未获得时返回 false。
+	TryAcquireLease(ctx context.Context, key string) (ConcurrencyLease, bool, error)
+}

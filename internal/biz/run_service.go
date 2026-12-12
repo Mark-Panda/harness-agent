@@ -373,6 +373,14 @@ func (s *RunService) createAndEnqueue(ctx context.Context, run Run) (Run, error)
 	if err != nil {
 		return Run{}, err
 	}
+	if run.IdempotencyKey != "" && created.ID != run.ID {
+		// 若命中历史永久幂等键（例如超过 24h TTL 的旧键）且会话或显式触发消息不匹配，
+		// 绝不能静默返回其他会话的旧 Run，必须返回幂等冲突。
+		if created.SessionID != run.SessionID ||
+			(run.TriggerMessageID != nil && (created.TriggerMessageID == nil || *created.TriggerMessageID != *run.TriggerMessageID)) {
+			return Run{}, fmt.Errorf("%w: idempotency key already used by another run", ErrIdempotencyConflict)
+		}
+	}
 	if created.Status != RunQueued {
 		return created, nil
 	}
@@ -409,21 +417,30 @@ func (s *RunService) emitRunEvent(ctx context.Context, run Run, eventType string
 	})
 }
 
-// triggerMessageLookback 解析触发消息时最多回看的消息条数。
-const triggerMessageLookback = 20
+// sessionMessageFinder 是会话仓储的可选单条消息查询能力，避免显式触发消息被消息分页截断。
+type sessionMessageFinder interface {
+	GetMessage(ctx context.Context, userID, sessionID, messageID uuid.UUID) (Message, error)
+}
+
+const (
+	// triggerMessageLookback 解析触发消息时单页拉取的消息条数。
+	triggerMessageLookback = 50
+	// triggerMessageMaxPages 解析触发消息时最多向历史回扫的分页次数（单页 50 条，最多覆盖 1000 条）。
+	triggerMessageMaxPages = 20
+)
 
 // resolveTriggerMessage 确定本次 Run 的输入边界。
 // 显式传入时必须是当前会话内的用户消息；缺省时取最近一条用户消息，
 // 保证排队 Run 不会把创建之后写入的用户消息当成自己的输入。
 func (s *RunService) resolveTriggerMessage(ctx context.Context, userID, sessionID uuid.UUID, provided *uuid.UUID) (*uuid.UUID, *time.Time, error) {
-	page, err := s.sessions.ListMessages(ctx, userID, sessionID, triggerMessageLookback, "")
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, message := range page.Items {
-		if provided != nil {
-			if message.ID != *provided {
-				continue
+	if provided != nil {
+		if finder, ok := s.sessions.(sessionMessageFinder); ok {
+			message, err := finder.GetMessage(ctx, userID, sessionID, *provided)
+			if err != nil {
+				if errors.Is(err, ErrResourceNotFound) {
+					return nil, nil, invalid("trigger message does not belong to the session")
+				}
+				return nil, nil, err
 			}
 			if message.Role != MessageUser {
 				return nil, nil, invalid("trigger message must be a user message")
@@ -431,10 +448,33 @@ func (s *RunService) resolveTriggerMessage(ctx context.Context, userID, sessionI
 			trigger, triggerAt := message.ID, message.CreatedAt
 			return &trigger, &triggerAt, nil
 		}
-		if message.Role == MessageUser {
-			trigger, triggerAt := message.ID, message.CreatedAt
-			return &trigger, &triggerAt, nil
+	}
+	cursor := ""
+	for pageIndex := 0; pageIndex < triggerMessageMaxPages; pageIndex++ {
+		page, err := s.sessions.ListMessages(ctx, userID, sessionID, triggerMessageLookback, cursor)
+		if err != nil {
+			return nil, nil, err
 		}
+		for _, message := range page.Items {
+			if provided != nil {
+				if message.ID != *provided {
+					continue
+				}
+				if message.Role != MessageUser {
+					return nil, nil, invalid("trigger message must be a user message")
+				}
+				trigger, triggerAt := message.ID, message.CreatedAt
+				return &trigger, &triggerAt, nil
+			}
+			if message.Role == MessageUser {
+				trigger, triggerAt := message.ID, message.CreatedAt
+				return &trigger, &triggerAt, nil
+			}
+		}
+		if page.NextCursor == "" || page.NextCursor == cursor {
+			break
+		}
+		cursor = page.NextCursor
 	}
 	if provided != nil {
 		return nil, nil, invalid("trigger message does not belong to the session")
@@ -948,14 +988,15 @@ func (s *RunService) DecideApproval(ctx context.Context, principal Principal, ru
 	if err != nil {
 		return ToolApproval{}, err
 	}
-	// 决策事件与审批状态分开提交：即使事件写入失败，决策结果仍可查询且不会丢失。
+	// 决策事件使用确定性 EventID，重复提交同一决策时通过唯一约束幂等去重。
+	decisionEventID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("run:%s:approval:%s:tool.approval.decided:%s", runID, approvalID, decision)))
 	if _, err := s.repo.AppendEvent(ctx, RunEvent{
-		RunID: runID, UserID: principal.UserID, EventType: "tool.approval.decided",
+		RunID: runID, UserID: principal.UserID, EventID: decisionEventID, EventType: "tool.approval.decided",
 		Payload: map[string]any{
 			"approval_id": approvalID.String(), "tool": updated.ToolName,
 			"tool_call_id": updated.ToolCallID, "decision": string(decision), "status": string(updated.Status),
 		},
-	}); err != nil {
+	}); err != nil && !errors.Is(err, ErrResourceConflict) {
 		return ToolApproval{}, err
 	}
 	pending, err := s.approvals.CountPendingApprovals(ctx, principal.UserID, runID)
@@ -965,11 +1006,10 @@ func (s *RunService) DecideApproval(ctx context.Context, principal Principal, ru
 	if pending > 0 {
 		return updated, nil
 	}
-	// 全部决策完成：把等待审批的 Run 推回 running；已由 Worker 恢复的 Run 保持原状态。
-	if run.Status == RunWaitingApproval {
-		if _, err := s.repo.ResumeRun(ctx, principal.UserID, runID, s.clock()); err != nil && !errors.Is(err, ErrResourceConflict) {
-			return ToolApproval{}, err
-		}
+	// 全部决策完成：无条件尝试把 waiting_approval 推回 running（避免并发暂停造成的陈旧状态漏恢复）；
+	// 若 Run 仍在 running 或已由 Worker 恢复，ResumeRun 返回 ErrResourceConflict 忽略即可。
+	if _, err := s.repo.ResumeRun(ctx, principal.UserID, runID, s.clock()); err != nil && !errors.Is(err, ErrResourceConflict) {
+		return ToolApproval{}, err
 	}
 	if s.enqueuer != nil {
 		if err := s.enqueuer.EnqueueRun(ctx, principal.UserID, runID, s.clock()); err != nil {

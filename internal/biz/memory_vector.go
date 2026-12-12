@@ -278,7 +278,7 @@ func (r *MemoryRetriever) Retrieve(ctx context.Context, userID, sessionID uuid.U
 	if err := checkBackgroundBudget(ctx, r.budgets, userID, active.ProviderID); err != nil {
 		return nil, err
 	}
-	result, err := r.generator.Embed(ctx, *active, []string{query})
+	result, err := r.generator.Embed(ctx, *active, []string{truncateUTF8Bytes(query, maxEmbeddingInputBytes)})
 	// 查询向量与后台索引任务使用同一 UsageRecorder 口径：绑定 active 索引的
 	// Provider，仅记录输入 Token。EmbeddingResponse 不提供价格或费用能力，费用保持为零。
 	if r.usage != nil && result.InputTokens > 0 {

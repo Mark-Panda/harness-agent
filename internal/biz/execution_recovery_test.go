@@ -131,7 +131,16 @@ func TestPromptBudgetReservesModelOutputAndToolDefinitions(t *testing.T) {
 		window      int64
 		tools, want int
 	}{
-		{0, 100, 900}, {500, 100, 350}, {100, 100, 900}, {5000, 100, 900},
+		// 窗口未声明：配置上限扣除工具定义 = 1000 - 100 = 900。
+		{0, 100, 900},
+		// 窗口收窄：500 - 100(输出) - 50(安全余量) - 100(工具) = 250。
+		{500, 100, 250},
+		// 窗口小于输出+余量时回退配置上限再扣工具定义 = 1000 - 100 = 900。
+		{100, 100, 900},
+		// 大窗口由配置上限主导：1000 - 100 = 900。
+		{5000, 100, 900},
+		// 工具定义超过剩余预算时收紧到 1，而不是放弃扣减。
+		{500, 400, 1},
 	} {
 		if got := worker.promptBudgetWithWindow(tc.window, tc.tools); got != tc.want {
 			t.Fatalf("window %d tools %d = %d, want %d", tc.window, tc.tools, got, tc.want)

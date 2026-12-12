@@ -16,6 +16,8 @@ import (
 	"sync"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -229,14 +231,71 @@ func TraceIDFrom(ctx context.Context) string {
 	return value
 }
 
+var defaultTracePropagator = propagation.NewCompositeTextMapPropagator(
+	propagation.TraceContext{}, propagation.Baggage{},
+)
+
 // SetupTracing 安装 W3C Trace Context/Baggage 传播器；provider 为空时仅做 TraceID 传播。
 func SetupTracing(provider trace.TracerProvider) {
 	if provider != nil {
 		otel.SetTracerProvider(provider)
 	}
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{}, propagation.Baggage{},
-	))
+	otel.SetTextMapPropagator(defaultTracePropagator)
+}
+
+// InjectTraceCarrier 将上下文中的 W3C traceparent/tracestate 导出为键值载体，供异步任务队列持久化透传。
+// 上下文中没有有效 SpanContext 时返回 nil，避免污染任务载荷。
+func InjectTraceCarrier(ctx context.Context) map[string]string {
+	if ctx == nil || !trace.SpanContextFromContext(ctx).IsValid() {
+		return nil
+	}
+	carrier := propagation.MapCarrier{}
+	defaultTracePropagator.Inject(ctx, carrier)
+	if len(carrier) == 0 {
+		return nil
+	}
+	return map[string]string(carrier)
+}
+
+// ExtractTraceContext 从异步任务载体还原 W3C TraceContext，并同步回填 TraceID 供日志与业务读取。
+func ExtractTraceContext(ctx context.Context, carrier map[string]string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(carrier) == 0 {
+		return ctx
+	}
+	ctx = defaultTracePropagator.Extract(ctx, propagation.MapCarrier(carrier))
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		ctx = WithTraceID(ctx, sc.TraceID().String())
+	}
+	return ctx
+}
+
+// StartAgentSpan 为异步 Agent 执行环节（Run、LLM、Tool）创建子 Span；
+// 若上下文尚未携带有效 SpanContext，先生成可关联 TraceID 确保整条异步链路可按 TraceID 聚合。
+func StartAgentSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		ctx = trace.ContextWithSpanContext(ctx, newSpanContext())
+	}
+	tracer := otel.Tracer("harness-agent/agent")
+	ctx, span := tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindInternal), trace.WithAttributes(attrs...))
+	if sc := span.SpanContext(); sc.IsValid() {
+		ctx = WithTraceID(ctx, sc.TraceID().String())
+	}
+	return ctx, span
+}
+
+// RecordSpanError 将执行失败记录到当前 Span。
+func RecordSpanError(span trace.Span, err error) {
+	if span == nil || err == nil {
+		return
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
 }
 
 // TracingMiddleware 为每个请求建立服务端 Span，并回写 X-Trace-Id。

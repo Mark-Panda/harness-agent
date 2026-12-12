@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
@@ -12,6 +13,59 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 )
+
+type toolErrorCollectorKey struct{}
+
+// toolErrorCollector 收集同一并行工具批次中产生的所有致命/门禁错误。
+// Eino ToolsNode 并行执行时只返回首个非空错误，若不合并后续任务错误，
+// 会丢弃更关键的 ErrToolResultPersistence（对账优先于审批与普通失败）。
+type toolErrorCollector struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func withToolErrorCollector(ctx context.Context, collector *toolErrorCollector) context.Context {
+	return context.WithValue(ctx, toolErrorCollectorKey{}, collector)
+}
+
+func recordToolError(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	collector, ok := ctx.Value(toolErrorCollectorKey{}).(*toolErrorCollector)
+	if !ok || collector == nil {
+		return
+	}
+	collector.mu.Lock()
+	collector.errs = append(collector.errs, err)
+	collector.mu.Unlock()
+}
+
+func (c *toolErrorCollector) Merge(primary error) error {
+	if c == nil {
+		return primary
+	}
+	c.mu.Lock()
+	collected := append([]error(nil), c.errs...)
+	c.mu.Unlock()
+	if len(collected) == 0 {
+		return primary
+	}
+	merged := make([]error, 0, len(collected)+1)
+	if primary != nil {
+		merged = append(merged, primary)
+	}
+	for _, err := range collected {
+		if err == nil || (primary != nil && errors.Is(primary, err)) {
+			continue
+		}
+		merged = append(merged, err)
+	}
+	if len(merged) == 1 {
+		return merged[0]
+	}
+	return errors.Join(merged...)
+}
 
 // Tool 把执行层工具适配为 Eino InvokableTool，并复用现有审批/步骤包装。
 type Tool struct {
@@ -57,6 +111,7 @@ func (t *Tool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...to
 	if guard := LoopGuardFromContext(ctx); guard != nil {
 		content, loopErr := guard.checkToolCall(ctx, spec.Name, argumentsInJSON)
 		if loopErr != nil {
+			recordToolError(ctx, loopErr)
 			return "", loopErr
 		}
 		if content != "" {
@@ -68,10 +123,12 @@ func (t *Tool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...to
 	if err != nil {
 		// 审批门禁与基础设施故障不属于模型可纠正的业务错误。
 		if errors.Is(err, react.ErrApprovalRequired) || errors.Is(err, react.ErrToolInfrastructure) {
+			recordToolError(ctx, err)
 			return "", err
 		}
 		// 父上下文已取消/超时：终止 Run，而不是让模型基于残缺结果继续推理。
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			recordToolError(ctx, ctxErr)
 			return "", ctxErr
 		}
 		status := "failed"
@@ -121,6 +178,11 @@ func toolErrorContent(status string, err error, output []byte) string {
 
 // maximumToolOutputBytes 是单个工具结果进入模型上下文的字节上限。
 const maximumToolOutputBytes = 64 * 1024
+
+// TruncateToolOutput 超限时保留首尾片段并说明原始大小，供执行层与审批/恢复路径共用。
+func TruncateToolOutput(output string) string {
+	return truncateToolOutput(output)
+}
 
 // truncateToolOutput 超限时保留首尾片段并说明原始大小。
 // 只保留头部会丢掉 JSON 尾部字段、日志结论和最终状态，因此必须首尾同时保留；

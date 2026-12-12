@@ -208,6 +208,9 @@ func (w *FeishuReplyWorker) loop(ctx context.Context) {
 
 // ProcessOne 领取并投递至多一条外发记录。
 func (w *FeishuReplyWorker) ProcessOne(ctx context.Context) (bool, error) {
+	if IsDraining() {
+		return false, nil
+	}
 	outbound, claimed, err := w.outbound.ClaimOutbound(ctx, w.config.WorkerID, w.config.Lease, w.clock())
 	if err != nil {
 		return false, err
@@ -378,12 +381,28 @@ func (w *FeishuReplyWorker) handle(ctx context.Context, outbound FeishuOutbound)
 				err = w.deliverPost(ctx, &outbound, sender)
 			}
 			if err != nil {
-				jobOutcome = "failure"
-				w.failOutbound(ctx, outbound, err)
-				return
+				if feishu.IsMessageRejected(err) {
+					// 飞书已确认拒绝该持久化 POST 意图：清空 Post 后允许按最新状态降级 InThread 或回退文本，
+					// 避免死循环重放同一被拒请求直至死信。
+					if clearErr := w.outbound.SetOutboundPost(ctx, outbound, nil, w.clock()); clearErr != nil {
+						jobOutcome = "failure"
+						w.failOutbound(ctx, outbound, clearErr)
+						return
+					}
+					outbound.Post = nil
+					if feishu.IsRateLimited(err) || feishu.IsTokenInvalid(err) {
+						jobOutcome = "failure"
+						w.failOutbound(ctx, outbound, err)
+						return
+					}
+				} else {
+					jobOutcome = "failure"
+					w.failOutbound(ctx, outbound, err)
+					return
+				}
 			}
 		}
-		if outbound.Kind == "text" {
+		if outbound.Post != nil && outbound.Kind == "text" {
 			if err := w.completeReply(ctx, outbound, outbound.Post.GroupText); err != nil {
 				jobOutcome = "failure"
 				w.failOutbound(ctx, outbound, err)

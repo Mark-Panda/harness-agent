@@ -68,6 +68,41 @@ describe("api client", () => {
     await expect(requestJSON("/api/v1/agents")).rejects.toMatchObject({ status: 403, code: "quota_exceeded" } satisfies Partial<ApiError>);
   });
 
+  it("parses CRLF SSE frames, resets event id across frames, and flushes trailing EOF frame", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("id: 7\r\nevent: message.created\r\ndata: {\"content\":\"crlf\"}\r\n\r\n"));
+        controller.enqueue(encoder.encode("event: stream.truncated\r\ndata: {\"last_seq\":7}"));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, body: stream }));
+    const events: Array<{ seq: number; event: string; data: Record<string, unknown> }> = [];
+    await streamRunEvents("run-crlf", { onEvent: (event) => events.push(event) });
+    expect(events).toEqual([
+      { seq: 7, event: "message.created", data: { content: "crlf" } },
+      { seq: 0, event: "stream.truncated", data: { last_seq: 7 } },
+    ]);
+  });
+
+  it("does not split chunk-straddling CRLF into a false SSE frame", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("id: 9\r\nevent: message.delta\r"));
+        controller.enqueue(encoder.encode("\ndata: {\"delta\":\"hello\"}\r\n\r\n"));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, body: stream }));
+    const events: Array<{ seq: number; event: string; data: Record<string, unknown> }> = [];
+    await streamRunEvents("run-crlf-split", { onEvent: (event) => events.push(event) });
+    expect(events).toEqual([
+      { seq: 9, event: "message.delta", data: { delta: "hello" } },
+    ]);
+  });
+
   it("reads the csrf cookie value", () => {
     document.cookie = "harness_csrf=abc123; path=/";
     expect(readCookie("harness_csrf")).toBe("abc123");

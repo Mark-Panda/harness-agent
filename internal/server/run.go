@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -205,10 +206,22 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 	failover := time.NewTicker(3 * time.Second)
 	defer failover.Stop()
 	// 请求 Context 被全局 Timeout 取消，无法用来判断客户端断开；
-	// CloseNotifier 的通道只在客户端关闭连接时触发，可及时释放连接槽位。
+	// 逐层 Unwrap（穿透 RequestIDMiddleware 的 statusWriter）获取底层 CloseNotifier，及时释放连接槽位。
 	var clientGone <-chan bool
-	if notifier, ok := w.(http.CloseNotifier); ok {
+	if notifier, ok := unwrapCloseNotifier(w); ok {
 		clientGone = notifier.CloseNotify()
+	}
+	shutdownCh := sseShutdownChannel()
+	flushOrFail := func() bool {
+		err := http.NewResponseController(w).Flush()
+		if err == nil {
+			return true
+		}
+		if errors.Is(err, http.ErrNotSupported) {
+			flusher.Flush()
+			return true
+		}
+		return false
 	}
 
 	// 进入循环前订阅，避免首轮查询与订阅之间的事件通知丢失（漏通知仍由兜底轮询覆盖）。
@@ -228,7 +241,7 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		if len(events) > 0 {
-			flusher.Flush()
+			return flushOrFail()
 		}
 		return true
 	}
@@ -288,23 +301,54 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 		if time.Now().After(deadline) {
 			// 主动告知客户端流被截断及最后游标，避免前端误判 Run 已结束而停止刷新。
 			writeSSE(w, 0, "stream.truncated", map[string]any{"last_seq": after, "reason": "stream_deadline"})
-			flusher.Flush()
+			_ = flushOrFail()
 			return
+		}
+		// 拉满单页（200 条）说明可能还有更多历史回放事件，立即续拉避免每页干等 3s。
+		if len(events) == 200 {
+			select {
+			case <-clientGone:
+				return
+			case <-shutdownCh:
+				writeSSE(w, 0, "stream.truncated", map[string]any{"last_seq": after, "reason": "server_shutdown"})
+				_ = flushOrFail()
+				return
+			default:
+				continue
+			}
 		}
 		select {
 		case <-clientGone:
 			return
+		case <-shutdownCh:
+			writeSSE(w, 0, "stream.truncated", map[string]any{"last_seq": after, "reason": "server_shutdown"})
+			_ = flushOrFail()
+			return
 		case <-heartbeat.C:
-			// 写入失败说明客户端已断开；作为 CloseNotifier 不可用时的兜底检测。
-			if !writeSSE(w, 0, "heartbeat", map[string]any{"status": "ok"}) {
+			// 写入或刷新失败说明客户端已断开；作为 CloseNotifier 不可用时的兜底检测。
+			if !writeSSE(w, 0, "heartbeat", map[string]any{"status": "ok"}) || !flushOrFail() {
 				return
 			}
-			flusher.Flush()
 		case <-notify:
 			// 新事件通知：立即回到查询，跨实例通知经 Redis 扇出到达。
 		case <-failover.C:
 		}
 	}
+}
+
+// unwrapCloseNotifier 穿透 ResponseWriter 包装层查找底层 http.CloseNotifier。
+func unwrapCloseNotifier(w http.ResponseWriter) (http.CloseNotifier, bool) {
+	for w != nil {
+		if notifier, ok := w.(http.CloseNotifier); ok {
+			return notifier, true
+		}
+		unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil, false
+		}
+		w = unwrapper.Unwrap()
+	}
+	return nil, false
 }
 
 // runSteps 处理 GET /api/v1/runs/{id}/steps：返回执行树步骤，可选附带脱敏载荷。

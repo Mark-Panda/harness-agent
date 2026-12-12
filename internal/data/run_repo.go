@@ -407,6 +407,7 @@ func (r *RunRepository) CancelRunAndDenyPendingApprovals(ctx context.Context, us
 			Where("id = ? AND user_id = ? AND status = ?", runID, userID, string(from)).
 			Updates(map[string]any{
 				"status": string(biz.RunCancelled), "finished_at": now, "updated_at": now,
+				"lease_owner": "", "lease_expires_at": nil,
 			})
 		if result.Error != nil {
 			return result.Error
@@ -421,11 +422,18 @@ func (r *RunRepository) CancelRunAndDenyPendingApprovals(ctx context.Context, us
 			}).Error; err != nil {
 			return err
 		}
+		if _, err := appendRunEvent(tx, biz.RunEvent{
+			RunID: runID, UserID: userID, EventType: "run.cancelled",
+			Payload: map[string]any{"reason": "user_cancelled"}, OccurredAt: now,
+		}); err != nil {
+			return err
+		}
 		return tx.First(&record, "id = ? AND user_id = ?", runID, userID).Error
 	})
 	if err != nil {
 		return biz.Run{}, catalogError("cancel run and deny pending approvals", err)
 	}
+	r.notifyEvent(ctx, runID)
 	return toBizRun(record)
 }
 
@@ -465,7 +473,15 @@ func (r *RunRepository) ClaimRun(ctx context.Context, userID, runID uuid.UUID, o
 	var record runModel
 	leaseUntil := now.Add(lease)
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
-		if err := tx.First(&record, "id = ? AND user_id = ?", runID, userID).Error; err != nil {
+		var sessionRow struct{ SessionID uuid.UUID }
+		if err := tx.Model(&runModel{}).Select("session_id").First(&sessionRow, "id = ? AND user_id = ?", runID, userID).Error; err != nil {
+			return err
+		}
+		// 先获取会话 advisory lock，再加行锁重读最新 Run，防止持锁前陈旧 queued 快照覆盖并发恢复延长的 deadline_at。
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "run-session:"+sessionRow.SessionID.String()).Error; err != nil {
+			return err
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&record, "id = ? AND user_id = ?", runID, userID).Error; err != nil {
 			return err
 		}
 		claimable := biz.RunStatus(record.Status) == biz.RunQueued ||
@@ -473,10 +489,6 @@ func (r *RunRepository) ClaimRun(ctx context.Context, userID, runID uuid.UUID, o
 				(record.LeaseExpiresAt == nil || record.LeaseExpiresAt.Before(now)))
 		if !claimable {
 			return fmt.Errorf("%w: run is not claimable", biz.ErrResourceConflict)
-		}
-		// 以 session_id 作为 advisory lock，串行化同会话 Run 的“检查+认领”过程。
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "run-session:"+record.SessionID.String()).Error; err != nil {
-			return err
 		}
 		var active int64
 		// 只有“仍在续租（或刚恢复、尚未续租）的 running”或“等待审批的 waiting_approval”才占用会话。
@@ -503,7 +515,7 @@ func (r *RunRepository) ClaimRun(ctx context.Context, userID, runID uuid.UUID, o
 		}
 		if biz.RunStatus(record.Status) == biz.RunQueued && record.DeadlineAt != nil {
 			// 首次排队从 CreatedAt 起算；暂停退队后的再次排队从本次 UpdatedAt 起算。
-			// deadline 与 queued->running 在同一个 CAS 中更新，并发认领只会补偿一次。
+			// 已在会话锁 + 行锁内重读最新状态，并发认领绝不会把已延长 deadline 回退。
 			queuedAt := record.CreatedAt
 			if record.StartedAt != nil {
 				queuedAt = record.UpdatedAt
@@ -511,8 +523,7 @@ func (r *RunRepository) ClaimRun(ctx context.Context, userID, runID uuid.UUID, o
 			updates["deadline_at"] = record.DeadlineAt.Add(now.Sub(queuedAt))
 		}
 		result := tx.Model(&runModel{}).
-			Where("id = ? AND user_id = ? AND (status = ? OR (status = ? AND (lease_expires_at IS NULL OR lease_expires_at < ?)))",
-				runID, userID, string(biz.RunQueued), string(biz.RunRunning), now).
+			Where("id = ? AND user_id = ? AND status = ?", runID, userID, record.Status).
 			Updates(updates)
 		if result.Error != nil {
 			return result.Error

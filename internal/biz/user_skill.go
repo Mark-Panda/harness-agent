@@ -561,7 +561,7 @@ func (s *UserSkillService) CreateAuto(ctx context.Context, userID uuid.UUID, ski
 	// 自动技能在白名单入口再校验一次结构，避免绕过 Worker 写入不合规草稿。
 	if err := validateSynthesizedSkillStructure(SkillCandidate{
 		ShouldCreate: true, Name: skill.Name, Description: skill.Description,
-		PromptTemplate: skill.PromptTemplate, Parameters: skill.Parameters,
+		PromptTemplate: skill.PromptTemplate, Parameters: skill.Parameters, Confidence: skill.Confidence,
 	}); err != nil {
 		return UserSkill{}, err
 	}
@@ -624,7 +624,7 @@ func (s *UserSkillService) OptimizeAuto(ctx context.Context, userID uuid.UUID, s
 	}
 	if err := validateSynthesizedSkillStructure(SkillCandidate{
 		ShouldCreate: true, Name: skill.Name, Description: skill.Description,
-		PromptTemplate: skill.PromptTemplate, Parameters: skill.Parameters,
+		PromptTemplate: skill.PromptTemplate, Parameters: skill.Parameters, Confidence: skill.Confidence,
 	}); err != nil {
 		return UserSkill{}, err
 	}
@@ -1226,6 +1226,9 @@ func (w *SkillSynthesisWorker) loop(ctx context.Context) {
 
 // ProcessOne 认领并处理至多一个技能提炼任务。
 func (w *SkillSynthesisWorker) ProcessOne(ctx context.Context) (bool, error) {
+	if IsDraining() {
+		return false, nil
+	}
 	job, claimed, err := w.jobs.Claim(ctx, "skill-synthesis", SkillSynthesisJobType, w.config.Lease, w.clock())
 	if err != nil {
 		return false, err
@@ -1239,6 +1242,8 @@ func (w *SkillSynthesisWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 加载当日有效对话、调用 LLM 提炼并在通过阈值时创建用户技能草稿。
 func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
+	finishJob := beginJob()
+	defer finishJob("done")
 	runCtx, lease := beginJobLease(ctx, w.jobs, job, "skill-synthesis", w.config.Lease, w.config.Heartbeat, w.clock)
 	defer lease.stop()
 	complete := func() {
@@ -1333,14 +1338,16 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 	now := w.clock()
 	since := now.Add(-time.Duration(w.config.LookbackHours) * time.Hour)
 	hasWatermark := false
+	watermarkExclusive := false
 	if w.runs != nil {
 		if coveredAt, found, err := w.runs.GetSkillSynthesisWatermark(runCtx, task.UserID); err != nil {
 			w.logger.Warn("load skill synthesis watermark failed; falling back to lookback window",
 				"user_id", task.UserID, "error", err)
 		} else if found {
 			hasWatermark = true
-			if coveredAt.After(since) {
+			if !coveredAt.Before(since) {
 				since = coveredAt
+				watermarkExclusive = true
 			}
 		}
 	}
@@ -1391,13 +1398,16 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 		fresh := make([]Message, 0, len(messages))
 		for _, message := range filterEffectiveMessages(messages) {
 			// 缺少时间戳的历史/测试消息不参与水位过滤，避免被误判为旧消息。
-			if !message.CreatedAt.IsZero() && message.CreatedAt.Before(since) {
-				continue
+			// 当 since 来自既有水位时必须严格大于水位（排除已提炼过的最后一条消息）。
+			if !message.CreatedAt.IsZero() {
+				if watermarkExclusive && !message.CreatedAt.After(since) {
+					continue
+				}
+				if !watermarkExclusive && message.CreatedAt.Before(since) {
+					continue
+				}
 			}
 			fresh = append(fresh, message)
-			if message.CreatedAt.After(latestMessageAt) {
-				latestMessageAt = message.CreatedAt
-			}
 		}
 		if len(fresh) == 0 {
 			continue
@@ -1412,6 +1422,12 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 			messageTruncatedSessions, w.config.MaxMessagesPerSession, w.config.MaxMessagesPerSession))
 	}
 	if effectiveSessionCount == 0 {
+		if scanFailed {
+			err := errors.New("failed to load session messages for skill synthesis")
+			finishRun(SkillSynthesisRunFailed, "messages_unavailable", sanitizeExecutionError(err))
+			fail(err)
+			return
+		}
 		outcome, detail := "no_activity", "会话中没有可用于提炼的用户或助手消息"
 		if hasWatermark {
 			outcome, detail = "no_new_messages", "上次提炼后没有新的可提炼消息"
@@ -1419,15 +1435,6 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 		finishRun(SkillSynthesisRunSkipped, outcome, detail)
 		complete()
 		return
-	}
-	// advanceWatermark 只在水位推进成功时继续；读取失败时不能推进，否则未分析消息会被永久跳过。
-	advanceWatermark := func() {
-		if scanFailed || w.runs == nil || latestMessageAt.IsZero() {
-			return
-		}
-		if err := w.runs.AdvanceSkillSynthesisWatermark(context.WithoutCancel(ctx), task.UserID, latestMessageAt); err != nil {
-			w.logger.Warn("advance skill synthesis watermark failed", "user_id", task.UserID, "error", err)
-		}
 	}
 	if err := lease.check(); err != nil {
 		w.logger.Warn("skill synthesis job lease lost before extraction", "job_id", job.ID, "error", err)
@@ -1448,6 +1455,21 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 		complete()
 		return
 	}
+	// 水位只统计实际进入提炼分组的个人会话消息时间，避免被跳过的飞书群聊会话错误前推个人水位。
+	for _, group := range groups {
+		if group.latestMessageAt.After(latestMessageAt) {
+			latestMessageAt = group.latestMessageAt
+		}
+	}
+	// advanceWatermark 只在水位推进成功时继续；读取失败时不能推进，否则未分析消息会被永久跳过。
+	advanceWatermark := func() {
+		if scanFailed || w.runs == nil || latestMessageAt.IsZero() {
+			return
+		}
+		if err := w.runs.AdvanceSkillSynthesisWatermark(context.WithoutCancel(ctx), task.UserID, latestMessageAt); err != nil {
+			w.logger.Warn("advance skill synthesis watermark failed", "user_id", task.UserID, "error", err)
+		}
+	}
 	sessionsUsed, messagesUsed = 0, 0
 	for _, group := range groups {
 		sessionsUsed += len(group.sessions)
@@ -1460,6 +1482,19 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 	principal := Principal{UserID: task.UserID}
 	daily := newSkillSynthesisDailyCounter(w.runs, task.UserID, now, w.config.MaxSkillsPerUserPerDay, w.logger)
 	var results []skillSynthesisGroupResult
+	runResults = make([]SkillSynthesisRunResult, 0, len(groups))
+	appendRunResult := func(result skillSynthesisGroupResult) {
+		item := SkillSynthesisRunResult{
+			AgentName: result.agentName, Outcome: result.outcome, Detail: result.detail,
+			Confidence: result.confidence,
+		}
+		if result.skill != nil {
+			item.SkillID = &result.skill.ID
+			item.SkillName = result.skill.Name
+			item.Confidence = result.skill.Confidence
+		}
+		runResults = append(runResults, item)
+	}
 	for _, group := range groups {
 		if err := lease.check(); err != nil {
 			w.logger.Warn("skill synthesis job lease lost before group extraction", "job_id", job.ID, "error", err)
@@ -1478,6 +1513,7 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 			return
 		}
 		results = append(results, result)
+		appendRunResult(result)
 		if result.candidateName != "" && skillID == nil {
 			candidateName, confidence = result.candidateName, result.confidence
 		}
@@ -1493,19 +1529,6 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 
 	advanceWatermark()
 	status, outcome, detail := summarizeSkillSynthesisResults(results)
-	runResults = make([]SkillSynthesisRunResult, 0, len(results))
-	for _, result := range results {
-		item := SkillSynthesisRunResult{
-			AgentName: result.agentName, Outcome: result.outcome, Detail: result.detail,
-			Confidence: result.confidence,
-		}
-		if result.skill != nil {
-			item.SkillID = &result.skill.ID
-			item.SkillName = result.skill.Name
-			item.Confidence = result.skill.Confidence
-		}
-		runResults = append(runResults, item)
-	}
 	finishRun(status, outcome, detail)
 	complete()
 }

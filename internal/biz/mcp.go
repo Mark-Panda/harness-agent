@@ -181,15 +181,24 @@ func (s *MCPService) Update(ctx context.Context, principal Principal, mcpID uuid
 	if err != nil {
 		return MCP{}, err
 	}
-	mcp.KeyVersion = current.KeyVersion
 	var credential *ProviderCredential
-	if input.Credentials != "" {
+	switch {
+	case mcp.AuthType == "none":
+		// 切回无鉴权模式时必须清空既有密文与密钥版本，防止后续再切回鉴权时旧密钥复活。
+		mcp.KeyVersion = ""
+	case input.Credentials != "":
 		sealed, err := s.sealCredential(input.AuthType, input.Credentials)
 		if err != nil {
 			return MCP{}, err
 		}
 		credential = sealed
 		mcp.KeyVersion = sealed.KeyVersion
+	default:
+		// 从 none 切换为需鉴权模式（或原记录无密钥）时必须提供新凭据。
+		if current.AuthType == "none" || strings.TrimSpace(current.KeyVersion) == "" {
+			return MCP{}, invalid("mcp credentials are required when authentication is enabled")
+		}
+		mcp.KeyVersion = current.KeyVersion
 	}
 	return s.repo.UpdateMCP(ctx, principal.UserID, mcp, credential, mutationEvent(principal.UserID, "mcp.updated", "mcp", mcp.ID))
 }

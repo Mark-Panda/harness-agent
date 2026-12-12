@@ -300,6 +300,7 @@ func TestAgentUpdatePassesUserSkillOptOuts(t *testing.T) {
 	}
 
 	repo.EXPECT().GetAgent(gomock.Any(), userID, agentID).Return(current, nil)
+	repo.EXPECT().ListUserSkillsByIDs(gomock.Any(), userID, []uuid.UUID{skillID}).Return([]biz.UserSkill{{ID: skillID, UserID: userID}}, nil)
 	repo.EXPECT().UpdateAgent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, agent biz.Agent, _ biz.OutboxEvent) (biz.Agent, error) {
 			if !reflect.DeepEqual(agent.UserSkillOptOuts, []uuid.UUID{skillID}) {

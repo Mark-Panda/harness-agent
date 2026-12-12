@@ -97,6 +97,10 @@ func (w *ExecutionWorker) prepareSkillTools(ctx context.Context, run Run) (react
 		return nil, "", noop, nil
 	}
 	config := w.config.SkillExecution.normalize()
+	if w.config.RequireSandboxForHighRisk {
+		// 技能脚本依赖 Worker 本地临时目录，无法走远端 MCP 沙箱；强制沙箱模式下必须关闭本地脚本执行。
+		config.AllowLocalExecution = false
+	}
 	registry := newSkillToolRegistry(skills, config, w.skillExecSem)
 	if len(registry.specs) == 0 {
 		cleanup()
@@ -302,11 +306,19 @@ func (t *skillTool) RiskLevel() string {
 	return "low"
 }
 
+// skillToolServerID 是技能工具在审批表中的稳定服务标识，与 MCP 及内置工具隔离。
+var skillToolServerID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("harness-skill-tool"))
+
+// isSkillToolIdentity 判断审批目标是否属于技能包工具。
+func isSkillToolIdentity(identity mcp.ToolIdentity) bool {
+	return identity.ServerID == skillToolServerID && strings.TrimSpace(identity.OriginalName) != ""
+}
+
 // MCPIdentity 提供稳定的审批目标，使高风险脚本在执行前进入人工审批并在恢复时重新绑定。
 func (t *skillTool) MCPIdentity() mcp.ToolIdentity {
 	digest := sha256.Sum256([]byte("harness-skill-tool:" + string(t.kind)))
 	return mcp.ToolIdentity{
-		ServerID:            uuid.NewSHA1(uuid.NameSpaceOID, []byte("harness-skill-tool")),
+		ServerID:            skillToolServerID,
 		OriginalName:        string(t.kind),
 		EndpointFingerprint: hex.EncodeToString(digest[:16]),
 	}
@@ -367,7 +379,7 @@ func (t *skillTool) invokeList(arguments json.RawMessage) (json.RawMessage, erro
 			file := skill.Files[name]
 			files = append(files, map[string]any{
 				"path": file.Path, "size": file.SizeBytes, "script": file.IsScript, "mime": file.MIME,
-				"executable": file.IsScript && t.config.AllowLocalExecution,
+				"executable": file.IsScript && file.ExecutionEnabled && t.config.AllowLocalExecution && skillpkg.Interpreter(file.Path) != "",
 			})
 		}
 		payload = append(payload, map[string]any{
@@ -459,6 +471,9 @@ func (t *skillTool) invokeRun(ctx context.Context, arguments json.RawMessage) (j
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	command := exec.CommandContext(runCtx, interpreter, append([]string{target}, request.Args...)...)
+	configureShellProcessGroup(command)
+	// 超时或取消时杀掉整个进程组，避免技能脚本派生的子进程成为孤儿进程。
+	command.Cancel = func() error { return killShellProcessGroup(command) }
 	command.Dir = skill.Root
 	command.Env = skillExecutionEnv(skill.Root)
 	// Shell 的子进程可能继承输出管道；设置有界等待，避免取消后仍阻塞到孙进程退出。
@@ -477,6 +492,8 @@ func (t *skillTool) invokeRun(ctx context.Context, arguments json.RawMessage) (j
 			"status": "unavailable", "exit_code": -1, "error": startErr.Error(),
 		})
 	}
+	// 脚本正常结束后也可能留下后台子进程；统一回收整个进程组。
+	defer func() { _ = killShellProcessGroup(command) }()
 	runErr := command.Wait()
 	result := map[string]any{
 		"skill": skill.Name, "path": file.Path, "duration_ms": time.Since(started).Milliseconds(),
@@ -614,7 +631,7 @@ func skillResourcePrompt(skills []*skillRuntime, config SkillExecutionConfig) st
 	var builder strings.Builder
 	builder.WriteString("\n\n## Skill 资源文件\n")
 	builder.WriteString("已绑定的技能包含以下文件；需要查看内容时调用 skill_read_file。")
-	if config.AllowLocalExecution {
+	if config.AllowLocalExecution && hasExecutableScript(skills) {
 		builder.WriteString("脚本可通过 skill_run_script 执行，该操作需要人工审批。")
 	} else {
 		builder.WriteString("当前环境不允许执行技能脚本，只能读取文本资源。")

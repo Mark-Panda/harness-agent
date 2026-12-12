@@ -76,6 +76,7 @@ local metadata = KEYS[2]
 local max = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local count = tonumber(ARGV[3])
+local newestOrder = ARGV[4] or ''
 local currentNewest = redis.call('HGET', metadata, 'newest')
 local currentVersion = tonumber(redis.call('HGET', metadata, 'version')) or 0
 if count == 0 then
@@ -88,7 +89,7 @@ end
 if currentNewest and currentNewest ~= '' then
   local covered = false
   for index = 1, count do
-    if ARGV[3 + index] == currentNewest then
+    if ARGV[4 + index] == currentNewest then
       covered = true
       break
     end
@@ -99,7 +100,7 @@ if currentNewest and currentNewest ~= '' then
 elseif redis.call('EXISTS', key) == 1 then
   return -1
 end
-local payloadStart = 4 + count
+local payloadStart = 5 + count
 redis.call('DEL', key)
 redis.call('RPUSH', key, unpack(ARGV, payloadStart, payloadStart + count - 1))
 redis.call('LTRIM', key, -max, -1)
@@ -107,13 +108,13 @@ redis.call('EXPIRE', key, ttl)
 if currentVersion < 0 then
   currentVersion = 0
 end
-redis.call('HSET', metadata, 'version', currentVersion + 1, 'newest', ARGV[3 + count])
+redis.call('HSET', metadata, 'version', currentVersion + 1, 'newest', ARGV[4 + count], 'newest_order', newestOrder)
 redis.call('EXPIRE', metadata, ttl)
 return 1
 `)
 
-// appendHotMessageScript 幂等追加消息并原子推进版本；缓存不存在时只推进高水位，
-// 不用单条消息伪造完整窗口。缺少元数据的旧窗口拒绝追加，由 Load 清理并回源。
+// appendHotMessageScript 幂等追加消息并原子推进版本；缓存不存在时只单调推进高水位，
+// 不用单条消息伪造完整窗口，也不允许并发乱序的旧消息回退 newest。
 var appendHotMessageScript = redis.NewScript(`
 local key = KEYS[1]
 local metadata = KEYS[2]
@@ -121,10 +122,16 @@ local payload = ARGV[1]
 local messageID = ARGV[2]
 local max = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
+local orderKey = ARGV[5] or ''
 local version = tonumber(redis.call('HGET', metadata, 'version')) or 0
 local newest = redis.call('HGET', metadata, 'newest')
+local currentOrder = redis.call('HGET', metadata, 'newest_order')
 if redis.call('EXISTS', key) == 0 then
-  redis.call('HSET', metadata, 'version', version + 1, 'newest', messageID)
+  if not newest or newest == '' or not currentOrder or currentOrder == '' or orderKey == '' or orderKey > currentOrder then
+    redis.call('HSET', metadata, 'version', version + 1, 'newest', messageID, 'newest_order', orderKey)
+  else
+    redis.call('HSET', metadata, 'version', version + 1)
+  end
   redis.call('EXPIRE', metadata, ttl)
   return -1
 end
@@ -136,9 +143,17 @@ if redis.call('LPOS', key, payload) then
   redis.call('EXPIRE', metadata, ttl)
   return 0
 end
+if currentOrder and currentOrder ~= '' and orderKey ~= '' and orderKey <= currentOrder then
+  -- 乱序到达的旧消息不能直接 RPUSH 到热窗口末尾，更不能回退 newest 高水位；
+  -- 删除热列表强制下次 Load 回源 PG 重建有序窗口，同时保留当前更高水位防陈旧快照污染。
+  redis.call('DEL', key)
+  redis.call('HSET', metadata, 'version', version + 1)
+  redis.call('EXPIRE', metadata, ttl)
+  return -3
+end
 redis.call('RPUSH', key, payload)
 redis.call('LTRIM', key, -max, -1)
-redis.call('HSET', metadata, 'version', version + 1, 'newest', messageID)
+redis.call('HSET', metadata, 'version', version + 1, 'newest', messageID, 'newest_order', orderKey)
 redis.call('EXPIRE', key, ttl)
 redis.call('EXPIRE', metadata, ttl)
 return 1
@@ -267,8 +282,12 @@ func (r *HotMessageRepository) Save(ctx context.Context, userID, sessionID uuid.
 	if err := validateHotMessageOrder(messages); err != nil {
 		return fmt.Errorf("save hot messages: %w", err)
 	}
-	arguments := make([]any, 0, 3+2*len(messages))
-	arguments = append(arguments, r.maxMessages, hotMessageTTLSeconds(r.ttl), len(messages))
+	newestOrder := ""
+	if len(messages) > 0 {
+		newestOrder = hotMessageOrderKey(messages[len(messages)-1])
+	}
+	arguments := make([]any, 0, 4+2*len(messages))
+	arguments = append(arguments, r.maxMessages, hotMessageTTLSeconds(r.ttl), len(messages), newestOrder)
 	for _, message := range messages {
 		arguments = append(arguments, message.ID.String())
 	}
@@ -300,11 +319,20 @@ func (r *HotMessageRepository) Append(ctx context.Context, userID, sessionID uui
 	}
 	_, err = appendHotMessageScript.Run(ctx, r.client,
 		[]string{hotMessageKey(userID, sessionID), hotMessageMetadataKey(userID, sessionID)},
-		encoded, message.ID.String(), r.maxMessages, hotMessageTTLSeconds(r.ttl)).Result()
+		encoded, message.ID.String(), r.maxMessages, hotMessageTTLSeconds(r.ttl), hotMessageOrderKey(message)).Result()
 	if err != nil {
 		return fmt.Errorf("append hot message: %w", err)
 	}
 	return nil
+}
+
+// hotMessageOrderKey 生成与 PostgreSQL (created_at, id) 排序一致的字典序高水位键，
+// 防止冷缓存并发写入时旧消息覆盖新消息的 newest 高水位。
+func hotMessageOrderKey(message biz.Message) string {
+	if message.CreatedAt.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf("%020d:%s", message.CreatedAt.UTC().UnixNano(), message.ID.String())
 }
 
 func hotMessageTTLSeconds(ttl time.Duration) int64 {

@@ -32,6 +32,9 @@ type lowRiskOnlyRegistry struct {
 }
 
 func (r lowRiskOnlyRegistry) Lookup(name string) (react.Tool, bool) {
+	if r.inner == nil {
+		return nil, false
+	}
 	tool, ok := r.inner.Lookup(name)
 	if !ok || tool.RiskLevel() != "low" {
 		return nil, false
@@ -44,6 +47,9 @@ func (r lowRiskOnlyRegistry) Lookup(name string) (react.Tool, bool) {
 }
 
 func (r lowRiskOnlyRegistry) List() []react.ToolSpec {
+	if r.inner == nil {
+		return nil
+	}
 	specs := make([]react.ToolSpec, 0)
 	for _, spec := range r.inner.List() {
 		if _, ok := r.Lookup(spec.Name); !ok {
@@ -57,13 +63,14 @@ func (r lowRiskOnlyRegistry) List() []react.ToolSpec {
 // restrictSharedGroupTools 把共享群聊的工具集合收窄到低风险工具。
 // 群内任一成员都能触发调用，高风险工具等价于把凭据与副作用共享给整个群；
 // 共享群也没有明确的审批责任人，因此在工具发现阶段直接剔除，而不是依赖审批兜底。
+// 无可用工具时返回空注册表而非 nil，避免上层观测包装器解引用空接口触发 panic。
 func restrictSharedGroupTools(tools react.Registry) react.Registry {
 	if tools == nil {
-		return nil
+		return emptyToolRegistry{}
 	}
 	filtered := lowRiskOnlyRegistry{inner: tools}
 	if len(filtered.List()) == 0 {
-		return nil
+		return emptyToolRegistry{}
 	}
 	return filtered
 }

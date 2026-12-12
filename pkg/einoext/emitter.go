@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
@@ -76,44 +78,101 @@ type ToolCall struct {
 	Arguments string
 }
 
-// LoopGuard 记录本次 Run 内相同工具调用的累计次数，防止模型原地循环。
-// 采用按调用指纹计数的滑动语义：A/B 交替重复同样会被识别，而不仅限于连续相同调用。
+// LoopGuard 记录本次 Run 滑动窗口内相同工具调用的累计次数，防止模型跨轮或同批次原地循环。
+// 采用跨轮滑动窗口 + 规范化参数哈希：连续重复与 A/B 交替重复都会被识别；
+// 当旧调用滑出窗口后，经过有效进展的合法再次查询不会被误判。
 type LoopGuard struct {
-	mu        sync.Mutex
-	counts    map[string]int
-	threshold int
+	mu          sync.Mutex
+	window      []string
+	windowLimit int
+	counts      map[string]int
+	warnedRound map[string]int
+	round       int
+	threshold   int
 }
 
 // repeatedToolCallContent 是首次达到重复阈值时回填模型的纠偏提示。
 const repeatedToolCallContent = `{"error":"repeated_tool_call","hint":"相同工具调用已重复多次，工具未再执行；请总结已有结果、补充缺失信息或改用其他参数或工具。"}`
 
-// NewLoopGuard 构造工具循环守卫。
+// NewLoopGuard 构造工具循环守卫；窗口大小按阈值自适应，兼顾 A/B 交替检测与正常多步复用。
 func NewLoopGuard(threshold int) *LoopGuard {
 	if threshold <= 0 {
 		threshold = 3
 	}
-	return &LoopGuard{counts: make(map[string]int), threshold: threshold}
+	windowLimit := threshold * 4
+	if windowLimit < 12 {
+		windowLimit = 12
+	}
+	return &LoopGuard{
+		window:      make([]string, 0, windowLimit),
+		windowLimit: windowLimit,
+		counts:      make(map[string]int),
+		warnedRound: make(map[string]int),
+		threshold:   threshold,
+	}
 }
 
-// checkToolCall 统计工具调用指纹并决定是否放行。
-// 首次达到阈值返回纠偏提示，给模型一次自我修正机会；再次重复则返回 ErrToolLoop 终止 Run。
+// canonicalToolArguments 对合法 JSON 参数做规范序列化，避免空白或键顺序差异绕过重复检测。
+func canonicalToolArguments(arguments string) string {
+	trimmed := strings.TrimSpace(arguments)
+	if trimmed == "" {
+		return ""
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+		return trimmed
+	}
+	canonical, err := json.Marshal(decoded)
+	if err != nil {
+		return trimmed
+	}
+	return string(canonical)
+}
+
+// checkToolCall 统计滑动窗口内的工具调用指纹并决定是否放行。
+// 首次达到阈值返回纠偏提示，给模型至少一轮自我修正机会；下一轮仍重复则返回 ErrToolLoop 终止 Run。
 func (g *LoopGuard) checkToolCall(_ context.Context, name, arguments string) (string, error) {
 	if g == nil {
 		return "", nil
 	}
-	sum := sha256.Sum256([]byte(name + "\x00" + arguments))
+	sum := sha256.Sum256([]byte(name + "\x00" + canonicalToolArguments(arguments)))
 	hash := hex.EncodeToString(sum[:])
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.counts == nil {
 		g.counts = make(map[string]int)
 	}
+	if g.warnedRound == nil {
+		g.warnedRound = make(map[string]int)
+	}
+	if g.windowLimit <= 0 {
+		g.windowLimit = max(g.threshold*4, 12)
+	}
+	// 先淘汰滑出窗口的最旧记录，再把当前调用压入窗口。
+	if len(g.window) >= g.windowLimit {
+		evicted := g.window[0]
+		copy(g.window, g.window[1:])
+		g.window = g.window[:len(g.window)-1]
+		if g.counts[evicted] <= 1 {
+			delete(g.counts, evicted)
+			delete(g.warnedRound, evicted)
+		} else {
+			g.counts[evicted]--
+		}
+	}
+	g.window = append(g.window, hash)
 	g.counts[hash]++
 	count := g.counts[hash]
-	g.mu.Unlock()
 	if count < g.threshold {
 		return "", nil
 	}
-	if count == g.threshold {
+	warnedAt, alreadyWarned := g.warnedRound[hash]
+	if count == g.threshold && !alreadyWarned {
+		g.warnedRound[hash] = g.round
+		return repeatedToolCallContent, nil
+	}
+	// 同一模型轮次内并行发出多条相同重复调用时，仍先返回纠偏提示，确保模型有机会在下一轮修正。
+	if alreadyWarned && g.round > 0 && warnedAt == g.round {
 		return repeatedToolCallContent, nil
 	}
 	return "", fmt.Errorf("%w: %s repeated %d times", react.ErrToolLoop, name, count)
@@ -125,22 +184,33 @@ func (g *LoopGuard) Repeated(name, arguments string) bool {
 	return err != nil || content != ""
 }
 
-// ResetRound 清空上一轮模型调用的计数。
-// 重复阈值只作用于同一轮模型返回的工具批次，避免跨轮累计把合法轮询误判为死循环；
-// 跨轮死循环由 MaxSteps 兜底终止。
+// AdvanceRound 推进模型轮次计数，保留滑动窗口以检测跨轮与 A/B 交替死循环。
+func (g *LoopGuard) AdvanceRound() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.round++
+	g.mu.Unlock()
+}
+
+// ResetRound 显式清空滑动窗口与轮次计数，仅用于测试或显式重置场景。
 func (g *LoopGuard) ResetRound() {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
+	g.window = g.window[:0]
 	g.counts = make(map[string]int)
+	g.warnedRound = make(map[string]int)
+	g.round = 0
 	g.mu.Unlock()
 }
 
-// resetLoopGuard 重置当前上下文中的循环守卫。
-func resetLoopGuard(ctx context.Context) {
+// advanceLoopGuardRound 推进当前上下文中的循环守卫轮次。
+func advanceLoopGuardRound(ctx context.Context) {
 	if guard := LoopGuardFromContext(ctx); guard != nil {
-		guard.ResetRound()
+		guard.AdvanceRound()
 	}
 }
 

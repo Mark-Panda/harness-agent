@@ -38,6 +38,9 @@ func (c FactLLMConfig) normalize() FactLLMConfig {
 	return c
 }
 
+// ErrFactProviderBusy 供应商并发舱壁已满，事实提取任务应退避后重试。
+var ErrFactProviderBusy = errors.New("fact provider concurrency is full")
+
 // FactLLMExtractor 使用会话最近一次 Run 的模型生成结构化事实 JSON。
 type FactLLMExtractor struct {
 	runs      RunRepository
@@ -45,6 +48,7 @@ type FactLLMExtractor struct {
 	opener    CredentialOpener
 	budgets   BudgetChecker
 	usage     UsageRecorder
+	limiter   model.ConcurrencyLimiter
 	config    FactLLMConfig
 }
 
@@ -68,25 +72,71 @@ func (e *FactLLMExtractor) WithUsageRecorder(recorder UsageRecorder) *FactLLMExt
 	return e
 }
 
-// Extract 调用模型提取事实并解析为候选；空输出表示本轮没有可提取事实。
+// WithLimiter 注入供应商级并发舱壁，避免后台事实提取与在线对话争抢供应商配额。
+func (e *FactLLMExtractor) WithLimiter(limiter model.ConcurrencyLimiter) *FactLLMExtractor {
+	e.limiter = limiter
+	return e
+}
+
+// Extract 按策略优先级调用合规模型提取事实并解析为候选；主候选失败或限流时自动回退备选候选。
 func (e *FactLLMExtractor) Extract(ctx context.Context, userID, sessionID uuid.UUID, messages []Message) ([]FactCandidate, error) {
 	if len(messages) == 0 {
 		return nil, nil
 	}
-	resolved, err := resolveSessionModel(ctx, e.runs, e.providers, e.opener, userID, sessionID)
+	candidates, err := resolveSessionModels(ctx, e.runs, e.providers, e.opener, userID, sessionID)
 	if err != nil {
 		if errors.Is(err, ErrSummaryModelUnavailable) || errors.Is(err, ErrSummaryPermanent) {
 			return nil, fmt.Errorf("%w: %v", ErrFactExtractionUnavailable, err)
 		}
 		return nil, err
 	}
-	client, err := model.NewClient(resolved.baseURL, resolved.apiKey, e.config.RequestTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrFactExtractionUnavailable, err)
-	}
 	system, user, err := memory.BuildFactExtractionPrompt(toSummaryMessages(messages), e.config.MaxMessageBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFactPermanent, err)
+	}
+	var lastTemporary error
+	var lastPermanent error
+	for _, resolved := range candidates {
+		release, acquired := acquireProviderSlot(ctx, e.limiter, resolved.providerID)
+		if !acquired {
+			lastTemporary = ErrFactProviderBusy
+			continue
+		}
+		completion, callErr := e.extractWithCandidate(ctx, userID, resolved, system, user)
+		release()
+		if callErr != nil {
+			if errors.Is(callErr, ErrBudgetExceeded) {
+				return nil, callErr
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(callErr, ErrFactPermanent) || errors.Is(callErr, ErrFactExtractionUnavailable) {
+				lastPermanent = callErr
+			} else {
+				lastTemporary = callErr
+			}
+			continue
+		}
+		parsed, parseErr := ParseFactModelOutput(completion.Content, messages)
+		if parseErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrFactPermanent, parseErr)
+		}
+		return parsed, nil
+	}
+	if lastTemporary != nil {
+		return nil, lastTemporary
+	}
+	if lastPermanent != nil {
+		return nil, lastPermanent
+	}
+	return nil, fmt.Errorf("%w: no compatible candidate succeeded", ErrFactExtractionUnavailable)
+}
+
+func (e *FactLLMExtractor) extractWithCandidate(ctx context.Context, userID uuid.UUID, resolved resolvedSummaryModel, system, user string) (react.Completion, error) {
+	client, err := model.NewClient(resolved.baseURL, resolved.apiKey, e.config.RequestTimeout)
+	if err != nil {
+		return react.Completion{}, fmt.Errorf("%w: %v", ErrFactExtractionUnavailable, err)
 	}
 	maxOutput := e.config.MaxOutputTokens
 	if resolved.maxOutput > 0 && maxOutput > resolved.maxOutput {
@@ -96,7 +146,7 @@ func (e *FactLLMExtractor) Extract(ctx context.Context, userID, sessionID uuid.U
 		Model: model.ModelRef{
 			ProviderID: resolved.providerID.String(), ModelID: resolved.modelID,
 			RemoteModelName: resolved.remoteModelName, ContextWindowTokens: resolved.contextWindow,
-			MaxOutputTokens: resolved.maxOutput,
+			MaxOutputTokens: resolved.maxOutput, DisableThinking: resolved.disableThinking,
 		},
 		Temperature: e.config.Temperature, MaxOutputTokens: maxOutput,
 	}
@@ -121,19 +171,15 @@ func (e *FactLLMExtractor) Extract(ctx context.Context, userID, sessionID uuid.U
 	})
 	if err != nil {
 		if errors.Is(err, ErrBudgetExceeded) {
-			return nil, err
+			return react.Completion{}, err
 		}
 		if isCompletionGuardError(err) || errors.Is(err, model.ErrPermanent) || errors.Is(err, model.ErrAuthentication) ||
 			errors.Is(err, model.ErrCapability) || errors.Is(err, model.ErrContextExceeded) {
-			return nil, fmt.Errorf("%w: %w", ErrFactPermanent, err)
+			return react.Completion{}, fmt.Errorf("%w: %w", ErrFactPermanent, err)
 		}
-		return nil, err
+		return react.Completion{}, err
 	}
-	candidates, err := ParseFactModelOutput(completion.Content, messages)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrFactPermanent, err)
-	}
-	return candidates, nil
+	return completion, nil
 }
 
 // 编译期断言事实提取器实现。

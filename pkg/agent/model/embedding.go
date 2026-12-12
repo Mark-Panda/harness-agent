@@ -67,24 +67,8 @@ func (c *Client) Embed(ctx context.Context, request EmbeddingRequest) (Embedding
 		return EmbeddingResponse{}, fmt.Errorf("%w: embedding transport error: %w", ErrRetryable, err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusTooManyRequests {
-		return EmbeddingResponse{}, &ResponseError{
-			StatusCode: response.StatusCode, RetryAfter: RetryAfter(response.Header.Get("Retry-After"), 0),
-			Class: ErrRateLimited, Message: "rate limited",
-		}
-	}
-	if response.StatusCode >= 500 {
-		return EmbeddingResponse{}, &ResponseError{StatusCode: response.StatusCode, Class: ErrRetryable, Message: "provider server error"}
-	}
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return EmbeddingResponse{}, &ResponseError{
-			StatusCode: response.StatusCode, Class: ErrAuthentication, Message: c.redactedError(response.Body),
-		}
-	}
 	if response.StatusCode != http.StatusOK {
-		return EmbeddingResponse{}, &ResponseError{
-			StatusCode: response.StatusCode, Class: ErrPermanent, Message: c.redactedError(response.Body),
-		}
+		return EmbeddingResponse{}, c.statusError(response)
 	}
 
 	var payload struct {

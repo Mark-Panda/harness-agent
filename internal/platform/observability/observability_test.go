@@ -1,10 +1,14 @@
 package observability
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // TestMetricsRenderIncludesCounterAndHistogram 验证 Prometheus 文本输出包含计数器、直方图与 le 分桶。
@@ -92,5 +96,31 @@ func TestSpanNameTruncatesLongPath(t *testing.T) {
 	longPath := "/api/v1/sessions/" + strings.Repeat("segment/", 40)
 	if got := spanName(httptest.NewRequest(http.MethodGet, longPath, nil)); len([]rune(got)) > maxSpanNameLength {
 		t.Fatalf("span name length = %d, want <= %d", len([]rune(got)), maxSpanNameLength)
+	}
+}
+
+// TestTraceCarrierInjectExtractAndAgentSpan 验证跨异步任务队列透传 W3C traceparent 后 TraceID 保持连续。
+func TestTraceCarrierInjectExtractAndAgentSpan(t *testing.T) {
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	var carrier map[string]string
+	handler := TracingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		carrier = InjectTraceCarrier(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/1/runs", nil)
+	req.Header.Set("traceparent", "00-"+traceID+"-00f067aa0ba902b7-01")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	if len(carrier) == 0 || !strings.Contains(carrier["traceparent"], traceID) {
+		t.Fatalf("carrier = %#v, want traceparent containing %s", carrier, traceID)
+	}
+	workerCtx := ExtractTraceContext(context.Background(), carrier)
+	if got := TraceIDFrom(workerCtx); got != traceID {
+		t.Fatalf("extracted trace id = %q, want %q", got, traceID)
+	}
+	spanCtx, span := StartAgentSpan(workerCtx, "agent.run", attribute.String("user_id", "u1"))
+	defer span.End()
+	if got := trace.SpanContextFromContext(spanCtx).TraceID().String(); got != traceID {
+		t.Fatalf("agent span trace id = %q, want %q", got, traceID)
 	}
 }

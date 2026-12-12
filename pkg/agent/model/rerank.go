@@ -80,24 +80,8 @@ func (c *Client) Rerank(ctx context.Context, request RerankRequest) (RerankRespo
 		return RerankResponse{}, fmt.Errorf("%w: rerank transport error: %w", ErrRetryable, err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusTooManyRequests {
-		return RerankResponse{}, &ResponseError{
-			StatusCode: response.StatusCode, RetryAfter: RetryAfter(response.Header.Get("Retry-After"), 0),
-			Class: ErrRateLimited, Message: "rate limited",
-		}
-	}
-	if response.StatusCode >= 500 {
-		return RerankResponse{}, &ResponseError{StatusCode: response.StatusCode, Class: ErrRetryable, Message: "provider server error"}
-	}
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return RerankResponse{}, &ResponseError{
-			StatusCode: response.StatusCode, Class: ErrAuthentication, Message: c.redactedError(response.Body),
-		}
-	}
 	if response.StatusCode != http.StatusOK {
-		return RerankResponse{}, &ResponseError{
-			StatusCode: response.StatusCode, Class: ErrPermanent, Message: c.redactedError(response.Body),
-		}
+		return RerankResponse{}, c.statusError(response)
 	}
 
 	var payload struct {

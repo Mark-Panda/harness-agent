@@ -210,7 +210,16 @@ func TestWorkerPausesRunForHighRiskToolApproval(t *testing.T) {
 	sessions.EXPECT().ListMessages(gomock.Any(), userID, sessionID, 50, "").Return(biz.Page[biz.Message]{
 		Items: []biz.Message{{Role: biz.MessageUser, Content: "删除数据"}},
 	}, nil)
-	approvals.EXPECT().ListApprovals(gomock.Any(), userID, runID).Return(nil, nil)
+	var approvalID uuid.UUID
+	var createdApproval biz.ToolApproval
+	approvals.EXPECT().ListApprovals(gomock.Any(), userID, runID).DoAndReturn(
+		func(context.Context, uuid.UUID, uuid.UUID) ([]biz.ToolApproval, error) {
+			if createdApproval.ID == uuid.Nil {
+				return nil, nil
+			}
+			return []biz.ToolApproval{createdApproval}, nil
+		},
+	).Times(2)
 	runs.EXPECT().SetRunAttempt(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), fence).Return(nil).AnyTimes()
 	runs.EXPECT().AppendEventFenced(gomock.Any(), gomock.Any(), fence).Return(biz.RunEvent{}, nil).AnyTimes()
 	var persistedCallID string
@@ -222,8 +231,6 @@ func TestWorkerPausesRunForHighRiskToolApproval(t *testing.T) {
 			return message, nil
 		},
 	).AnyTimes()
-	var approvalID uuid.UUID
-	var createdApproval biz.ToolApproval
 	approvals.EXPECT().CreateApproval(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, approval biz.ToolApproval) (biz.ToolApproval, error) {
 			approval.ID = uuid.New()

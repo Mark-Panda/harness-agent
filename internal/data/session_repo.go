@@ -386,6 +386,18 @@ SELECT EXISTS (SELECT 1 FROM locked_run WHERE lease_expires_at > clock_timestamp
 	return toBizMessage(record)
 }
 
+// GetMessage 按用户与会话读取单条未删除消息，用于触发消息校验而无需回扫分页。
+func (r *SessionRepository) GetMessage(ctx context.Context, userID, sessionID, messageID uuid.UUID) (biz.Message, error) {
+	var record messageModel
+	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
+		return tx.First(&record, "id = ? AND user_id = ? AND session_id = ? AND deleted_at IS NULL", messageID, userID, sessionID).Error
+	})
+	if err != nil {
+		return biz.Message{}, catalogError("get message", err)
+	}
+	return toBizMessage(record)
+}
+
 // ListMessages 按会话倒序游标分页，隐藏软删除消息。
 func (r *SessionRepository) ListMessages(ctx context.Context, userID, sessionID uuid.UUID, limit int, cursor string) (biz.Page[biz.Message], error) {
 	decoded, err := DecodeCursor(cursor)

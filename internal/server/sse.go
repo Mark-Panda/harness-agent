@@ -102,3 +102,31 @@ func acquireSSEConnection() (func(), bool) {
 func setSSEWriteDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Duration(sseWriteTimeout.Load())))
 }
+
+var sseShutdown struct {
+	mu     sync.RWMutex
+	ch     chan struct{}
+	closed bool
+}
+
+func init() {
+	sseShutdown.ch = make(chan struct{})
+}
+
+// SignalShutdown 通知所有活跃 SSE 连接立即优雅结束，避免阻塞 HTTP Server 停机超时。
+func SignalShutdown() {
+	sseShutdown.mu.Lock()
+	if !sseShutdown.closed {
+		close(sseShutdown.ch)
+		sseShutdown.closed = true
+	}
+	sseShutdown.mu.Unlock()
+}
+
+// sseShutdownChannel 返回进程停机信号通道。
+func sseShutdownChannel() <-chan struct{} {
+	sseShutdown.mu.RLock()
+	ch := sseShutdown.ch
+	sseShutdown.mu.RUnlock()
+	return ch
+}

@@ -174,6 +174,15 @@ type Client struct {
 	http    *http.Client
 }
 
+// defaultModelTransport 在多个短生命周期 Client 间复用连接池，避免每次请求 Clone Transport 导致空闲连接与协程滞留。
+var defaultModelTransport = func() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if transport.MaxIdleConnsPerHost < 32 {
+		transport.MaxIdleConnsPerHost = 32
+	}
+	return transport
+}()
+
 // NewClient 构造适配器；HTTP 客户端禁用重定向且设置总超时，避免凭证被转发到其他主机。
 func NewClient(baseURL, apiKey string, timeout time.Duration) (*Client, error) {
 	if strings.TrimSpace(baseURL) == "" || apiKey == "" {
@@ -182,13 +191,12 @@ func NewClient(baseURL, apiKey string, timeout time.Duration) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
 		http: &http.Client{
 			Timeout:   timeout,
-			Transport: transport,
+			Transport: defaultModelTransport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -413,6 +421,8 @@ func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(s
 }
 
 // statusError 把供应商非 2xx 响应转换为可路由的结构化错误。
+// 真实 OpenAI 兼容网关常以 HTTP 400 返回 context_length_exceeded 等业务错误码，
+// 因此在 4xx 路径同样解析 JSON 错误体，保证路由切换、摘要缩块与失败码分类一致生效。
 func (c *Client) statusError(response *http.Response) error {
 	if response.StatusCode == http.StatusTooManyRequests {
 		// 保留 Retry-After 供路由层判断等待是否在可接受预算内。
@@ -423,18 +433,82 @@ func (c *Client) statusError(response *http.Response) error {
 			Message:    "rate limited",
 		}
 	}
-	if response.StatusCode >= 500 {
+	if response.StatusCode >= 500 || response.StatusCode == http.StatusRequestTimeout {
 		return &ResponseError{StatusCode: response.StatusCode, Class: ErrRetryable, Message: "provider server error"}
 	}
+	raw, readErr := io.ReadAll(io.LimitReader(response.Body, 4096))
+	message := c.redactRawError(raw, readErr)
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		// 鉴权失败表示当前 Endpoint 凭证不可用，路由层应熔断该 Endpoint 并切换其他合规供应商。
 		return &ResponseError{
-			StatusCode: response.StatusCode, Class: ErrAuthentication, Message: c.redactedError(response.Body),
+			StatusCode: response.StatusCode, Class: ErrAuthentication, Message: message,
 		}
 	}
-	return &ResponseError{
-		StatusCode: response.StatusCode, Class: ErrPermanent, Message: c.redactedError(response.Body),
+	class := classifyStatusErrorBody(response.StatusCode, raw)
+	result := &ResponseError{
+		StatusCode: response.StatusCode, Class: class, Message: message,
 	}
+	if class == ErrRateLimited {
+		result.RetryAfter = RetryAfter(response.Header.Get("Retry-After"), 0)
+	}
+	return result
+}
+
+// classifyStatusErrorBody 从非 2xx 错误响应体提取可路由分类，默认归类为不可重试的 ErrPermanent。
+func classifyStatusErrorBody(statusCode int, raw []byte) error {
+	if statusCode == http.StatusRequestEntityTooLarge {
+		return ErrContextExceeded
+	}
+	var envelope struct {
+		Error *struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Code    string `json:"code"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &envelope) == nil {
+		code, errType, msg := envelope.Code, envelope.Type, envelope.Message
+		if envelope.Error != nil {
+			if envelope.Error.Code != "" {
+				code = envelope.Error.Code
+			}
+			if envelope.Error.Type != "" {
+				errType = envelope.Error.Type
+			}
+			if envelope.Error.Message != "" {
+				msg = envelope.Error.Message
+			}
+		}
+		if class := providerBodyErrorClass(code); class != nil {
+			return class
+		}
+		if looksLikeContextExceededMessage(msg) {
+			return ErrContextExceeded
+		}
+		if class := providerBodyErrorClass(errType); class != nil {
+			return class
+		}
+	} else if looksLikeContextExceededMessage(string(raw)) {
+		return ErrContextExceeded
+	}
+	return ErrPermanent
+}
+
+// looksLikeContextExceededMessage 兼容未填写 error.code、仅在 message 中声明上下文超限的网关。
+func looksLikeContextExceededMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "context_length_exceeded") ||
+		strings.Contains(lower, "maximum context length") ||
+		strings.Contains(lower, "context length exceeded") ||
+		strings.Contains(lower, "context window exceeded") ||
+		strings.Contains(lower, "prompt is too long") ||
+		strings.Contains(lower, "input is too long")
 }
 
 func hasProviderBodyError(raw json.RawMessage) bool {
@@ -444,11 +518,15 @@ func hasProviderBodyError(raw json.RawMessage) bool {
 // providerBodyError 对 HTTP 成功响应中的错误分类。供应商原文可能回显请求内容或凭证。
 func providerBodyError(response *http.Response, raw json.RawMessage) error {
 	var details struct {
-		Code string `json:"code"`
-		Type string `json:"type"`
+		Code    string `json:"code"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
 	}
 	_ = json.Unmarshal(raw, &details)
 	class := providerBodyErrorClass(details.Code)
+	if class == nil && looksLikeContextExceededMessage(details.Message) {
+		class = ErrContextExceeded
+	}
 	if class == nil {
 		class = providerBodyErrorClass(details.Type)
 	}
@@ -466,15 +544,15 @@ func providerBodyError(response *http.Response, raw json.RawMessage) error {
 
 func providerBodyErrorClass(code string) error {
 	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "context_length_exceeded":
+	case "context_length_exceeded", "context_window_exceeded":
 		return ErrContextExceeded
-	case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota":
+	case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "tokens_limit_reached":
 		return ErrRateLimited
 	case "invalid_api_key", "authentication_error", "permission_denied", "permission_error":
 		return ErrAuthentication
 	case "invalid_request_error", "content_filter", "content_policy_violation":
 		return ErrPermanent
-	case "server_error", "internal_server_error", "overloaded_error":
+	case "server_error", "internal_server_error", "overloaded_error", "service_unavailable":
 		return ErrRetryable
 	default:
 		return nil
@@ -728,7 +806,12 @@ func (c *Client) decodeStream(response *http.Response, onDelta func(string), fal
 // redactedError 读取并截断供应商错误体，防止超长内容或回显敏感信息进入日志。
 func (c *Client) redactedError(body io.Reader) string {
 	raw, err := io.ReadAll(io.LimitReader(body, 4096))
-	if err != nil {
+	return c.redactRawError(raw, err)
+}
+
+// redactRawError 对已读取的错误体做截断与密钥脱敏。
+func (c *Client) redactRawError(raw []byte, readErr error) string {
+	if readErr != nil {
 		return "unreadable error body"
 	}
 	message := strings.TrimSpace(string(raw))

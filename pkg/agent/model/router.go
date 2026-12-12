@@ -316,7 +316,7 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			r.current, r.attempts = index, 0
 		}
 		candidate := r.candidates[r.current]
-		outputBudget := r.budgetWithinWindow(candidate, inputTokens, requiresTools, r.outputBudget(candidate))
+		outputBudget := r.budgetWithinWindowWithContext(ctx, candidate, inputTokens, requiresTools, r.outputBudget(candidate))
 
 		client, err := r.client(candidate)
 		if err != nil {
@@ -435,8 +435,24 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			}
 			record.OutputTokens = response.OutputTokens
 			record.ProviderRequestID = response.ProviderRequestID
+		} else {
+			// 调用失败且供应商未返回用量时清空预填的 outputBudget，避免失败尝试把整段预留输出算作已消费。
+			record.OutputTokens = 0
 		}
 		record.EstimatedCost = estimateCost(candidate, record.InputTokens, record.OutputTokens)
+		// 429/503/401/能力或上下文前置拒绝在未吐出任何增量且无供应商用量时属于未计费拒绝，
+		// 结算时退还单 Run 预算预留，避免连续限流/故障切换耗尽正常回退候选的预算。
+		unbilledRejection := !streamed && response.InputTokens == 0 && response.OutputTokens == 0 &&
+			(errors.Is(callErr, ErrRateLimited) || errors.Is(callErr, ErrAuthentication) ||
+				errors.Is(callErr, ErrRetryable) || errors.Is(callErr, ErrCapability) ||
+				errors.Is(callErr, ErrContextExceeded))
+		settleAttempt := func() {
+			if unbilledRejection {
+				_ = settle(nil)
+				return
+			}
+			_ = settle(&record)
+		}
 		// 与 Attempt/settle 共用同一份最终明细；Provider 未给 usage 的失败也沿用
 		// record 中已有的请求侧估算与预算预留口径，不在返回层另造一套估算。
 		totalUsage.InputTokens += record.InputTokens
@@ -447,14 +463,24 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			record.Status = "cancelled"
 			record.ErrorClass = classOf(ctxErr)
 			record.ErrorMessage = sanitizedMessage(ctxErr)
-			_ = settle(&record)
+			if !streamed && response.InputTokens == 0 && response.OutputTokens == 0 {
+				_ = settle(nil)
+			} else {
+				_ = settle(&record)
+			}
 			_ = r.finished(context.WithoutCancel(ctx), record)
 			return react.Completion{}, ctxErr
 		}
 		record.Status = "failed"
 		record.ErrorClass = ClassifyError(callErr)
 		record.ErrorMessage = sanitizedMessage(callErr)
-		_ = settle(&record)
+		settleAttempt()
+		// 仅健康类故障计入熔断；400、内容审核与上下文超限属于请求问题，不能污染模型健康状态。
+		// 即使中途已吐出增量（无法重试/切换），流式断连与超时仍必须计入熔断，避免持续路由到故障供应商。
+		if record.ErrorClass == "retryable_failure" || record.ErrorClass == "rate_limited" ||
+			record.ErrorClass == "authentication_failed" || record.ErrorClass == "timeout" || record.ErrorClass == "unknown" {
+			r.recordFailure(ctx, candidate)
+		}
 		// 已经向用户输出过增量后不能再重试或切换：重放会产生重复文本，
 		// 工具调用增量也可能已被上游消费。此处直接失败，由 Run 终态明确告知用户。
 		if streamed {
@@ -462,11 +488,6 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 				return react.Completion{}, err
 			}
 			return react.Completion{}, callErr
-		}
-		// 仅健康类故障计入熔断；400、内容审核与上下文超限属于请求问题，不能污染模型健康状态。
-		if record.ErrorClass == "retryable_failure" || record.ErrorClass == "rate_limited" ||
-			record.ErrorClass == "authentication_failed" || record.ErrorClass == "timeout" || record.ErrorClass == "unknown" {
-			r.recordFailure(ctx, candidate)
 		}
 		action, wait, reason := r.decide(callErr, candidate, inputTokens, requiresTools)
 		// 切换原因随 Attempt 事实一并落库，执行树无需从后续事件反推。
@@ -601,16 +622,32 @@ func (r *Router) fits(candidate Candidate, inputTokens int64, requiresTools bool
 
 // hasLargerCandidate 判断除当前候选外是否还有能容纳完整请求的候选，避免以切换绕过上下文限制。
 func (r *Router) hasLargerCandidate(inputTokens int64, requiresTools bool) bool {
-	for index := range r.candidates {
+	return r.hasSwitchableLargerCandidate(context.Background(), inputTokens, requiresTools)
+}
+
+// hasSwitchableLargerCandidate 同时校验切换配额与健康熔断，避免误判存在可切换候选而放弃收紧当前输出预算。
+func (r *Router) hasSwitchableLargerCandidate(ctx context.Context, inputTokens int64, requiresTools bool) bool {
+	if r.switches >= r.config.MaxSwitchesPerRun {
+		return false
+	}
+	for index, candidate := range r.candidates {
 		if index == r.current {
 			continue
 		}
 		if _, excluded := r.excluded[index]; excluded {
 			continue
 		}
-		if r.fits(r.candidates[index], inputTokens, requiresTools) {
-			return true
+		if !r.fits(candidate, inputTokens, requiresTools) {
+			continue
 		}
+		if r.health != nil {
+			allowed, err := r.health.Allow(ctx, candidate.Ref.ProviderID, candidate.Ref.ModelID)
+			if err == nil && !allowed {
+				r.excluded[index] = "circuit_open"
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -630,8 +667,12 @@ func (r *Router) outputBudget(candidate Candidate) int {
 // budgetWithinWindow 在没有更大窗口候选可切换时，把输出预算收紧到剩余上下文。
 // 续写会追加完整半截回答，输入随之增长；沿用完整预算会让续写请求必然超过窗口。
 func (r *Router) budgetWithinWindow(candidate Candidate, inputTokens int64, requiresTools bool, budget int) int {
+	return r.budgetWithinWindowWithContext(context.Background(), candidate, inputTokens, requiresTools, budget)
+}
+
+func (r *Router) budgetWithinWindowWithContext(ctx context.Context, candidate Candidate, inputTokens int64, requiresTools bool, budget int) int {
 	window := candidate.Ref.ContextWindowTokens
-	if window <= 0 || inputTokens+int64(budget) <= window || r.hasLargerCandidate(inputTokens, requiresTools) {
+	if window <= 0 || inputTokens+int64(budget) <= window || r.hasSwitchableLargerCandidate(ctx, inputTokens, requiresTools) {
 		return budget
 	}
 	if remaining := int(window - inputTokens); remaining > 0 {

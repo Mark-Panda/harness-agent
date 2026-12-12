@@ -93,8 +93,11 @@ func ParseFactCandidates(text string, maxFacts, maxValueBytes int) ([]FactCandid
 			continue
 		}
 		existing, exists := byKey[candidate.Key]
-		// 同 key 时保留置信度更高或显式纠正的候选。
-		if !exists || candidate.Confidence > existing.Confidence || (candidate.Correction && !existing.Correction) {
+		// 同 key 时显式纠正优先于非纠正（与输入数组顺序无关）；同级别按置信度取更高者。
+		shouldReplace := !exists ||
+			(candidate.Correction && !existing.Correction) ||
+			(candidate.Correction == existing.Correction && candidate.Confidence > existing.Confidence)
+		if shouldReplace {
 			byKey[candidate.Key] = candidate
 		}
 	}

@@ -85,3 +85,37 @@ func TestConcurrencyLimiterValidation(t *testing.T) {
 	}
 	_ = client.Close()
 }
+
+// TestConcurrencyLimiterLeaseRenewalKeepsSlotAlive 验证长任务按心跳续租可保持槽位不过期，释放后立即回收。
+func TestConcurrencyLimiterLeaseRenewalKeepsSlotAlive(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	limiter, err := data.NewRedisConcurrencyLimiter(client, 1, 60*time.Millisecond, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	lease, acquired, err := limiter.TryAcquireLease(ctx, "user:long-run")
+	if err != nil || !acquired {
+		t.Fatalf("TryAcquireLease() = %t, %v", acquired, err)
+	}
+	defer lease.Release()
+	for i := 0; i < 4; i++ {
+		time.Sleep(25 * time.Millisecond)
+		if err := lease.Renew(ctx); err != nil {
+			t.Fatalf("Renew(%d) = %v", i, err)
+		}
+	}
+	// 已超过初始 60ms 租约，但由于持续续租，并发槽位仍应被占用。
+	if _, secondAcquired, err := limiter.TryAcquire(ctx, "user:long-run"); err != nil || secondAcquired {
+		t.Fatalf("renewed slot should still block second acquire: %t, %v", secondAcquired, err)
+	}
+	lease.Release()
+	// 显式释放后立即恢复可获取。
+	thirdRelease, thirdAcquired, err := limiter.TryAcquire(ctx, "user:long-run")
+	if err != nil || !thirdAcquired {
+		t.Fatalf("acquire after release = %t, %v", thirdAcquired, err)
+	}
+	thirdRelease()
+}

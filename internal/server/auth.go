@@ -776,13 +776,23 @@ func (r *clientIPResolver) resolve(req *http.Request) string {
 	if remoteIP == nil || !r.contains(remoteIP) {
 		return remote
 	}
-	header := req.Header.Get("X-Forwarded-For")
-	if header == "" {
+	headers := req.Header.Values("X-Forwarded-For")
+	if len(headers) == 0 {
 		return remote
 	}
-	parts := strings.Split(header, ",")
-	// 转发链长度异常时放弃推断，回退直连地址，避免消耗解析资源。
-	if len(parts) > 32 {
+	// 遵循 RFC 9110 §5.3 展平所有 X-Forwarded-For 头行（兼容 HAProxy 等按独立头行追加真实 IP 的代理）。
+	parts := make([]string, 0, len(headers))
+	for _, header := range headers {
+		if header == "" {
+			continue
+		}
+		parts = append(parts, strings.Split(header, ",")...)
+		// 转发链长度异常时放弃推断，回退直连地址，避免消耗解析资源。
+		if len(parts) > 32 {
+			return remote
+		}
+	}
+	if len(parts) == 0 {
 		return remote
 	}
 	// 从右向左跳过可信代理；全部可信时返回最左侧地址。

@@ -80,6 +80,8 @@ function approvalFields(value: Record<string, unknown> | null): Array<[string, s
 interface LiveMessage {
   // key 使用事件序号去重。
   key: string;
+  // messageID 持久化消息 ID，用于刷新或重进会话时与历史消息去重。
+  messageID?: string;
   role: string;
   content: string;
   toolCalls?: unknown;
@@ -144,8 +146,11 @@ function processToolNames(items: TranscriptMessage[]): string[] {
   return [...new Set(items.flatMap((item) => (item.name ? [item.name] : toolCallNames(item.toolCalls))))];
 }
 
-// sleep 支持取消的等待。
+// sleep 支持取消的等待；若 signal 已中止则立即返回，避免陈旧循环继续延时覆盖状态。
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     const timer = window.setTimeout(resolve, ms);
     signal.addEventListener("abort", () => {
@@ -317,16 +322,18 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
         case "message.created": {
           const role = asString(payload.role);
           const content = asString(payload.content) ?? "";
+          const messageID = asString(payload.message_id) ?? undefined;
           if (role === "assistant" || role === "tool" || role === "system") {
             setLiveMessages((previous) => {
               // 完整消息落库后替换同一轮的流式草稿，避免气泡重复。
               const withoutDrafts = previous.filter((item) => !item.key.startsWith("delta:"));
               const key = `${event.seq}:${event.event}`;
-              if (withoutDrafts.some((item) => item.key === key)) {
+              if (withoutDrafts.some((item) => item.key === key || (messageID && item.messageID === messageID))) {
                 return withoutDrafts;
               }
               return [...withoutDrafts, {
                 key,
+                messageID,
                 role,
                 content,
                 toolCalls: payload.tool_calls,
@@ -412,6 +419,14 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
             tone: "danger",
           });
           break;
+        case "run.cancelled":
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "任务已取消",
+            detail: asString(payload.reason) ?? undefined,
+            tone: "warning",
+          });
+          break;
         default:
           break;
       }
@@ -425,6 +440,7 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
             signal: controller.signal,
             lastEventId: streamCursor.current.seq,
             onOpen: () => {
+              if (cancelled || controller.signal.aborted) return;
               setConnection("streaming");
               setStreamError(null);
             },
@@ -457,6 +473,8 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
               if (event.seq > 0) {
                 if (event.seq <= streamCursor.current.seq) return;
                 streamCursor.current.seq = event.seq;
+                // 仅在收到推进游标的真实进度事件后重置重连预算，防止 200 后立即 stream.error/断开造成无退避死循环。
+                attempt = 0;
               }
               handleEvent(event);
             },
@@ -471,7 +489,7 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
           return;
         }
         try {
-          const current = await requestJSON<Run>(`/api/v1/runs/${runID}`);
+          const current = await requestJSON<Run>(`/api/v1/runs/${runID}`, { signal: controller.signal });
           if (cancelled || controller.signal.aborted) return;
           setActiveRun(current);
           if (isTerminal(current.status)) {
@@ -484,7 +502,13 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
             return;
           }
         } catch (statusFailure) {
+          if (cancelled || controller.signal.aborted) {
+            return;
+          }
           setStreamError(describeError(statusFailure));
+        }
+        if (cancelled || controller.signal.aborted) {
+          return;
         }
         if (truncated) {
           // 主动截断不是失败：重置重试预算，短暂等待后用最后游标继续订阅。
@@ -496,7 +520,9 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
         setConnection("reconnecting");
         await sleep(Math.min(1000 * (attempt + 1), 4000), controller.signal);
       }
-      setConnection("closed");
+      if (!cancelled && !controller.signal.aborted) {
+        setConnection("closed");
+      }
     };
 
     void consume();
@@ -659,6 +685,15 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
       const current = await requestJSON<Run>(`/api/v1/runs/${activeRun.id}`);
       if (activeRunID.current !== activeRun.id) return;
       setActiveRun(current);
+      if (isTerminal(current.status)) {
+        setConnection("closed");
+        setStreamError(null);
+        setLiveUntilReload({ page: messagesDataRef.current });
+        messagesReload();
+        setRunsVersion((value) => value + 1);
+      } else if (connection === "closed") {
+        setStreamAttempt((value) => value + 1);
+      }
       toast.show(decision === "approve" ? "已批准，助手继续执行" : "已拒绝该工具调用", decision === "approve" ? "success" : "info");
     } catch (failure) {
       setActionError(describeError(failure));
@@ -710,28 +745,32 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
       : current);
   }, [messages.data]);
   const liveVisible = liveUntilReload === null || liveUntilReload.page === messages.data ? liveMessages : [];
-  // transcriptMessages 把持久化消息与临时流消息归一化，保持原有时间顺序。
-  const transcriptMessages = useMemo<TranscriptMessage[]>(() => [
-    ...persistedMessages.map((message) => ({
-      key: message.id,
-      role: message.role,
-      content: message.content,
-      toolCalls: message.tool_calls ?? undefined,
-      createdAt: message.created_at,
-      attachments: message.attachments,
-      live: false,
-      streaming: false,
-    })),
-    ...liveVisible.map((message) => ({
-      key: message.key,
-      role: message.role,
-      content: message.content,
-      toolCalls: message.toolCalls,
-      name: message.name,
-      live: true,
-      streaming: message.key.startsWith("delta:"),
-    })),
-  ], [persistedMessages, liveVisible]);
+  // transcriptMessages 把持久化消息与临时流消息归一化，按 message_id 去重避免刷新/重进会话时重复展示。
+  const transcriptMessages = useMemo<TranscriptMessage[]>(() => {
+    const persistedIDs = new Set(persistedMessages.map((message) => message.id));
+    const dedupedLive = liveVisible.filter((message) => !message.messageID || !persistedIDs.has(message.messageID));
+    return [
+      ...persistedMessages.map((message) => ({
+        key: message.id,
+        role: message.role,
+        content: message.content,
+        toolCalls: message.tool_calls ?? undefined,
+        createdAt: message.created_at,
+        attachments: message.attachments,
+        live: false,
+        streaming: false,
+      })),
+      ...dedupedLive.map((message) => ({
+        key: message.key,
+        role: message.role,
+        content: message.content,
+        toolCalls: message.toolCalls,
+        name: message.name,
+        live: true,
+        streaming: message.key.startsWith("delta:"),
+      })),
+    ];
+  }, [persistedMessages, liveVisible]);
   // transcriptBlocks 把连续的过程记录合并成一行摘要，正文只保留对话内容。
   const transcriptBlocks = useMemo<TranscriptBlock[]>(() => {
     const blocks: TranscriptBlock[] = [];

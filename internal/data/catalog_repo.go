@@ -265,6 +265,20 @@ func (r *CatalogRepository) UpdateModel(ctx context.Context, actorID uuid.UUID, 
 		return biz.Model{}, err
 	}
 	err = WithScope(ctx, r.db, Scope{System: true, UserID: actorID}, func(tx *gorm.DB) error {
+		// 禁止把已被已发布策略引用的模型降级为非 chat 或低于策略上下文下限，
+		// 否则会破坏已发布策略不变量并导致下次启动 ValidateCatalog 拒绝启动。
+		var invalidCandidates int64
+		if err := tx.Table("model_policy_candidates AS candidates").
+			Joins("JOIN model_policies AS policies ON policies.id = candidates.policy_id").
+			Where(`candidates.model_id = ? AND policies.status = 'published' AND (
+				? <> 'chat' OR ? < policies.min_context_tokens
+			)`, model.ID, record.ModelKind, record.ContextWindowTokens).
+			Count(&invalidCandidates).Error; err != nil {
+			return err
+		}
+		if invalidCandidates > 0 {
+			return fmt.Errorf("%w: model is referenced by a published policy requiring a chat model with larger context window", biz.ErrResourceConflict)
+		}
 		result := tx.Model(&llmModel{}).Where("id = ?", model.ID).Updates(map[string]any{
 			"provider_id": record.ProviderID, "remote_model_name": record.RemoteModelName, "model_kind": record.ModelKind,
 			"context_window_tokens": record.ContextWindowTokens, "max_output_tokens": record.MaxOutputTokens,

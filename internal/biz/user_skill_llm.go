@@ -44,6 +44,9 @@ func (c UserSkillLLMConfig) normalize() UserSkillLLMConfig {
 	return c
 }
 
+// ErrUserSkillProviderBusy 供应商并发舱壁已满，技能提炼任务应退避后重试。
+var ErrUserSkillProviderBusy = errors.New("skill synthesis provider concurrency is full")
+
 // SkillLLMExtractor 使用用户配置或平台默认的已发布策略提炼可复用技能。
 type SkillLLMExtractor struct {
 	settings  UserSkillSynthesisSettingsReader
@@ -52,6 +55,7 @@ type SkillLLMExtractor struct {
 	opener    CredentialOpener
 	budgets   BudgetChecker
 	usage     UsageRecorder
+	limiter   model.ConcurrencyLimiter
 	config    UserSkillLLMConfig
 }
 
@@ -78,6 +82,12 @@ func (e *SkillLLMExtractor) WithBudgetChecker(checker BudgetChecker) *SkillLLMEx
 // WithUsageRecorder 注入后台技能提炼用量记录器。
 func (e *SkillLLMExtractor) WithUsageRecorder(recorder UsageRecorder) *SkillLLMExtractor {
 	e.usage = recorder
+	return e
+}
+
+// WithLimiter 注入供应商级并发舱壁，避免技能提炼与在线对话争抢供应商配额。
+func (e *SkillLLMExtractor) WithLimiter(limiter model.ConcurrencyLimiter) *SkillLLMExtractor {
+	e.limiter = limiter
 	return e
 }
 
@@ -164,8 +174,14 @@ func (e *SkillLLMExtractor) Extract(ctx context.Context, userID uuid.UUID, targe
 		for index := range secret {
 			secret[index] = 0
 		}
+		release, acquired := acquireProviderSlot(ctx, e.limiter, provider.ID)
+		if !acquired {
+			lastTemporary = ErrUserSkillProviderBusy
+			continue
+		}
 		client, err := model.NewClient(provider.BaseURL, apiKey, e.config.RequestTimeout)
 		if err != nil {
+			release()
 			lastPermanent = err
 			continue
 		}
@@ -177,7 +193,7 @@ func (e *SkillLLMExtractor) Extract(ctx context.Context, userID uuid.UUID, targe
 			Model: model.ModelRef{
 				ProviderID: provider.ID.String(), ModelID: catalogModel.ID.String(),
 				RemoteModelName: catalogModel.RemoteModelName, ContextWindowTokens: catalogModel.ContextWindowTokens,
-				MaxOutputTokens: catalogModel.MaxOutputTokens,
+				MaxOutputTokens: catalogModel.MaxOutputTokens, DisableThinking: catalogModel.Capabilities.DisableThinking,
 			},
 			Temperature: e.config.Temperature, MaxOutputTokens: maxOutput,
 		}
@@ -192,6 +208,7 @@ func (e *SkillLLMExtractor) Extract(ctx context.Context, userID uuid.UUID, targe
 			e.recordUsage(callCtx, userID, provider.ID, catalogModel, response)
 			return completionFromChatResponse(response), chatErr
 		})
+		release()
 		if completeErr != nil {
 			if errors.Is(completeErr, ErrBudgetExceeded) {
 				return SkillCandidate{}, completeErr

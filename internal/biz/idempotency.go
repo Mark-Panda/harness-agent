@@ -1,6 +1,7 @@
 package biz
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,12 +84,17 @@ func (s *IdempotencyService) Begin(ctx context.Context, userID uuid.UUID, key, r
 	return s.repo.Begin(ctx, userID, key, requestHash, resourceType, time.Now().UTC().Add(24*time.Hour))
 }
 
-// Complete 保存成功响应。
+// Complete 保存成功响应；204 或空响应体不写入 null，避免回放时输出非法 204 响应体。
 func (s *IdempotencyService) Complete(ctx context.Context, userID uuid.UUID, key string, status int, body []byte, resourceID string) error {
 	if status < 200 || status >= 300 {
 		return invalid("idempotency completion requires a 2xx response")
 	}
-	envelope, err := json.Marshal(map[string]any{"status": status, "body": json.RawMessage(body)})
+	payload := map[string]any{"status": status}
+	trimmed := bytes.TrimSpace(body)
+	if status != 204 && len(trimmed) > 0 {
+		payload["body"] = json.RawMessage(trimmed)
+	}
+	envelope, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -109,5 +115,9 @@ func ReplayOutcome(stored []byte) (IdempotencyOutcome, error) {
 	if len(stored) == 0 || json.Unmarshal(stored, &envelope) != nil || envelope.Status < 200 || envelope.Status >= 300 {
 		return IdempotencyOutcome{}, fmt.Errorf("%w: stored response is invalid", ErrIdempotencyConflict)
 	}
-	return IdempotencyOutcome{Replay: true, Status: envelope.Status, Body: envelope.Body}, nil
+	body := envelope.Body
+	if envelope.Status == 204 || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+		body = nil
+	}
+	return IdempotencyOutcome{Replay: true, Status: envelope.Status, Body: body}, nil
 }

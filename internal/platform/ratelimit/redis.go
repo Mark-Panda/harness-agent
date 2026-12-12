@@ -49,7 +49,7 @@ if tokens >= 1 then
   tokens = tokens - 1
   allowed = 1
 end
-redis.call('HSET', key, 'tokens', tostring(tokens), 'ts', tostring(now))
+redis.call('HSET', key, 'tokens', tostring(tokens), 'ts', tostring(math.max(ts, now)))
 redis.call('PEXPIRE', key, ttl)
 local retry = 0
 if allowed == 0 then

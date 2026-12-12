@@ -13,6 +13,9 @@ import (
 // ErrRerankModelUnavailable 当前没有可用的 rerank 模型或凭证，检索应降级到向量分数。
 var ErrRerankModelUnavailable = errors.New("rerank model is unavailable")
 
+// ErrRerankProviderBusy 供应商并发舱壁已满，检索应降级到向量分数。
+var ErrRerankProviderBusy = errors.New("rerank provider concurrency is full")
+
 // RerankModelSource 返回当前可用的平台级 rerank 模型。
 type RerankModelSource interface {
 	// GetEnabledRerankModel 返回已启用供应商下的 rerank 模型；不存在时返回未找到。
@@ -46,6 +49,7 @@ type LLMReranker struct {
 	models    RerankModelSource
 	opener    CredentialOpener
 	budgets   BudgetChecker
+	limiter   model.ConcurrencyLimiter
 	timeout   time.Duration
 }
 
@@ -63,6 +67,12 @@ func NewLLMReranker(providers ProviderCredentialRepository, models RerankModelSo
 // WithBudgetChecker 注入 rerank 预算门禁。
 func (r *LLMReranker) WithBudgetChecker(checker BudgetChecker) *LLMReranker {
 	r.budgets = checker
+	return r
+}
+
+// WithLimiter 注入供应商级并发舱壁，避免重排调用在高峰期击穿供应商限流。
+func (r *LLMReranker) WithLimiter(limiter model.ConcurrencyLimiter) *LLMReranker {
+	r.limiter = limiter
 	return r
 }
 
@@ -95,12 +105,21 @@ func (r *LLMReranker) RerankWithUsage(ctx context.Context, userID uuid.UUID, que
 	if err != nil || len(plaintext) == 0 {
 		return nil, RerankUsage{}, fmt.Errorf("%w: decrypt provider credential", ErrRerankModelUnavailable)
 	}
+	release, acquired := acquireProviderSlot(ctx, r.limiter, providerID)
+	if !acquired {
+		return nil, RerankUsage{}, ErrRerankProviderBusy
+	}
+	defer release()
 	client, err := model.NewClient(provider.BaseURL, string(plaintext), r.timeout)
 	if err != nil {
 		return nil, RerankUsage{}, fmt.Errorf("%w: %v", ErrRerankModelUnavailable, err)
 	}
+	boundedDocs := make([]string, len(documents))
+	for i, doc := range documents {
+		boundedDocs[i] = truncateUTF8Bytes(doc, maxEmbeddingInputBytes)
+	}
 	response, err := client.Rerank(ctx, model.RerankRequest{
-		Model: modelName, Query: query, Documents: documents, TopN: len(documents),
+		Model: modelName, Query: truncateUTF8Bytes(query, maxEmbeddingInputBytes), Documents: boundedDocs, TopN: len(boundedDocs),
 	})
 	usage := RerankUsage{ProviderID: providerID, Model: modelName, InputTokens: response.InputTokens}
 	if err != nil {

@@ -16,6 +16,7 @@ type einoWorkerEmitter struct {
 	runID               uuid.UUID
 	attemptNo           int
 	initialMessageIndex int
+	initialStep         int
 	messageIndex        atomic.Int64
 	stepIndex           atomic.Int64
 	lastMu              sync.Mutex
@@ -48,9 +49,9 @@ func (e *einoWorkerEmitter) LastMessageID() string {
 	return e.lastMessageID
 }
 
-// NextStep 分配 ReAct 模型步序号。
+// NextStep 分配 ReAct 模型步序号，在审批/崩溃恢复后延续历史步数而非从 1 重计。
 func (e *einoWorkerEmitter) NextStep() int {
-	return int(e.stepIndex.Add(1))
+	return e.initialStep + int(e.stepIndex.Add(1))
 }
 
 // recordingEmitter 记录 Eino 产生的助手与工具消息，供子会话按顺序持久化。

@@ -152,22 +152,18 @@ func TestFeishuEventRepositoryLifecycle(t *testing.T) {
 	if len(stored.LastError) != 1024 {
 		t.Fatalf("last error length = %d, want 1024", len(stored.LastError))
 	}
-	// processed 状态记录完成时间，但不改变消费次数。
-	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventProcessed, "", now.Add(time.Second)); err != nil {
-		t.Fatalf("mark processed: %v", err)
+	// failed 状态允许在预算内重试，同样不改变消费次数；再次 processing 才继续计数。
+	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventFailed, "retry", now.Add(time.Second)); err != nil {
+		t.Fatalf("mark failed: %v", err)
 	}
 	stored, err = repository.GetEvent(ctx, eventID)
 	if err != nil {
-		t.Fatalf("get processed event: %v", err)
+		t.Fatalf("get failed event: %v", err)
 	}
-	if stored.Status != biz.FeishuEventProcessed || stored.Attempts != 1 {
-		t.Fatalf("processed event = %#v", stored)
+	if stored.Status != biz.FeishuEventFailed || stored.Attempts != 1 {
+		t.Fatalf("failed event = %#v", stored)
 	}
-	// failed 状态允许在预算内重试，同样不改变消费次数；再次 processing 才继续计数。
-	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventFailed, "retry", now.Add(2*time.Second)); err != nil {
-		t.Fatalf("mark failed: %v", err)
-	}
-	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventProcessing, "", now.Add(3*time.Second)); err != nil {
+	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventProcessing, "", now.Add(2*time.Second)); err != nil {
 		t.Fatalf("mark processing again: %v", err)
 	}
 	stored, err = repository.GetEvent(ctx, eventID)
@@ -176,6 +172,30 @@ func TestFeishuEventRepositoryLifecycle(t *testing.T) {
 	}
 	if stored.Attempts != 2 || stored.Status != biz.FeishuEventProcessing {
 		t.Fatalf("retried event = %#v", stored)
+	}
+	// processed 状态记录完成时间，但不改变消费次数，且进入终态后不可被迟到重试回退。
+	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventProcessed, "", now.Add(3*time.Second)); err != nil {
+		t.Fatalf("mark processed: %v", err)
+	}
+	stored, err = repository.GetEvent(ctx, eventID)
+	if err != nil {
+		t.Fatalf("get processed event: %v", err)
+	}
+	if stored.Status != biz.FeishuEventProcessed || stored.Attempts != 2 {
+		t.Fatalf("processed event = %#v", stored)
+	}
+	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventFailed, "stale-retry", now.Add(4*time.Second)); err != nil {
+		t.Fatalf("mark stale failed after processed: %v", err)
+	}
+	if err := repository.MarkEventStatus(ctx, eventID, biz.FeishuEventProcessing, "", now.Add(5*time.Second)); err != nil {
+		t.Fatalf("mark stale processing after processed: %v", err)
+	}
+	stored, err = repository.GetEvent(ctx, eventID)
+	if err != nil {
+		t.Fatalf("get terminal event: %v", err)
+	}
+	if stored.Status != biz.FeishuEventProcessed || stored.Attempts != 2 {
+		t.Fatalf("terminal processed event regressed = %#v", stored)
 	}
 
 	// 缺少事件 ID 或类型属于非法配置，必须在写入前拒绝。

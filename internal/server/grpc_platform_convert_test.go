@@ -47,24 +47,34 @@ func TestParseUUID(t *testing.T) {
 	}
 }
 
-// TestOptionalUUID 覆盖 nil、空串、合法与非法（非法被静默丢弃）输入。
+// TestOptionalUUID 覆盖 nil、空串、合法与非法输入（非法返回 InvalidArgument）。
 func TestOptionalUUID(t *testing.T) {
 	valid := uuid.NewString()
 	invalid := "bad"
 	empty := ""
 	tests := []struct {
-		name  string
-		input *string
-		want  *uuid.UUID
+		name    string
+		input   *string
+		want    *uuid.UUID
+		wantErr bool
 	}{
 		{name: "nil pointer", input: nil, want: nil},
 		{name: "empty string", input: &empty, want: nil},
 		{name: "valid", input: &valid, want: ptrUUID(uuid.MustParse(valid))},
-		{name: "invalid dropped", input: &invalid, want: nil},
+		{name: "invalid rejected", input: &invalid, wantErr: true},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
-			got := optionalUUID(testCase.input)
+			got, err := optionalUUID(testCase.input)
+			if testCase.wantErr {
+				if status.Code(err) != codes.InvalidArgument {
+					t.Fatalf("optionalUUID err = %v, want InvalidArgument", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("optionalUUID err = %v", err)
+			}
 			if (got == nil) != (testCase.want == nil) {
 				t.Fatalf("optionalUUID = %v, want %v", got, testCase.want)
 			}
@@ -87,15 +97,18 @@ func TestOptionalInt(t *testing.T) {
 	}
 }
 
-// TestParseUUIDList 验证合法项保留、非法项丢弃、空输入返回空切片。
+// TestParseUUIDList 验证合法项保留、非法项返回 InvalidArgument、空输入返回空切片。
 func TestParseUUIDList(t *testing.T) {
 	first, second := uuid.New(), uuid.New()
-	got := parseUUIDList([]string{first.String(), "garbage", second.String(), ""})
-	if len(got) != 2 || got[0] != first || got[1] != second {
-		t.Fatalf("parseUUIDList = %v", got)
+	got, err := parseUUIDList([]string{first.String(), second.String()})
+	if err != nil || len(got) != 2 || got[0] != first || got[1] != second {
+		t.Fatalf("parseUUIDList = %v, %v", got, err)
 	}
-	if empty := parseUUIDList(nil); empty == nil || len(empty) != 0 {
-		t.Fatalf("parseUUIDList(nil) = %v, want empty non-nil", empty)
+	if _, err := parseUUIDList([]string{first.String(), "garbage"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("parseUUIDList(invalid) err = %v, want InvalidArgument", err)
+	}
+	if empty, err := parseUUIDList(nil); err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("parseUUIDList(nil) = %v, %v, want empty non-nil", empty, err)
 	}
 }
 
@@ -421,6 +434,7 @@ func TestGRPCAgentUpdateConvertsOptOutsAndUpdatedAt(t *testing.T) {
 	}
 	// 转换层为保留未显式替换的内置工具会先读取一次，领域层乐观并发校验再读一次。
 	fixture.agents.EXPECT().GetAgent(gomock.Any(), userID, agentID).Return(current, nil).Times(2)
+	fixture.agents.EXPECT().ListUserSkillsByIDs(gomock.Any(), userID, []uuid.UUID{skillID}).Return([]biz.UserSkill{{ID: skillID, UserID: userID}}, nil)
 	fixture.agents.EXPECT().UpdateAgent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, agent biz.Agent, _ biz.OutboxEvent) (biz.Agent, error) {
 			if !reflect.DeepEqual(agent.UserSkillOptOuts, []uuid.UUID{skillID}) {

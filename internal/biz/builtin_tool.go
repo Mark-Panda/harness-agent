@@ -654,14 +654,20 @@ func (t *httpRequestTool) Invoke(ctx context.Context, arguments json.RawMessage)
 	return json.Marshal(result)
 }
 
-// builtinHTTPTransport 复用连接池参数，但禁用环境代理与不可信地址。
-func builtinHTTPTransport() *http.Transport {
+// sharedBuiltinHTTPTransport 在内置 http_request 工具间共享无状态安全 Transport，
+// 避免每次调用 Clone 连接池导致空闲 keep-alive 连接与读写协程滞留。
+var sharedBuiltinHTTPTransport = func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// 环境代理会把用户数据转发到不可信出口；开发环境同样不应隐式继承。
 	transport.Proxy = nil
 	// 拨号期解析并校验目标地址，防止域名解析到云元数据或链路本地地址。
 	transport.DialContext = builtinDialContext
 	return transport
+}()
+
+// builtinHTTPTransport 返回共享的内置 HTTP Transport。
+func builtinHTTPTransport() *http.Transport {
+	return sharedBuiltinHTTPTransport
 }
 
 // builtinDialContext 拒绝元数据、链路本地、组播与未指定地址；回环与私网保留用于本地联调。

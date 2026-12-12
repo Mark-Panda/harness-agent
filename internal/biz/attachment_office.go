@@ -78,6 +78,23 @@ func docxDocumentText(content []byte) string {
 	return text.String()
 }
 
+const (
+	// maxOfficeZipEntryBytes 单个 Office XML 条目允许解压的最大字节数，避免单表/单文件炸弹。
+	maxOfficeZipEntryBytes = 16 << 20
+	// maxOfficeZipTotalBytes 单个 Office 文档累计允许解压的最大字节数。
+	maxOfficeZipTotalBytes = 32 << 20
+	// maxXlsxSheets 单个 .xlsx 最多解析的工作表数量。
+	maxXlsxSheets = 64
+	// maxPDFStreams 单个 PDF 最多解析的流数量。
+	maxPDFStreams = 256
+	// maxPDFStreamBytes 单个 PDF FlateDecode 流允许解压的最大字节数。
+	maxPDFStreamBytes = 4 << 20
+	// maxPDFTotalInflateBytes 单个 PDF 累计允许解压的最大字节数。
+	maxPDFTotalInflateBytes = 32 << 20
+	// maxPDFCMapEntriesTotal 单个 PDF 所有 ToUnicode CMap 合计允许展开的映射条目上限。
+	maxPDFCMapEntriesTotal = 65_536
+)
+
 // extractXlsxText 抽取 Excel（.xlsx）单元格文本。
 // 按工作表输出，共享字符串通过 xl/sharedStrings.xml 还原，行内字符串与数值直接读取。
 func extractXlsxText(data []byte) string {
@@ -89,9 +106,10 @@ func extractXlsxText(data []byte) string {
 	for _, file := range reader.File {
 		files[file.Name] = file
 	}
+	remaining := int64(maxOfficeZipTotalBytes)
 	shared := make([]string, 0)
 	if file, ok := files["xl/sharedStrings.xml"]; ok {
-		if content, err := readZipFile(file); err == nil {
+		if content, err := readZipFileBudget(file, &remaining); err == nil {
 			shared = parseSharedStrings(content)
 		}
 	}
@@ -102,9 +120,15 @@ func extractXlsxText(data []byte) string {
 		}
 	}
 	sort.Strings(sheets)
+	if len(sheets) > maxXlsxSheets {
+		sheets = sheets[:maxXlsxSheets]
+	}
 	text := newBoundedText(MaxExtractedChars + 1)
 	for _, name := range sheets {
-		content, err := readZipFile(files[name])
+		if remaining <= 0 {
+			break
+		}
+		content, err := readZipFileBudget(files[name], &remaining)
 		if err != nil {
 			continue
 		}
@@ -259,10 +283,14 @@ func attribute(element xml.StartElement, name string) string {
 // 仅覆盖未加密、使用标准编码的常见数字 PDF；无法解码时返回空串，由上层按“未抽取到文本”处理。
 func extractPDFText(data []byte) string {
 	text := newBoundedText(MaxExtractedChars + 1)
-	fonts := parsePDFFontCMaps(data)
+	remaining := int64(maxPDFTotalInflateBytes)
+	fonts := parsePDFFontCMaps(data, &remaining)
 	for _, stream := range pdfStreams(data) {
+		if remaining <= 0 {
+			break
+		}
 		content := stream
-		if decoded, ok := inflate(stream); ok {
+		if decoded, ok := inflateWithBudget(stream, &remaining); ok {
 			content = decoded
 		}
 		// 只处理包含文本绘制操作符的内容流，避免把图片、字体等二进制流误当作文本。
@@ -277,11 +305,11 @@ func extractPDFText(data []byte) string {
 	return text.String()
 }
 
-// pdfStreams 切分 PDF 中的 stream...endstream 数据块。
+// pdfStreams 切分 PDF 中的 stream...endstream 数据块，受流数量上限保护。
 func pdfStreams(data []byte) [][]byte {
 	streams := make([][]byte, 0, 8)
 	offset := 0
-	for {
+	for len(streams) < maxPDFStreams {
 		start := bytes.Index(data[offset:], []byte("stream"))
 		if start < 0 {
 			break
@@ -306,15 +334,29 @@ func pdfStreams(data []byte) [][]byte {
 
 // inflate 尝试以 zlib 解压数据，失败时返回 false 由调用方按明文处理。
 func inflate(data []byte) ([]byte, bool) {
+	budget := int64(maxPDFStreamBytes)
+	return inflateWithBudget(data, &budget)
+}
+
+// inflateWithBudget 在单流与整文档累计解压预算内解压 zlib 流，防止 PDF 压缩炸弹。
+func inflateWithBudget(data []byte, remaining *int64) ([]byte, bool) {
+	if remaining == nil || *remaining <= 0 {
+		return nil, false
+	}
+	limit := int64(maxPDFStreamBytes)
+	if *remaining < limit {
+		limit = *remaining
+	}
 	reader, err := zlib.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, false
 	}
 	defer reader.Close()
-	decoded, err := io.ReadAll(io.LimitReader(reader, 8<<20))
+	decoded, err := io.ReadAll(io.LimitReader(reader, limit))
 	if err != nil || len(decoded) == 0 {
 		return nil, false
 	}
+	*remaining -= int64(len(decoded))
 	return decoded, true
 }
 
@@ -460,24 +502,34 @@ var (
 )
 
 // parsePDFFontCMaps 从 PDF 对象中恢复字体资源名与 ToUnicode CMap 的关联。
-func parsePDFFontCMaps(data []byte) pdfFontCMaps {
+func parsePDFFontCMaps(data []byte, remaining *int64) pdfFontCMaps {
 	fonts := pdfFontCMaps{byName: map[string]*pdfCMap{}}
 	objects := pdfObjectPattern.FindAllSubmatch(data, -1)
 	byObject := make(map[int]*pdfCMap)
+	totalCMapEntries := 0
 	for _, match := range objects {
+		if remaining != nil && *remaining <= 0 {
+			break
+		}
+		if totalCMapEntries >= maxPDFCMapEntriesTotal {
+			break
+		}
 		objectID, err := strconv.Atoi(string(match[1]))
 		if err != nil {
 			continue
 		}
 		for _, stream := range pdfStreams(match[2]) {
+			if remaining != nil && *remaining <= 0 {
+				break
+			}
 			content := stream
-			if decoded, ok := inflate(stream); ok {
+			if decoded, ok := inflateWithBudget(stream, remaining); ok {
 				content = decoded
 			}
 			if !bytes.Contains(content, []byte("beginbf")) {
 				continue
 			}
-			if cmap := parsePDFCMap(content); cmap != nil {
+			if cmap := parsePDFCMap(content, &totalCMapEntries); cmap != nil {
 				byObject[objectID] = cmap
 				fonts.all = append(fonts.all, cmap)
 				break
@@ -511,10 +563,24 @@ func parsePDFFontCMaps(data []byte) pdfFontCMaps {
 }
 
 // parsePDFCMap 解析常见 beginbfchar 与 beginbfrange 映射，目标按 UTF-16BE 解码。
-func parsePDFCMap(content []byte) *pdfCMap {
+func parsePDFCMap(content []byte, totalEntries *int) *pdfCMap {
 	cmap := &pdfCMap{entries: map[string]string{}}
 	mode := ""
+	addEntry := func(sourceToken, destinationToken string) bool {
+		if totalEntries != nil && *totalEntries >= maxPDFCMapEntriesTotal {
+			return false
+		}
+		before := len(cmap.entries)
+		cmap.put(sourceToken, destinationToken)
+		if totalEntries != nil && len(cmap.entries) > before {
+			*totalEntries += len(cmap.entries) - before
+		}
+		return true
+	}
 	for _, rawLine := range strings.Split(string(content), "\n") {
+		if totalEntries != nil && *totalEntries >= maxPDFCMapEntriesTotal {
+			break
+		}
 		line := strings.TrimSpace(strings.SplitN(rawLine, "%", 2)[0])
 		switch {
 		case strings.Contains(line, "beginbfchar"):
@@ -533,7 +599,9 @@ func parsePDFCMap(content []byte) *pdfCMap {
 		tokens := pdfHexTokenPattern.FindAllString(line, -1)
 		if mode == "char" {
 			for index := 0; index+1 < len(tokens); index += 2 {
-				cmap.put(tokens[index], tokens[index+1])
+				if !addEntry(tokens[index], tokens[index+1]) {
+					break
+				}
 			}
 			continue
 		}
@@ -547,7 +615,9 @@ func parsePDFCMap(content []byte) *pdfCMap {
 		}
 		if strings.Contains(line, "[") {
 			for offset, destination := range tokens[2:] {
-				cmap.put(fmt.Sprintf("%0*X", len(pdfHexTokenValue(tokens[0])), start+uint64(offset)), destination)
+				if !addEntry(fmt.Sprintf("%0*X", len(pdfHexTokenValue(tokens[0])), start+uint64(offset)), destination) {
+					break
+				}
 			}
 			continue
 		}
@@ -556,7 +626,9 @@ func parsePDFCMap(content []byte) *pdfCMap {
 			value := start + offset
 			source := fmt.Sprintf("%0*X", len(pdfHexTokenValue(tokens[0])), value)
 			target := fmt.Sprintf("%0*X", len(destination), offset+mustParsePDFHex(destination))
-			cmap.put(source, target)
+			if !addEntry(source, target) {
+				break
+			}
 		}
 	}
 	if len(cmap.entries) == 0 {
@@ -567,7 +639,7 @@ func parsePDFCMap(content []byte) *pdfCMap {
 
 // put 写入一条源码到 Unicode 的映射，并从首条源码推断固定字节宽度。
 func (m *pdfCMap) put(sourceToken, destinationToken string) {
-	source := pdfHexTokenValue(sourceToken)
+	source := strings.ToUpper(pdfHexTokenValue(sourceToken))
 	destination, err := hex.DecodeString(pdfHexTokenValue(destinationToken))
 	if source == "" || err != nil || len(destination) == 0 {
 		return
@@ -662,12 +734,30 @@ func decodePDFString(data []byte) string {
 
 // readZipFile 读取 zip 内单个文件，限制解压后大小，避免压缩炸弹。
 func readZipFile(file *zip.File) ([]byte, error) {
+	budget := int64(maxOfficeZipEntryBytes)
+	return readZipFileBudget(file, &budget)
+}
+
+// readZipFileBudget 在单文件与整文档累计解压预算内读取 zip 条目。
+func readZipFileBudget(file *zip.File, remaining *int64) ([]byte, error) {
+	if remaining == nil || *remaining <= 0 {
+		return nil, io.EOF
+	}
+	limit := int64(maxOfficeZipEntryBytes)
+	if *remaining < limit {
+		limit = *remaining
+	}
 	reader, err := file.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
-	return io.ReadAll(io.LimitReader(reader, 64<<20))
+	content, err := io.ReadAll(io.LimitReader(reader, limit))
+	if err != nil {
+		return nil, err
+	}
+	*remaining -= int64(len(content))
+	return content, nil
 }
 
 // boundedText 是带字符预算的文本缓冲，达到上限后停止写入并标记已满。

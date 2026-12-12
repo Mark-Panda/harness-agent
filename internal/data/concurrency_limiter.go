@@ -3,8 +3,10 @@ package data
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
+	"github.com/Mark-Panda/harness-agent/pkg/agent/model"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -19,6 +21,20 @@ local member = ARGV[4]
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - lease)
 local count = redis.call('ZCARD', KEYS[1])
 if count < limit then
+  redis.call('ZADD', KEYS[1], now, member)
+  redis.call('PEXPIRE', KEYS[1], lease)
+  return 1
+end
+return 0
+`)
+
+// renewConcurrencyScript 在成员仍存在时刷新其租约时间戳与键 TTL，
+// 防止长任务执行时间超过初始 lease 时槽位提前过期被并发击穿。
+var renewConcurrencyScript = redis.NewScript(`
+local now = tonumber(ARGV[1])
+local lease = tonumber(ARGV[2])
+local member = ARGV[3]
+if redis.call('ZSCORE', KEYS[1], member) then
   redis.call('ZADD', KEYS[1], now, member)
   redis.call('PEXPIRE', KEYS[1], lease)
   return 1
@@ -71,6 +87,15 @@ func (l *RedisConcurrencyLimiter) Acquire(ctx context.Context, key string) (func
 
 // TryAcquire 非阻塞尝试占用槽位，返回是否获得以及释放函数。
 func (l *RedisConcurrencyLimiter) TryAcquire(ctx context.Context, key string) (func(), bool, error) {
+	lease, acquired, err := l.TryAcquireLease(ctx, key)
+	if err != nil || !acquired {
+		return nil, acquired, err
+	}
+	return lease.Release, true, nil
+}
+
+// TryAcquireLease 非阻塞获取可续租的并发槽位，供长任务随心跳刷新租约。
+func (l *RedisConcurrencyLimiter) TryAcquireLease(ctx context.Context, key string) (model.ConcurrencyLease, bool, error) {
 	member := uuid.NewString()
 	redisKey := "concurrency:" + key
 	now := time.Now().UTC().UnixMilli()
@@ -83,10 +108,42 @@ func (l *RedisConcurrencyLimiter) TryAcquire(ctx context.Context, key string) (f
 	if result == 0 {
 		return nil, false, nil
 	}
-	return func() {
-		// 释放使用独立上下文，避免 Run 取消后槽位泄漏到租约到期。
-		releaseContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = l.client.ZRem(releaseContext, redisKey, member).Err()
+	return &redisConcurrencyLease{
+		client: l.client, redisKey: redisKey, member: member, lease: l.lease,
 	}, true, nil
 }
+
+type redisConcurrencyLease struct {
+	client      redis.UniversalClient
+	redisKey    string
+	member      string
+	lease       time.Duration
+	releaseOnce sync.Once
+}
+
+// Renew 刷新当前槽位的租约时间戳，防止长任务执行时间超过初始租约后槽位失效。
+func (l *redisConcurrencyLease) Renew(ctx context.Context) error {
+	if l == nil || l.client == nil {
+		return nil
+	}
+	return renewConcurrencyScript.Run(ctx, l.client, []string{l.redisKey},
+		time.Now().UTC().UnixMilli(), l.lease.Milliseconds(), l.member,
+	).Err()
+}
+
+// Release 释放槽位；重复调用幂等，使用独立上下文避免任务取消后泄漏槽位。
+func (l *redisConcurrencyLease) Release() {
+	if l == nil || l.client == nil {
+		return
+	}
+	l.releaseOnce.Do(func() {
+		releaseContext, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = l.client.ZRem(releaseContext, l.redisKey, l.member).Err()
+	})
+}
+
+var (
+	_ model.ConcurrencyLimiter          = (*RedisConcurrencyLimiter)(nil)
+	_ model.RenewableConcurrencyLimiter = (*RedisConcurrencyLimiter)(nil)
+)
