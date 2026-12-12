@@ -1,6 +1,8 @@
 // 供应商管理：普通查询不返回密钥，编辑时可授权查看，删除需二次确认。
 import { useCallback, useState } from "react";
+import { AdminSetupStepper } from "../../components/AdminSetupStepper";
 import { FormDrawer } from "../../components/FormDrawer";
+import { Icon } from "../../components/Icon";
 import { useToast } from "../../components/Toast";
 import { Badge, Button, Card, ConfirmDialog, EmptyState, ErrorBanner, Field, Input, LoadingState, MenuItem, PageHeader, Pager, RowMenu, Select } from "../../components/ui";
 import { mutate, requestJSON } from "../../lib/api";
@@ -65,7 +67,7 @@ function ProviderForm({ initial, onSaved, onCancel }: { initial: Provider | null
 
   return (
     <FormDrawer
-      title={initial ? `编辑服务：${initial.name}` : "接入模型服务"} description="通常只需配置一次。密钥会加密保存，普通查询不返回明文，编辑时可授权查看。"
+      title={initial ? `编辑服务：${initial.name}` : "接入模型服务"}
       submitLabel={initial ? "保存修改" : "接入服务"}
       busy={busy}
       dirty={JSON.stringify(form) !== JSON.stringify(initialForm)}
@@ -73,17 +75,17 @@ function ProviderForm({ initial, onSaved, onCancel }: { initial: Provider | null
       onSubmit={submit}
       onCancel={onCancel}
     >
-      <Field label="服务名称" hint="自己看得懂即可，例如“DeepSeek 官方”“公司网关”。">
+      <Field label="服务名称">
         <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={128} placeholder="例如：DeepSeek 官方" />
       </Field>
-      <Field label="接口地址" hint="模型服务的 OpenAI 兼容地址，通常以 /v1 结尾。必须使用 HTTPS。">
+      <Field label="接口地址" hint="必须使用 HTTPS，通常以 /v1 结尾。">
         <Input type="url" value={form.baseUrl} onChange={(event) => setForm({ ...form, baseUrl: event.target.value })} required placeholder="https://api.example.com/v1" />
       </Field>
-      <Field label="访问密钥" hint={initial ? "留空表示保留现有密钥；可点击眼睛授权查看，填写则替换并轮换。" : "从模型服务商控制台复制，普通查询不返回明文。"}>
+      <Field label="访问密钥" hint={initial ? "留空保留现有密钥，可点击眼睛授权查看。" : "加密保存，普通查询不返回明文。"}>
         <Input type="password" autoComplete="off" value={form.apiKey} onChange={(event) => setForm({ ...form, apiKey: event.target.value })} onRevealSaved={initial ? revealCredential : undefined} required={!initial} placeholder="sk-..." />
       </Field>
-      <Field label="数据区域" hint="标记数据存放地区，例如 cn / us，用于合规筛选。">
-        <Input value={form.dataRegion} onChange={(event) => setForm({ ...form, dataRegion: event.target.value })} required maxLength={64} placeholder="例如：cn" />
+      <Field label="数据区域">
+        <Input value={form.dataRegion} onChange={(event) => setForm({ ...form, dataRegion: event.target.value })} required maxLength={64} placeholder="例如：cn / us" />
       </Field>
       <Field label="状态">
         <Select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value as ProviderFormState["status"] })}>
@@ -104,6 +106,8 @@ export default function ProvidersPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"" | "enabled" | "disabled">("");
 
   const remove = async () => {
     if (!deleting) {
@@ -123,7 +127,13 @@ export default function ProvidersPage() {
   };
 
   const items = data?.items ?? [];
-  const paging = useClientPage(items, 10);
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredItems = items.filter((provider) => {
+    if (statusFilter && provider.status !== statusFilter) return false;
+    if (!normalizedSearch) return true;
+    return `${provider.name} ${provider.base_url} ${provider.data_region}`.toLowerCase().includes(normalizedSearch);
+  });
+  const paging = useClientPage(filteredItems, 10);
   const allSelected = paging.pageItems.length > 0 && paging.pageItems.every((provider) => selected.has(provider.id));
   const toggleSelected = (id: string) => {
     setSelected((current) => {
@@ -177,29 +187,55 @@ export default function ProvidersPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="平台设置 · 第一步"
         title="模型服务"
-        description="这里是“去哪儿调用模型”。填好服务地址和密钥后，下一步到“可用模型”登记具体模型。"
         actions={<Button aria-haspopup="dialog" onClick={() => setEditing("new")}>接入模型服务</Button>}
       />
+      <AdminSetupStepper current={1} />
       {error ? <ErrorBanner message={error} onRetry={reload} /> : null}
       {batchError ? <ErrorBanner message={batchError} /> : null}
       {editing ? <ProviderForm initial={editing === "new" ? null : editing} onCancel={() => setEditing(null)} onSaved={() => { setEditing(null); reload(); }} /> : null}
       <Card
         title="已接入的服务"
-        description={`共 ${data?.items.length ?? 0} 个服务。停用后，新对话不会再选择它下面的模型。`}
+        description={
+          normalizedSearch || statusFilter
+            ? `筛选命中 ${filteredItems.length} / 共 ${items.length} 个`
+            : `共 ${items.length} 个`
+        }
         actions={
-          selected.size > 0 ? (
-            <>
-              <span className="text-xs text-muted">已选 {selected.size} 项</span>
-              <Button size="sm" variant="danger" onClick={() => setBatchOpen(true)}>批量删除</Button>
-            </>
-          ) : null
+          <div className="flex flex-wrap items-center gap-2">
+            {selected.size > 0 ? (
+              <>
+                <span className="text-xs text-muted">已选 {selected.size} 项</span>
+                <Button size="sm" variant="danger" onClick={() => setBatchOpen(true)}>批量删除</Button>
+              </>
+            ) : null}
+            <div className="relative w-44">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
+              <Input
+                value={search}
+                onChange={(event) => { setSearch(event.target.value); paging.setPage(1); }}
+                placeholder="搜索名称/地址"
+                aria-label="搜索模型服务"
+                className="pl-8"
+              />
+            </div>
+            <div className="w-28">
+              <Select
+                value={statusFilter}
+                onChange={(event) => { setStatusFilter(event.target.value as "" | "enabled" | "disabled"); paging.setPage(1); }}
+                aria-label="按状态筛选服务"
+              >
+                <option value="">全部状态</option>
+                <option value="enabled">已启用</option>
+                <option value="disabled">已停用</option>
+              </Select>
+            </div>
+          </div>
         }
       >
         {loading && !data ? (
           <LoadingState />
-        ) : data && data.items.length > 0 ? (
+        ) : filteredItems.length > 0 ? (
           <>
           <div className="admin-table-container overflow-x-auto">
             <label className="admin-table-mobile-select min-h-10 items-center gap-2 border-b border-line text-sm text-muted">
@@ -239,10 +275,13 @@ export default function ProvidersPage() {
                     <td role="cell" data-column="状态" className="py-3 pr-4"><Badge tone={statusTone(provider.status)}>{statusLabel(provider.status)}</Badge></td>
                     <td role="cell" data-column="更新时间" className="py-3 pr-4 text-xs text-muted">{formatDateTime(provider.updated_at)}</td>
                     <td role="cell" data-row="actions" className="py-3">
-                      <RowMenu name={provider.name}>
-                        <MenuItem icon="edit" onClick={() => setEditing(provider)}>编辑</MenuItem>
-                        <MenuItem icon="trash" danger onClick={() => { setDeleting(provider); setDeleteError(null); }}>删除</MenuItem>
-                      </RowMenu>
+                      <div className="inline-flex items-center gap-1">
+                        <Button size="sm" variant="ghost" onClick={() => setEditing(provider)}>编辑</Button>
+                        <RowMenu name={provider.name}>
+                          <MenuItem icon="edit" onClick={() => setEditing(provider)}>编辑</MenuItem>
+                          <MenuItem icon="trash" danger onClick={() => { setDeleting(provider); setDeleteError(null); }}>删除</MenuItem>
+                        </RowMenu>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -253,7 +292,7 @@ export default function ProvidersPage() {
         ) : (
           <EmptyState title="还没有模型服务" description="接入一个 OpenAI 兼容服务后，就能在下一步登记它提供的模型。" action={<Button size="sm" aria-haspopup="dialog" onClick={() => setEditing("new")}>接入模型服务</Button>} />
         )}
-        <Pager page={paging.page} totalPages={paging.totalPages} total={items.length} busy={loading} onChange={paging.setPage} />
+        <Pager page={paging.page} totalPages={paging.totalPages} total={filteredItems.length} busy={loading} onChange={paging.setPage} />
       </Card>
       <ConfirmDialog
         open={deleting !== null}

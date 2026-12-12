@@ -287,6 +287,7 @@ export interface FeishuBot {
   name: string;
   app_id: string;
   bot_open_id: string;
+  owner_user_id?: string;
   key_version: string;
   status: FeishuBotStatus;
   bound_user_id: string | null;

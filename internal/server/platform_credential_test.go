@@ -34,6 +34,7 @@ func (a *platformCredentialAudit) AppendOutboxEvent(_ context.Context, event biz
 type platformCredentialFeishuRepository struct {
 	biz.FeishuBotRepository
 	bot        biz.FeishuBot
+	adminBot   biz.FeishuBot
 	credential biz.ProviderCredential
 }
 
@@ -56,10 +57,13 @@ func (r *platformCredentialFeishuRepository) ListFeishuBotsForUser(_ context.Con
 }
 
 func (r *platformCredentialFeishuRepository) GetFeishuBotCredential(_ context.Context, botID uuid.UUID) (biz.FeishuBot, biz.ProviderCredential, error) {
-	if botID != r.bot.ID {
-		return biz.FeishuBot{}, biz.ProviderCredential{}, biz.ErrResourceNotFound
+	if botID == r.bot.ID {
+		return r.bot, r.credential, nil
 	}
-	return r.bot, r.credential, nil
+	if r.adminBot.ID != uuid.Nil && botID == r.adminBot.ID {
+		return r.adminBot, r.credential, nil
+	}
+	return biz.FeishuBot{}, biz.ProviderCredential{}, biz.ErrResourceNotFound
 }
 
 type platformCredentialFixture struct {
@@ -70,6 +74,7 @@ type platformCredentialFixture struct {
 	providerID          uuid.UUID
 	mcpID               uuid.UUID
 	botID               uuid.UUID
+	adminBotID          uuid.UUID
 	providers           *mocks.MockProviderRepository
 	providerCredentials *mocks.MockProviderCredentialRepository
 	mcps                *mocks.MockMCPRepository
@@ -86,6 +91,7 @@ func newPlatformCredentialFixture(t *testing.T) *platformCredentialFixture {
 		providerID:          uuid.New(),
 		mcpID:               uuid.New(),
 		botID:               uuid.New(),
+		adminBotID:          uuid.New(),
 		providers:           mocks.NewMockProviderRepository(ctrl),
 		providerCredentials: mocks.NewMockProviderCredentialRepository(ctrl),
 		mcps:                mocks.NewMockMCPRepository(ctrl),
@@ -127,6 +133,10 @@ func newPlatformCredentialFixture(t *testing.T) *platformCredentialFixture {
 	feishuRepository := &platformCredentialFeishuRepository{
 		bot: biz.FeishuBot{
 			ID: fixture.botID, Name: "credential-bot", AppID: "cli_credential", OwnerUserID: fixture.owner.UserID,
+			KeyVersion: "v1", Status: biz.FeishuBotEnabled,
+		},
+		adminBot: biz.FeishuBot{
+			ID: fixture.adminBotID, Name: "admin-credential-bot", AppID: "cli_admin_credential", OwnerUserID: fixture.admin.UserID,
 			KeyVersion: "v1", Status: biz.FeishuBotEnabled,
 		},
 		credential: biz.ProviderCredential{Encrypted: []byte("feishu-ciphertext"), KeyVersion: "v1"},
@@ -249,19 +259,20 @@ func TestPlatformCredentialRevealFeishuRoutesAndFields(t *testing.T) {
 	tests := []struct {
 		name      string
 		path      string
+		botID     uuid.UUID
 		principal biz.Principal
 		field     string
 		value     string
 	}{
-		{name: "admin app secret", path: "/api/v1/admin/feishu-bots/", principal: fixture.admin, field: "app_secret", value: "app-secret"},
-		{name: "owner verification token", path: "/api/v1/feishu/bots/", principal: fixture.owner, field: "verification_token", value: "verification-secret"},
-		{name: "admin encrypt key", path: "/api/v1/admin/feishu-bots/", principal: fixture.admin, field: "encrypt_key", value: "encrypt-secret"},
+		{name: "admin own app secret", path: "/api/v1/admin/feishu-bots/", botID: fixture.adminBotID, principal: fixture.admin, field: "app_secret", value: "app-secret"},
+		{name: "owner verification token", path: "/api/v1/feishu/bots/", botID: fixture.botID, principal: fixture.owner, field: "verification_token", value: "verification-secret"},
+		{name: "admin own encrypt key", path: "/api/v1/admin/feishu-bots/", botID: fixture.adminBotID, principal: fixture.admin, field: "encrypt_key", value: "encrypt-secret"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture.auth.principal = test.principal
 			body := `{"field":"` + test.field + `"}`
-			recorder := fixture.do(http.MethodPost, test.path+fixture.botID.String()+"/reveal-credential", body)
+			recorder := fixture.do(http.MethodPost, test.path+test.botID.String()+"/reveal-credential", body)
 			assertPlatformCredentialResponse(t, recorder, biz.RevealedCredential{Configured: true, Value: test.value})
 			for _, otherSecret := range []string{"provider-secret", "mcp-secret", "app-secret", "verification-secret", "encrypt-secret"} {
 				if otherSecret != test.value && strings.Contains(recorder.Body.String(), otherSecret) {
@@ -308,9 +319,14 @@ func TestPlatformCredentialRevealValidationAndAuthorization(t *testing.T) {
 		recorder := fixture.do(http.MethodPost, "/api/v1/feishu/bots/"+fixture.botID.String()+"/reveal-credential", `{"field":"app_secret"}`)
 		assertPlatformCredentialError(t, recorder, http.StatusForbidden)
 	})
+	t.Run("feishu admin cross tenant reveal forbidden", func(t *testing.T) {
+		fixture := newPlatformCredentialFixture(t)
+		recorder := fixture.do(http.MethodPost, "/api/v1/admin/feishu-bots/"+fixture.botID.String()+"/reveal-credential", `{"field":"app_secret"}`)
+		assertPlatformCredentialError(t, recorder, http.StatusForbidden)
+	})
 	t.Run("feishu invalid field", func(t *testing.T) {
 		fixture := newPlatformCredentialFixture(t)
-		recorder := fixture.do(http.MethodPost, "/api/v1/admin/feishu-bots/"+fixture.botID.String()+"/reveal-credential", `{"field":"unknown"}`)
+		recorder := fixture.do(http.MethodPost, "/api/v1/admin/feishu-bots/"+fixture.adminBotID.String()+"/reveal-credential", `{"field":"unknown"}`)
 		assertPlatformCredentialError(t, recorder, http.StatusBadRequest)
 		if !strings.Contains(recorder.Body.String(), "invalid_configuration") || strings.Contains(recorder.Body.String(), "app-secret") {
 			t.Fatalf("invalid field response leaked data or used wrong error: %s", recorder.Body.String())

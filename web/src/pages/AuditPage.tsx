@@ -1,7 +1,7 @@
 // 执行审计入口：管理员按用户/来源浏览全局运行，普通用户按会话浏览自己的运行。
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Badge, Card, CursorPager, EmptyState, ErrorBanner, LoadingState, PageHeader, Pager, Select } from "../components/ui";
+import { Badge, Button, Card, CursorPager, EmptyState, ErrorBanner, LoadingState, PageHeader, Pager, Select } from "../components/ui";
 import { requestJSON } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { formatDateTime, formatDuration, formatRelative, statusLabel, statusTone } from "../lib/format";
@@ -25,11 +25,16 @@ export default function AuditPage() {
   const isAdmin = user?.role === "admin";
   const [params, setParams] = useSearchParams();
   const sessionID = params.get("session") ?? "";
+  const [adminView, setAdminView] = useState<"all" | "mine">("all");
+  const showAdminAll = isAdmin && !sessionID && adminView === "all";
 
-  const sessions = useRemote(() => requestJSON<Page<Session>>("/api/v1/sessions?limit=100"), []);
+  const sessions = useRemote(
+    () => (showAdminAll ? Promise.resolve({ items: [], next_cursor: null } as Page<Session>) : requestJSON<Page<Session>>("/api/v1/sessions?limit=100")),
+    [showAdminAll],
+  );
   const runs = useRemote(
-    () => (sessionID ? requestJSON<Page<Run>>(`/api/v1/sessions/${sessionID}/runs?limit=100`) : Promise.resolve({ items: [], next_cursor: null })),
-    [sessionID],
+    () => (!showAdminAll && sessionID ? requestJSON<Page<Run>>(`/api/v1/sessions/${sessionID}/runs?limit=100`) : Promise.resolve({ items: [], next_cursor: null })),
+    [showAdminAll, sessionID],
   );
   const sessionItems = sessions.data?.items ?? [];
   const sessionPaging = useClientPage(sessionItems, 10);
@@ -41,11 +46,11 @@ export default function AuditPage() {
   const [adminUserID, setAdminUserID] = useState("");
   const [adminSource, setAdminSource] = useState("");
   const adminUsers = useRemote(
-    () => (isAdmin ? requestJSON<Page<AdminUser>>("/api/v1/admin/users?limit=100") : Promise.resolve({ items: [], next_cursor: null })),
-    [isAdmin],
+    () => (showAdminAll ? requestJSON<Page<AdminUser>>("/api/v1/admin/users?limit=100") : Promise.resolve({ items: [], next_cursor: null })),
+    [showAdminAll],
   );
   const adminRuns = useRemote(() => {
-    if (!isAdmin) {
+    if (!showAdminAll) {
       return Promise.resolve({ items: [], next_cursor: null } as Page<AdminRun>);
     }
     const query = new URLSearchParams({ limit: "10" });
@@ -59,21 +64,24 @@ export default function AuditPage() {
       query.set("cursor", adminPaging.cursor);
     }
     return requestJSON<Page<AdminRun>>(`/api/v1/admin/runs?${query.toString()}`);
-  }, [isAdmin, adminPaging.cursor, adminUserID, adminSource]);
+  }, [showAdminAll, adminPaging.cursor, adminUserID, adminSource]);
 
-  if (isAdmin && !sessionID) {
+  if (showAdminAll) {
     return (
       <div className="flex flex-col gap-6">
         <PageHeader
-          eyebrow="运行记录"
           title="全部用户运行记录"
-          description="按用户或来源筛选，查看每一次处理的模型、工具、耗时与失败原因。点击“查看过程”进入步骤级审计。"
+          actions={
+            <Button variant="secondary" onClick={() => setAdminView("mine")}>
+              按我的会话查看
+            </Button>
+          }
         />
         {adminRuns.error ? <ErrorBanner message={adminRuns.error} onRetry={adminRuns.reload} /> : null}
         {adminUsers.error ? <ErrorBanner message={`用户筛选不可用：${adminUsers.error}`} onRetry={adminUsers.reload} /> : null}
         <Card
           title="运行列表"
-          description={`本页 ${adminRuns.data?.items.length ?? 0} 条，按创建时间倒序。`}
+          description={`本页 ${adminRuns.data?.items.length ?? 0} 条`}
           actions={
             <div className="flex flex-nowrap items-center gap-2">
               <div className="w-36 shrink-0 sm:w-40">
@@ -115,33 +123,45 @@ export default function AuditPage() {
             <LoadingState />
           ) : adminRuns.data && adminRuns.data.items.length > 0 ? (
             <div className="admin-table-container overflow-x-auto">
-              <table role="table" className="admin-table w-full min-w-[980px] text-left text-sm">
+              <table role="table" className="admin-table w-full min-w-[740px] text-left text-sm">
                 <thead className="text-xs uppercase tracking-wide text-muted">
                   <tr>
-                    <th className="pb-3 pr-4 font-medium">用户</th>
-                    <th className="pb-3 pr-4 font-medium">会话</th>
+                    <th className="pb-3 pr-4 font-medium">用户 / 会话</th>
                     <th className="pb-3 pr-4 font-medium">来源</th>
                     <th className="pb-3 pr-4 font-medium">状态</th>
-                    <th className="pb-3 pr-4 font-medium">工作方式</th>
-                    <th className="pb-3 pr-4 font-medium">尝试</th>
-                    <th className="pb-3 pr-4 font-medium">耗时</th>
-                    <th className="pb-3 pr-4 font-medium">创建时间</th>
+                    <th className="pb-3 pr-4 font-medium">方式 / 尝试</th>
+                    <th className="pb-3 pr-4 font-medium">耗时 / 创建时间</th>
                     <th className="pb-3 font-medium">操作</th>
                   </tr>
                 </thead>
                 <tbody role="rowgroup" className="divide-y divide-line">
                   {adminRuns.data.items.map((run) => (
                     <tr role="row" key={run.id}>
-                      <td role="cell" data-row="main" className="py-3 pr-4 font-medium text-ink">{run.username || "—"}</td>
-                      <td role="cell" data-column="会话" className="max-w-[220px] truncate py-3 pr-4 text-ink-soft">{run.session_title || run.session_id.slice(0, 8)}</td>
+                      <td role="cell" data-row="main" className="py-3 pr-4">
+                        <p className="font-medium text-ink">{run.username || "—"}</p>
+                        <p className="mt-0.5 max-w-[260px] truncate text-xs text-muted">{run.session_title || run.session_id.slice(0, 8)}</p>
+                      </td>
                       <td role="cell" data-column="来源" className="py-3 pr-4"><Badge tone={run.source === "feishu" ? "info" : "neutral"}>{sourceLabel(run.source)}</Badge></td>
                       <td role="cell" data-column="状态" className="py-3 pr-4"><Badge tone={statusTone(run.status)}>{statusLabel(run.status)}</Badge></td>
-                      <td role="cell" data-column="工作方式" className="py-3 pr-4 text-ink-soft">{run.mode === "react" ? "边做边想" : run.mode}</td>
-                      <td role="cell" data-column="尝试" className="py-3 pr-4 text-ink-soft">{run.attempt_no}</td>
-                      <td role="cell" data-column="耗时" className="py-3 pr-4 text-xs text-muted">{formatDuration(run.started_at, run.finished_at)}</td>
-                      <td role="cell" data-column="创建时间" className="py-3 pr-4 text-xs text-muted">{formatDateTime(run.created_at)}</td>
+                      <td role="cell" data-column="方式 / 尝试" className="py-3 pr-4 text-xs text-ink-soft">
+                        <p>{run.mode === "react" ? "边做边想" : run.mode}</p>
+                        <p className="mt-0.5 text-[11px] text-muted">第 {run.attempt_no} 次尝试</p>
+                      </td>
+                      <td role="cell" data-column="耗时 / 时间" className="py-3 pr-4 text-xs text-muted">
+                        <p className="text-ink-soft">{formatDuration(run.started_at, run.finished_at)}</p>
+                        <p className="mt-0.5 text-[11px] text-muted">{formatDateTime(run.created_at)}</p>
+                      </td>
                       <td role="cell" data-row="actions" className="py-3">
-                        <Link to={`/runs/${run.id}`} className="text-xs text-accent underline underline-offset-2">查看过程</Link>
+                        {run.user_id && run.user_id !== user?.id ? (
+                          <Link
+                            to={`/runs/${run.id}?break_glass_user=${encodeURIComponent(run.user_id)}&target_user=${encodeURIComponent(run.username || "")}`}
+                            className="text-xs font-medium text-ochre underline underline-offset-2"
+                          >
+                            特权审计
+                          </Link>
+                        ) : (
+                          <Link to={`/runs/${run.id}`} className="text-xs font-medium text-accent underline underline-offset-2">查看过程</Link>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -170,13 +190,24 @@ export default function AuditPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="运行记录"
-        title="每一步都看得见"
-        description="选一个对话，查看助手每次处理的完整过程：用了哪个模型、调用了什么工具、哪里失败、花了多少 Token。"
+        title="运行记录"
+        actions={
+          isAdmin ? (
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setParams({});
+                setAdminView("all");
+              }}
+            >
+              返回全部用户运行
+            </Button>
+          ) : undefined
+        }
       />
       {sessions.error ? <ErrorBanner message={sessions.error} onRetry={sessions.reload} /> : null}
       {runs.error ? <ErrorBanner message={runs.error} onRetry={runs.reload} /> : null}
-      <Card title="选择要查看的对话" description="按最近消息排序。选中后展示这个对话里的每一次运行。">
+      <Card title="选择对话">
         {sessions.loading && !sessions.data ? (
           <LoadingState />
         ) : sessions.data && sessions.data.items.length > 0 ? (

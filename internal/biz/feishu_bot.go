@@ -279,6 +279,22 @@ func (s *FeishuBotService) List(ctx context.Context, principal Principal) ([]Fei
 	return s.repo.ListFeishuBotsForUser(ctx, principal.UserID)
 }
 
+// ListMine 仅列出归属当前登录用户的机器人（即便管理员调用也只返回本人归属）。
+func (s *FeishuBotService) ListMine(ctx context.Context, principal Principal) ([]FeishuBot, error) {
+	if principal.UserID == uuid.Nil {
+		return nil, ErrForbidden
+	}
+	return s.repo.ListFeishuBotsForUser(ctx, principal.UserID)
+}
+
+// ListAll 仅管理员可调用，跨租户列出平台全部机器人。
+func (s *FeishuBotService) ListAll(ctx context.Context, principal Principal) ([]FeishuBot, error) {
+	if err := RequireAdmin(principal); err != nil {
+		return nil, err
+	}
+	return s.repo.ListFeishuBots(ctx)
+}
+
 // Get 读取单个机器人元数据，仅归属用户或管理员可用。
 func (s *FeishuBotService) Get(ctx context.Context, principal Principal, botID uuid.UUID) (FeishuBot, error) {
 	bot, err := s.repo.GetFeishuBot(ctx, botID)
@@ -291,7 +307,8 @@ func (s *FeishuBotService) Get(ctx context.Context, principal Principal, botID u
 	return bot, nil
 }
 
-// RevealCredential 由归属租户或管理员按字段显式查看一个已保存秘密，并写入不含秘密的审计事件。
+// RevealCredential 仅允许机器人归属人按字段显式查看已保存秘密，并写入不含秘密的审计事件。
+// 跨租户管理员不得直接解密查看其他用户的私有飞书应用密钥。
 func (s *FeishuBotService) RevealCredential(ctx context.Context, principal Principal, botID uuid.UUID, field string) (RevealedCredential, error) {
 	if s.revealAudit == nil {
 		return RevealedCredential{}, invalid("feishu bot credential reveal is not configured")
@@ -300,8 +317,8 @@ func (s *FeishuBotService) RevealCredential(ctx context.Context, principal Princ
 	if err != nil {
 		return RevealedCredential{}, err
 	}
-	if err := requireOwnerOrAdmin(principal, bot); err != nil {
-		return RevealedCredential{}, err
+	if principal.UserID == uuid.Nil || bot.OwnerUserID != principal.UserID {
+		return RevealedCredential{}, ErrForbidden
 	}
 	if field != "app_secret" && field != "verification_token" && field != "encrypt_key" {
 		return RevealedCredential{}, invalid("unsupported feishu bot credential field")

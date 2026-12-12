@@ -85,9 +85,9 @@ export default function AgentsPage() {
       ),
     [paging.cursor, showArchived],
   );
-  const policies = useRemote(() => requestJSON<Page<ModelPolicy>>("/api/v1/model-policies"), []);
-  const skills = useRemote(() => requestJSON<Page<Skill>>("/api/v1/skills"), []);
-  const mcps = useRemote(() => requestJSON<Page<MCP>>("/api/v1/mcps"), []);
+  const policies = useRemote(() => requestJSON<Page<ModelPolicy>>("/api/v1/catalog/model-policies"), []);
+  const skills = useRemote(() => requestJSON<Page<Skill>>("/api/v1/catalog/skills"), []);
+  const mcps = useRemote(() => requestJSON<Page<MCP>>("/api/v1/catalog/mcps"), []);
   const feishuBots = useRemote(() => requestJSON<{ items: FeishuBotOption[] }>("/api/v1/feishu/bots"), []);
   const [publishing, setPublishing] = useState<Agent | null>(null);
   const [deleting, setDeleting] = useState<Agent | null>(null);
@@ -136,9 +136,7 @@ export default function AgentsPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="助手"
         title="我的助手"
-        description="每个助手有自己的工作方式、模型规则、技能与工具。先创建草稿，确认后再发布；发布后即可开始对话。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" onClick={toggleArchived}>
@@ -151,7 +149,7 @@ export default function AgentsPage() {
 
       {publishedPolicies.length === 0 ? (
         <Callout tone="warning" title="还差一步：选模规则">
-          创建助手需要一套已发布的选模规则。如果你是管理员，请先到“平台设置 → 选模规则”完成配置；否则请联系管理员。
+          创建助手需要一套已发布的选模规则。如果你是管理员，请先到“管理后台 → 选模规则”完成配置；否则请联系管理员。
         </Callout>
       ) : null}
 
@@ -162,12 +160,11 @@ export default function AgentsPage() {
       {bindingAgent ? (
         <Card
           title={`为「${bindingAgent.name}」绑定飞书机器人`}
-          description="绑定后，该机器人只服务你本人，并且一个机器人只能被一个助手绑定。"
           actions={<Button size="sm" variant="secondary" onClick={() => setBindingAgent(null)}>关闭</Button>}
         >
           {(feishuBots.data?.items ?? []).length === 0 ? (
             <Callout tone="warning" title="还没有可用的飞书机器人">
-              请联系管理员在“平台设置 → 飞书机器人”中登记机器人后再绑定。
+              请先到“我的飞书机器人”登记机器人，或联系管理员配置后再绑定。
             </Callout>
           ) : (
             <div className="flex flex-col gap-3">

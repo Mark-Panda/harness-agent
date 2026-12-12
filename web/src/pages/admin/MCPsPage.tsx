@@ -1,6 +1,7 @@
 // MCP 接入管理：仅允许 HTTPS 公网端点，普通查询不返回凭证，风险等级决定审批策略。
 import { useCallback, useState } from "react";
 import { FormDrawer } from "../../components/FormDrawer";
+import { Icon } from "../../components/Icon";
 import { useToast } from "../../components/Toast";
 import { Badge, Button, Card, ConfirmDialog, EmptyState, ErrorBanner, Field, Input, LoadingState, MenuItem, PageHeader, Pager, RowMenu, Select, Textarea } from "../../components/ui";
 import { mutate, requestJSON } from "../../lib/api";
@@ -95,7 +96,7 @@ function MCPForm({ initial, onSaved, onCancel }: { initial: MCP | null; onSaved:
 
   return (
     <FormDrawer
-      title={initial ? `编辑外部工具：${initial.name}` : "接入外部工具"} description="外部工具让助手能查询或操作其他系统。默认只允许 HTTPS 公网地址；内网地址需由服务端显式放行。"
+      title={initial ? `编辑外部工具：${initial.name}` : "接入外部工具"}
       submitLabel={initial ? "保存修改" : "接入工具"}
       busy={busy}
       dirty={JSON.stringify(form) !== JSON.stringify(initialForm)}
@@ -103,10 +104,10 @@ function MCPForm({ initial, onSaved, onCancel }: { initial: MCP | null; onSaved:
       onSubmit={submit}
       onCancel={onCancel}
     >
-      <Field label="工具名称" hint="例如“知识库检索”“工单查询”。">
-        <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={128} />
+      <Field label="工具名称">
+        <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={128} placeholder="例如：知识库检索、工单查询" />
       </Field>
-      <Field label="鉴权方式" hint="按工具服务要求选择；密钥会加密保存。">
+      <Field label="鉴权方式">
         <Select value={form.authType} onChange={(event) => setForm({ ...form, authType: event.target.value as MCPFormState["authType"] })}>
           <option value="none">无需鉴权</option>
           <option value="bearer">Bearer Token</option>
@@ -115,7 +116,7 @@ function MCPForm({ initial, onSaved, onCancel }: { initial: MCP | null; onSaved:
         </Select>
       </Field>
       <div className="sm:col-span-2">
-        <Field label="工具地址" hint="工具服务提供的 MCP 端点，例如 https://mcp.example.com/sse">
+        <Field label="工具地址" hint="默认仅允许 HTTPS 公网地址。">
           <Input type="url" value={form.endpoint} onChange={(event) => setForm({ ...form, endpoint: event.target.value })} required placeholder="https://mcp.example.com/sse" />
         </Field>
       </div>
@@ -123,7 +124,7 @@ function MCPForm({ initial, onSaved, onCancel }: { initial: MCP | null; onSaved:
         <div className="sm:col-span-2">
           <Field
             label="请求头 JSON"
-            hint={initial ? "留空保留现有请求头；可点击眼睛授权查看，填写则整体替换，必须是 JSON 对象。" : '按 JSON 对象填写，例如 {"X-Api-Key":"your-key","X-Tenant":"team-a"}。普通查询不返回明文。'}
+            hint={initial ? "留空保留原值，可点击眼睛授权查看。" : "填写 JSON 对象，加密保存。"}
           >
             <Textarea
               key="header"
@@ -138,11 +139,11 @@ function MCPForm({ initial, onSaved, onCancel }: { initial: MCP | null; onSaved:
           </Field>
         </div>
       ) : form.authType === "none" ? null : (
-        <Field label={form.authType === "bearer" ? "Bearer Token" : "OAuth 凭证"} hint={initial ? "留空保留现有凭证；可点击眼睛授权查看，填写则替换。" : "普通查询不返回明文，编辑已保存工具时可授权查看。"}>
+        <Field label={form.authType === "bearer" ? "Bearer Token" : "OAuth 凭证"} hint={initial ? "留空保留原值，可点击眼睛授权查看。" : "加密保存，普通查询不返回明文。"}>
           <Input key={form.authType} type="password" autoComplete="off" value={form.credentials} onChange={(event) => setForm({ ...form, credentials: event.target.value })} onRevealSaved={initial ? revealCredential : undefined} required={!initial} />
         </Field>
       )}
-      <Field label="风险等级" hint="中高风险工具在每次执行前都会请求你审批。">
+      <Field label="风险等级" hint="中高风险执行前需人工审批。">
         <Select value={form.riskLevel} onChange={(event) => setForm({ ...form, riskLevel: event.target.value as MCPFormState["riskLevel"] })}>
           <option value="low">低：只读查询</option>
           <option value="medium">中：可能修改数据</option>
@@ -175,8 +176,16 @@ export default function MCPsPage() {
   const [timeoutBusy, setTimeoutBusy] = useState(false);
   const [timeoutError, setTimeoutError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"" | "enabled" | "disabled">("");
   const mcpItems = mcps.data?.items ?? [];
-  const paging = useClientPage(mcpItems, 10);
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredMCPs = mcpItems.filter((item) => {
+    if (statusFilter && item.status !== statusFilter) return false;
+    if (!normalizedSearch) return true;
+    return `${item.name} ${item.endpoint} ${item.auth_type}`.toLowerCase().includes(normalizedSearch);
+  });
+  const paging = useClientPage(filteredMCPs, 10);
 
   // 测试连通：服务端解密凭证后握手 tools/list，不在前端暴露密钥。
   const testMCP = async (mcp: MCP) => {
@@ -306,9 +315,7 @@ export default function MCPsPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="平台设置 · 能力"
         title="外部工具"
-        description="外部工具让助手能查资料或操作内部系统。为每个工具标注风险等级，高风险工具执行前会请求审批。"
         actions={<Button aria-haspopup="dialog" onClick={() => setEditing("new")}>接入外部工具</Button>}
       />
       {mcps.error ? <ErrorBanner message={mcps.error} onRetry={mcps.reload} /> : null}
@@ -380,10 +387,38 @@ export default function MCPsPage() {
           )}
         </Card>
       ) : null}
-      <Card title="已接入工具" description={`共 ${mcpItems.length} 个工具`}>
+      <Card
+        title="已接入工具"
+        description={normalizedSearch || statusFilter ? `筛选命中 ${filteredMCPs.length} / 共 ${mcpItems.length} 个工具` : `共 ${mcpItems.length} 个工具`}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-44">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
+              <Input
+                value={search}
+                onChange={(event) => { setSearch(event.target.value); paging.setPage(1); }}
+                placeholder="搜索名称/地址"
+                aria-label="搜索 MCP 工具"
+                className="pl-8"
+              />
+            </div>
+            <div className="w-28">
+              <Select
+                value={statusFilter}
+                onChange={(event) => { setStatusFilter(event.target.value as "" | "enabled" | "disabled"); paging.setPage(1); }}
+                aria-label="按状态筛选工具"
+              >
+                <option value="">全部状态</option>
+                <option value="enabled">已启用</option>
+                <option value="disabled">已停用</option>
+              </Select>
+            </div>
+          </div>
+        }
+      >
         {mcps.loading && !mcps.data ? (
           <LoadingState />
-        ) : mcps.data && mcps.data.items.length > 0 ? (
+        ) : filteredMCPs.length > 0 ? (
           <>
           <div className="admin-table-container overflow-x-auto">
             <table role="table" className="admin-table w-full min-w-[820px] text-left text-sm">
@@ -415,12 +450,16 @@ export default function MCPsPage() {
                     <td role="cell" data-column="密钥版本" className="py-3 pr-4 text-ink-soft">v{mcp.key_version}</td>
                     <td role="cell" data-column="状态" className="py-3 pr-4"><Badge tone={statusTone(mcp.status)}>{statusLabel(mcp.status)}</Badge></td>
                     <td role="cell" data-row="actions" className="py-3">
-                      <RowMenu name={mcp.name}>
-                        <MenuItem icon="link" disabled={testingID === mcp.id} onClick={() => void testMCP(mcp)}>测试连通</MenuItem>
-                        <MenuItem icon="settings" onClick={() => void openTools(mcp)}>查看工具</MenuItem>
-                        <MenuItem icon="edit" onClick={() => setEditing(mcp)}>编辑</MenuItem>
-                        <MenuItem icon="trash" danger onClick={() => { setDeleting(mcp); setDeleteError(null); }}>删除</MenuItem>
-                      </RowMenu>
+                      <div className="inline-flex items-center gap-1">
+                        <Button size="sm" variant="ghost" loading={testingID === mcp.id} onClick={() => void testMCP(mcp)}>测试</Button>
+                        <Button size="sm" variant="ghost" onClick={() => setEditing(mcp)}>编辑</Button>
+                        <RowMenu name={mcp.name}>
+                          <MenuItem icon="link" disabled={testingID === mcp.id} onClick={() => void testMCP(mcp)}>测试连通</MenuItem>
+                          <MenuItem icon="settings" onClick={() => void openTools(mcp)}>查看工具</MenuItem>
+                          <MenuItem icon="edit" onClick={() => setEditing(mcp)}>编辑</MenuItem>
+                          <MenuItem icon="trash" danger onClick={() => { setDeleting(mcp); setDeleteError(null); }}>删除</MenuItem>
+                        </RowMenu>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -431,7 +470,7 @@ export default function MCPsPage() {
         ) : (
           <EmptyState title="还没有外部工具" description="接入工具服务后，创建助手时即可勾选使用。" action={<Button size="sm" aria-haspopup="dialog" onClick={() => setEditing("new")}>接入外部工具</Button>} />
         )}
-        <Pager page={paging.page} totalPages={paging.totalPages} total={mcpItems.length} busy={mcps.loading} onChange={paging.setPage} />
+        <Pager page={paging.page} totalPages={paging.totalPages} total={filteredMCPs.length} busy={mcps.loading} onChange={paging.setPage} />
       </Card>
       <ConfirmDialog
         open={deleting !== null}

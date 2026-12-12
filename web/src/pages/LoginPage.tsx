@@ -73,7 +73,15 @@ export default function LoginPage() {
   };
 
   return (
-    <AuthFrame title="登录" description="使用账号密码登录，继续你的助手工作。" footer={<p className="text-xs text-muted">还没有账号？<Link to="/register" className="text-accent underline">注册</Link></p>}>
+    <AuthFrame
+      title="登录"
+      footer={
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+          <p>还没有账号？<Link to="/register" className="text-accent underline">注册</Link></p>
+          <Link to="/reset-password" className="text-muted underline hover:text-accent">使用重置令牌重设密码</Link>
+        </div>
+      }
+    >
       <form className="flex flex-col gap-4" onSubmit={submit}>
         <Field label="用户名">
           <Input autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} required minLength={3} maxLength={64} />

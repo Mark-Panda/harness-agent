@@ -583,7 +583,7 @@ func (s *AgentService) ListAll(ctx context.Context, principal Principal, filter 
 }
 
 // AdminDelete 允许管理员删除任意用户的助手版本；历史会话与运行记录保留，仅解除助手归属。
-func (s *AgentService) AdminDelete(ctx context.Context, principal Principal, agentID uuid.UUID) error {
+func (s *AgentService) AdminDelete(ctx context.Context, principal Principal, agentID uuid.UUID, reasons ...string) error {
 	if err := RequireAdmin(principal); err != nil {
 		return err
 	}
@@ -595,6 +595,15 @@ func (s *AgentService) AdminDelete(ctx context.Context, principal Principal, age
 	event.Payload["target_user_id"] = agent.UserID.String()
 	event.Payload["agent_name"] = agent.Name
 	event.Payload["agent_status"] = string(agent.Status)
+	if len(reasons) > 0 {
+		reason := strings.TrimSpace(reasons[0])
+		if len(reason) > 512 {
+			reason = truncateUTF8Bytes(reason, 512)
+		}
+		if reason != "" {
+			event.Payload["reason"] = reason
+		}
+	}
 	return s.repo.DeleteAgentAdmin(ctx, principal.UserID, agent.ID, event)
 }
 

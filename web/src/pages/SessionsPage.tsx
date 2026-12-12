@@ -36,7 +36,7 @@ export default function SessionsPage() {
   const titleRef = useRef<HTMLInputElement>(null);
   const paging = useCursorStack();
   const sessions = useRemote(
-    () => requestJSON<Page<Session>>(`/api/v1/sessions?limit=10${paging.cursor ? `&cursor=${encodeURIComponent(paging.cursor)}` : ""}`),
+    () => requestJSON<Page<Session>>(`/api/v1/sessions?limit=30${paging.cursor ? `&cursor=${encodeURIComponent(paging.cursor)}` : ""}`),
     [paging.cursor],
   );
   const agents = useRemote(() => requestJSON<Page<Agent>>("/api/v1/agents?limit=100"), []);
@@ -280,7 +280,6 @@ export default function SessionsPage() {
     <div className="flex flex-col gap-6">
       <PageHeader
         title="对话"
-        description="继续最近的会话，或选择助手开始新任务。"
         actions={
           <Button onClick={openCreate} aria-haspopup="dialog">
             <Icon name="plus" />
@@ -293,7 +292,6 @@ export default function SessionsPage() {
       {showCreate ? (
         <FormDrawer
           title="新建对话"
-          description="选择助手，并为这次会话填写标题。"
           bodyClassName="grid-cols-1"
           submitLabel={!agents.loading && !agents.error && publishedAgents.length ? "开始对话" : undefined}
           submitDisabled={!title.trim()}
@@ -328,17 +326,27 @@ export default function SessionsPage() {
       ) : null}
       <Card
         title="我的对话"
+        description={
+          normalizedQuery
+            ? `本页命中 ${visibleSessions.length} / ${sessions.data?.items.length ?? 0} 条${sessions.data?.next_cursor ? "（如需搜索更早会话请翻页）" : ""}`
+            : undefined
+        }
         actions={
-          <div className="relative w-full sm:w-56">
-            <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted" />
-            <Input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="筛选当前页标题"
-              title="只在当前页的会话标题中筛选"
-              aria-label="在当前页中筛选会话标题"
-              className="pl-9"
-            />
+          <div className="flex w-full items-center gap-2 sm:w-auto">
+            <div className="relative w-full sm:w-60">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted" />
+              <Input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="筛选本页对话标题…"
+                title="在当前页最多 30 条会话标题中筛选"
+                aria-label="在当前页中筛选会话标题"
+                className="pl-9"
+              />
+            </div>
+            {query ? (
+              <Button size="sm" variant="ghost" onClick={() => setQuery("")}>清空</Button>
+            ) : null}
           </div>
         }
       >
@@ -418,7 +426,7 @@ export default function SessionsPage() {
           />
         ) : null}
       </Card>
-      <Card title="隐私与记忆" description="助手会记住跨对话的偏好与事实。你可以随时导出或清空这些记忆；清空不会删除原始对话。">
+      <Card title="隐私与记忆">
         <div className="flex flex-wrap gap-2">
           <ActionLink to="/memory" variant="secondary">查看记忆图谱</ActionLink>
           <Button variant="secondary" onClick={() => void exportMemory()}>导出我的记忆</Button>

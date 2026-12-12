@@ -563,9 +563,7 @@ export default function MemoryGraphPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="个人记忆"
         title="记忆图谱"
-        description="以 3D 视角把助手记住的会话摘要、结构化事实与长期记忆摊开来看：会话是空间中的聚类中心，连线表示记忆的来源与主题关联。"
         actions={
           <>
             <Link to="/sessions">
@@ -701,7 +699,7 @@ export default function MemoryGraphPage() {
                 <p className="text-xs leading-5 text-muted">点击任意节点可查看记忆正文、来源类型与创建时间；会话节点可直接跳转到对话。</p>
               )}
             </Card>
-            <Card title="图谱说明" description="3D 视角与记忆关系">
+            <Card title="图谱说明">
               <ul className="flex flex-col gap-2 text-xs leading-5 text-ink-soft">
                 <li><span className="font-medium text-ink">空间位置</span>：同一会话的记忆聚成一个簇，节点远近体现空间层次。</li>
                 <li><span className="font-medium text-ink">实线</span>：记忆归属于会话，或由摘要、事实向量化而来。</li>

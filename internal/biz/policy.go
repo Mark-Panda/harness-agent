@@ -182,6 +182,24 @@ func (s *PolicyService) List(ctx context.Context, principal Principal) ([]ModelP
 	return s.repo.ListPolicies(ctx)
 }
 
+// ListPublished 列出已发布的选模策略，供登录用户在创建/编辑助手时选择。
+func (s *PolicyService) ListPublished(ctx context.Context, principal Principal) ([]ModelPolicy, error) {
+	if principal.UserID == uuid.Nil {
+		return nil, ErrForbidden
+	}
+	all, err := s.repo.ListPolicies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	published := make([]ModelPolicy, 0, len(all))
+	for _, policy := range all {
+		if policy.Status == PolicyPublished {
+			published = append(published, policy)
+		}
+	}
+	return published, nil
+}
+
 // validate 校验策略结构；publishing 为真时额外执行候选模型的硬准入校验。
 func (s *PolicyService) validate(ctx context.Context, policy *ModelPolicy, publishing bool) error {
 	policy.Name = strings.TrimSpace(policy.Name)

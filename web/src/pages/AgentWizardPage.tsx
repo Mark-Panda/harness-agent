@@ -55,10 +55,10 @@ function AgentWizard({ agentId }: { agentId?: string }) {
     () => (agentId ? requestJSON<Agent>(`/api/v1/agents/${agentId}`) : Promise.resolve(null)),
     [agentId],
   );
-  const policies = useRemote(() => requestJSON<Page<ModelPolicy>>("/api/v1/model-policies"), []);
-  const skills = useRemote(() => requestJSON<Page<Skill>>("/api/v1/skills"), []);
+  const policies = useRemote(() => requestJSON<Page<ModelPolicy>>("/api/v1/catalog/model-policies"), []);
+  const skills = useRemote(() => requestJSON<Page<Skill>>("/api/v1/catalog/skills"), []);
   const userSkills = useRemote(() => requestJSON<Page<UserSkill>>("/api/v1/user-skills?limit=200"), []);
-  const mcps = useRemote(() => requestJSON<Page<MCP>>("/api/v1/mcps"), []);
+  const mcps = useRemote(() => requestJSON<Page<MCP>>("/api/v1/catalog/mcps"), []);
   const builtinCatalog = useRemote(() => requestJSON<{ items: BuiltinTool[] }>("/api/v1/builtin-tools"), []);
 
   const [step, setStep] = useState(0);
@@ -281,7 +281,6 @@ function AgentWizard({ agentId }: { agentId?: string }) {
     <div className="mx-auto flex max-w-5xl flex-col gap-5">
       <PageHeader
         title={isEditing ? `编辑「${editing.data?.name ?? name}」` : "创建助手"}
-        description="配置工作方式、模型和工具，再保存草稿或发布。"
         actions={
           <Button
             variant="ghost"
@@ -323,12 +322,12 @@ function AgentWizard({ agentId }: { agentId?: string }) {
       {step === 0 ? (
         <Card>
           <div className="grid gap-5 md:grid-cols-2">
-            <Field label="助手名称" hint="例如：需求整理助手、代码审查搭档。至少 2 个字符。">
-              <Input value={name} onChange={(event) => setName(event.target.value)} maxLength={128} autoFocus placeholder="给助手起个名字" />
+            <Field label="助手名称" hint="至少 2 个字符。">
+              <Input value={name} onChange={(event) => setName(event.target.value)} maxLength={128} autoFocus placeholder="例如：需求整理助手、代码审查搭档" />
             </Field>
             <div className="md:col-span-2">
-              <Field label="它擅长什么？（可选）" hint="写工作偏好、输出格式或禁止事项；这段描述也会出现在助手卡片上。">
-                <Textarea value={description} onChange={(event) => setDescription(event.target.value)} maxLength={512} placeholder="例如：把零散需求整理成结构化结论；先给结论，再列依据；不确定时主动说明。" />
+              <Field label="助手简介（可选）">
+                <Textarea value={description} onChange={(event) => setDescription(event.target.value)} maxLength={512} placeholder="填写工作偏好、输出格式或约束说明" />
               </Field>
             </div>
           </div>
@@ -336,7 +335,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
       ) : null}
 
       {step === 1 ? (
-        <Card title="它是怎么工作的？" description="没有绝对的好坏：日常任务选“边做边想”，步骤多的任务选“先列计划”。">
+        <Card title="工作方式">
           <div role="radiogroup" aria-label="工作方式" className="flex flex-col gap-3">
             {modes.map((item) => (
               <ChoiceCard
@@ -477,7 +476,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
       ) : null}
 
       {step === 3 ? (
-        <Card title="检查一下，然后发布" description="发布后配置会冻结为快照。需要修改时创建新版本，不会影响正在进行的对话。">
+        <Card title="确认并发布">
           <dl className="grid gap-4 md:grid-cols-2">
             <div className="rounded-lg border border-line bg-paper-raised p-4">
               <dt className="text-[11px] tracking-wide text-muted">名称</dt>

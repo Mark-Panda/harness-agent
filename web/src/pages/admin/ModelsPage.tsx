@@ -1,6 +1,8 @@
 // 模型目录：展示上下文窗口核验、能力与价格，生成模型强制 1M+ 上下文。
 import { useRef, useState } from "react";
+import { AdminSetupStepper } from "../../components/AdminSetupStepper";
 import { FormDrawer } from "../../components/FormDrawer";
+import { Icon } from "../../components/Icon";
 import { useToast } from "../../components/Toast";
 import { Badge, Button, Card, ConfirmDialog, EmptyState, ErrorBanner, Field, Input, LoadingState, MenuItem, PageHeader, Pager, RowMenu, Select } from "../../components/ui";
 import { mutate, requestJSON } from "../../lib/api";
@@ -52,10 +54,23 @@ function toLocalInput(date: Date): string {
   return local.toISOString().slice(0, 16);
 }
 
-function ModelForm({ initial, providers, onSaved, onCancel }: { initial: Model | null; providers: Provider[]; onSaved: () => void; onCancel: () => void }) {
+function ModelForm({ initial, defaultKind = "chat", providers, onSaved, onCancel }: { initial: Model | null; defaultKind?: ModelKind; providers: Provider[]; onSaved: () => void; onCancel: () => void }) {
   const [initialForm] = useState<ModelFormState>(() => {
     const now = toLocalInput(new Date());
-    if (!initial) return { ...emptyModel, verifiedAt: now };
+    if (!initial) {
+      if (defaultKind === "embedding") {
+        return {
+          ...emptyModel,
+          kind: "embedding",
+          contextWindowTokens: "8192",
+          maxOutputTokens: "1",
+          streaming: false,
+          tools: false,
+          verifiedAt: now,
+        };
+      }
+      return { ...emptyModel, kind: defaultKind, verifiedAt: now };
+    }
     const provider = providers.find((item) => item.id === initial.provider_id);
     const enabled = initial.status === "enabled";
     return {
@@ -172,7 +187,7 @@ function ModelForm({ initial, providers, onSaved, onCancel }: { initial: Model |
 
   return (
     <FormDrawer
-      title={initial ? `编辑模型：${initial.remote_model_name}` : "登记模型"} description="登记后，模型才能被选模规则引用。生成模型需要 1,000,000 以上上下文，并记录核验来源。"
+      title={initial ? `编辑模型：${initial.remote_model_name}` : "登记模型"}
       submitLabel={initial ? "保存修改" : "登记模型"}
       busy={busy}
       dirty={JSON.stringify({ ...form, verificationSource }) !== JSON.stringify(initialForm)}
@@ -180,7 +195,7 @@ function ModelForm({ initial, providers, onSaved, onCancel }: { initial: Model |
       onSubmit={submit}
       onCancel={onCancel}
     >
-      <Field label="来自哪个服务" hint="先接入模型服务，这里才能选择。">
+      <Field label="所属服务">
         <Select value={form.providerId} onChange={(event) => {
           remoteRequest.current += 1;
           setForm({ ...form, providerId: event.target.value });
@@ -195,7 +210,7 @@ function ModelForm({ initial, providers, onSaved, onCancel }: { initial: Model |
         </Select>
       </Field>
       <div className="min-w-0 sm:col-span-2">
-        <Field label="模型名称" hint="填写服务商提供的模型 ID。">
+        <Field label="模型名称">
           <Input className="min-w-0 flex-1" value={form.remoteModelName} onChange={(event) => applyRemoteModelName(event.target.value)} required placeholder="例如：deepseek-chat" />
         </Field>
         <Button type="button" size="sm" variant="secondary" className="mt-2" loading={remoteBusy} disabled={!form.providerId} onClick={() => void pullRemoteModels()}>
@@ -220,30 +235,30 @@ function ModelForm({ initial, providers, onSaved, onCancel }: { initial: Model |
         ) : null}
         {remoteError ? <p role="alert" className="mt-1 text-xs text-rust">{remoteError}</p> : null}
       </div>
-      <Field label="用它来做什么" hint="大多数助手只用“生成”；向量与重排用于记忆检索。">
+      <Field label="用途">
         <Select value={form.kind} onChange={(event) => setForm({ ...form, kind: event.target.value as ModelKind })}>
           <option value="chat">生成回答（chat）</option>
-          <option value="embedding">把文字转向量（embedding）</option>
+          <option value="embedding">文本向量（embedding）</option>
           <option value="rerank">结果重排（rerank）</option>
         </Select>
       </Field>
-      <Field label="上下文长度（Token）" hint={contextWarning ? "生成模型低于 1M，后端会拒绝保存。" : "一次能读入多长的内容。生成模型要求至少 100 万。"} error={contextWarning ? "生成模型上下文必须 ≥ 1,000,000" : null}>
+      <Field label="上下文长度（Token）" hint={form.kind === "chat" ? "生成模型需 ≥ 1,000,000。" : undefined} error={contextWarning ? "生成模型上下文必须 ≥ 1,000,000" : null}>
         <Input type="number" min={form.kind === "chat" ? 1_000_000 : 1} value={form.contextWindowTokens} onChange={(event) => setForm({ ...form, contextWindowTokens: event.target.value })} required />
       </Field>
       <Field label="单次最长输出（Token）">
         <Input type="number" min={1} value={form.maxOutputTokens} onChange={(event) => setForm({ ...form, maxOutputTokens: event.target.value })} required />
       </Field>
-      <Field label="数据区域" hint="例如 cn / us，用于按合规要求筛选模型。">
-        <Input value={form.dataRegion} onChange={(event) => setForm({ ...form, dataRegion: event.target.value })} required />
+      <Field label="数据区域">
+        <Input value={form.dataRegion} onChange={(event) => setForm({ ...form, dataRegion: event.target.value })} required placeholder="例如：cn / us" />
       </Field>
-      <Field label="输入价格 / 百万 Token" hint="填 0 表示不计费；仅用于预算与展示。">
+      <Field label="输入价格 / 百万 Token">
         <Input type="number" min={0} step="0.01" value={form.inputPrice} onChange={(event) => setForm({ ...form, inputPrice: event.target.value })} required />
       </Field>
       <Field label="输出价格 / 百万 Token">
         <Input type="number" min={0} step="0.01" value={form.outputPrice} onChange={(event) => setForm({ ...form, outputPrice: event.target.value })} required />
       </Field>
       <div className="min-w-0">
-        <Field label="核验来源" hint="可使用模型服务地址，也可填写实际核验所用的文档或评测记录。">
+        <Field label="核验来源">
           <Input required={requiresVerification} value={verificationSource} onChange={(event) => {
             setSourceFollowsProvider(false);
             setForm({ ...form, verificationSource: event.target.value });
@@ -257,7 +272,7 @@ function ModelForm({ initial, providers, onSaved, onCancel }: { initial: Model |
         ) : null}
       </div>
       <div className="min-w-0">
-        <Field label="核验时间" hint="按本地时间填写，以实际核验时间为准。">
+        <Field label="核验时间">
           <Input type="datetime-local" required={requiresVerification} value={form.verifiedAt} onChange={(event) => setForm({ ...form, verifiedAt: event.target.value })} />
         </Field>
         <Button size="sm" variant="ghost" onClick={() => setForm({ ...form, verifiedAt: toLocalInput(new Date()) })}>使用当前时间</Button>
@@ -338,13 +353,16 @@ export default function ModelsPage() {
   );
   const health = useRemote(() => requestJSON<{ items: ModelHealth[] }>("/api/v1/model-routing/health"), []);
   const vectorStatus = useRemote(() => requestJSON<VectorStatus>("/api/v1/memory/vector-status"), []);
-  const [editing, setEditing] = useState<Model | null | "new">(null);
+  const [editing, setEditing] = useState<Model | null | "new" | "new-embedding">(null);
   const [deleting, setDeleting] = useState<Model | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [kindFilter, setKindFilter] = useState<"" | ModelKind>("");
+  const [statusFilter, setStatusFilter] = useState<"" | "enabled" | "disabled">("");
 
   const remove = async () => {
     if (!deleting) {
@@ -365,7 +383,16 @@ export default function ModelsPage() {
   };
 
   const items = models.data?.items ?? [];
-  const paging = useClientPage(items, 10);
+  const providerNames = new Map(providers.data?.items.map((provider) => [provider.id, provider.name]) ?? []);
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredItems = items.filter((model) => {
+    if (kindFilter && model.kind !== kindFilter) return false;
+    if (statusFilter && model.status !== statusFilter) return false;
+    if (!normalizedSearch) return true;
+    const providerName = providerNames.get(model.provider_id) ?? "";
+    return `${model.remote_model_name} ${providerName} ${model.kind} ${model.data_region}`.toLowerCase().includes(normalizedSearch);
+  });
+  const paging = useClientPage(filteredItems, 10);
   const allSelected = paging.pageItems.length > 0 && paging.pageItems.every((model) => selected.has(model.id));
   const toggleSelected = (id: string) => {
     setSelected((current) => {
@@ -417,18 +444,16 @@ export default function ModelsPage() {
     }
   };
 
-  const providerNames = new Map(providers.data?.items.map((provider) => [provider.id, provider.name]) ?? []);
   const healthByModel = new Map(health.data?.items.map((item) => [item.model_id, item]) ?? []);
   const vector = vectorStatus.data;
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="平台设置 · 第二步"
         title="可用模型"
-        description="这里是“具体能调用哪个模型”。登记并核验后，才能在选模规则里安排主选与替补。"
         actions={<Button aria-haspopup="dialog" onClick={() => setEditing("new")} disabled={!providers.data?.items.length}>登记模型</Button>}
       />
+      <AdminSetupStepper current={2} />
       {providers.error ? <ErrorBanner message={providers.error} onRetry={providers.reload} /> : null}
       {models.error ? <ErrorBanner message={models.error} onRetry={models.reload} /> : null}
       {health.error ? <ErrorBanner message={`熔断状态不可用：${health.error}`} onRetry={health.reload} /> : null}
@@ -436,7 +461,8 @@ export default function ModelsPage() {
       {batchError ? <ErrorBanner message={batchError} /> : null}
       {editing ? (
         <ModelForm
-          initial={editing === "new" ? null : editing}
+          initial={editing === "new" || editing === "new-embedding" ? null : editing}
+          defaultKind={editing === "new-embedding" ? "embedding" : "chat"}
           providers={providers.data?.items ?? []}
           onCancel={() => setEditing(null)}
           onSaved={() => { setEditing(null); models.reload(); vectorStatus.reload(); health.reload(); }}
@@ -444,7 +470,6 @@ export default function ModelsPage() {
       ) : null}
       <Card
         title="向量模型状态"
-        description="长期记忆检索依赖已启用的 embedding 模型。模型、启用状态与索引都就绪才算生效。"
         actions={
           <>
             {vector ? <Badge tone={vector.healthy ? "success" : "warning"}>{vector.healthy ? "已生效" : "未生效"}</Badge> : null}
@@ -482,7 +507,7 @@ export default function ModelsPage() {
               <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border-l-4 border-ochre bg-ochre-soft/60 px-4 py-3 text-xs leading-5 text-ochre">
                 <span>{vector.warning}</span>
                 {!vector.model_configured ? (
-                  <Button size="sm" variant="secondary" aria-haspopup="dialog" onClick={() => setEditing("new")} disabled={!providers.data?.items.length}>
+                  <Button size="sm" variant="secondary" aria-haspopup="dialog" onClick={() => setEditing("new-embedding")} disabled={!providers.data?.items.length}>
                     登记 embedding 模型
                   </Button>
                 ) : null}
@@ -495,16 +520,30 @@ export default function ModelsPage() {
       </Card>
       <Card
         title="已登记模型"
-        description="“当前可用性”来自运行时的熔断状态；未核验或上下文不足的生成模型不会被规则选中。"
+        description={
+          normalizedSearch || kindFilter || statusFilter
+            ? `筛选命中 ${filteredItems.length} / 共 ${items.length} 个`
+            : `共 ${items.length} 个`
+        }
         actions={
-          <>
+          <div className="flex flex-wrap items-center gap-2">
             {selected.size > 0 ? (
               <>
                 <span className="text-xs text-muted">已选 {selected.size} 项</span>
                 <Button size="sm" variant="danger" onClick={() => setBatchOpen(true)}>批量删除</Button>
               </>
             ) : null}
-            <div className="w-44 shrink-0">
+            <div className="relative w-40">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
+              <Input
+                value={search}
+                onChange={(event) => { setSearch(event.target.value); paging.setPage(1); }}
+                placeholder="搜索模型名"
+                aria-label="搜索模型"
+                className="pl-8"
+              />
+            </div>
+            <div className="w-36 shrink-0">
               <Select className="w-full" value={providerFilter} onChange={(event) => { setProviderFilter(event.target.value); setSelected(new Set()); paging.reset(); }} aria-label="按供应商筛选">
                 <option value="">全部供应商</option>
                 {providers.data?.items.map((provider) => (
@@ -512,32 +551,43 @@ export default function ModelsPage() {
                 ))}
               </Select>
             </div>
-          </>
+            <div className="w-28 shrink-0">
+              <Select className="w-full" value={kindFilter} onChange={(event) => { setKindFilter(event.target.value as "" | ModelKind); paging.setPage(1); }} aria-label="按用途筛选">
+                <option value="">全部用途</option>
+                <option value="chat">chat</option>
+                <option value="embedding">embedding</option>
+                <option value="rerank">rerank</option>
+              </Select>
+            </div>
+            <div className="w-28 shrink-0">
+              <Select className="w-full" value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value as "" | "enabled" | "disabled"); paging.setPage(1); }} aria-label="按状态筛选模型">
+                <option value="">全部状态</option>
+                <option value="enabled">已启用</option>
+                <option value="disabled">已停用</option>
+              </Select>
+            </div>
+          </div>
         }
       >
         {models.loading && !models.data ? (
           <LoadingState />
-        ) : models.data && models.data.items.length > 0 ? (
+        ) : filteredItems.length > 0 ? (
           <>
           <div className="admin-table-container overflow-x-auto">
             <label className="admin-table-mobile-select min-h-10 items-center gap-2 border-b border-line text-sm text-muted">
               <input type="checkbox" checked={allSelected} onChange={toggleAll} />
               全选本页
             </label>
-            <table role="table" className="admin-table w-full min-w-[900px] text-left text-sm">
+            <table role="table" className="admin-table w-full min-w-[740px] text-left text-sm">
               <thead className="text-xs uppercase tracking-wide text-muted">
                 <tr>
                   <th className="w-8 pb-3 pr-2 font-medium">
                     <input className="admin-table-desktop-select" type="checkbox" checked={allSelected} onChange={toggleAll} aria-label="全选可用模型" />
                   </th>
-                  <th className="pb-3 pr-4 font-medium">模型</th>
-                  <th className="pb-3 pr-4 font-medium">来自服务</th>
-                  <th className="pb-3 pr-4 font-medium">用途</th>
-                  <th className="pb-3 pr-4 font-medium">上下文长度</th>
-                  <th className="pb-3 pr-4 font-medium">核验状态</th>
-                  <th className="pb-3 pr-4 font-medium">价格 / 百万</th>
-                  <th className="pb-3 pr-4 font-medium">当前可用性</th>
-                  <th className="pb-3 pr-4 font-medium">启用</th>
+                  <th className="pb-3 pr-4 font-medium">模型 / 服务</th>
+                  <th className="pb-3 pr-4 font-medium">用途 / 上下文</th>
+                  <th className="pb-3 pr-4 font-medium">核验 / 价格</th>
+                  <th className="pb-3 pr-4 font-medium">可用性 / 状态</th>
                   <th className="pb-3 font-medium">操作</th>
                 </tr>
               </thead>
@@ -554,48 +604,51 @@ export default function ModelsPage() {
                     </td>
                     <td role="cell" data-row="main" className="py-3 pr-4">
                       <p className="font-medium text-ink">{model.remote_model_name}</p>
-                      <p className="font-mono text-[11px] text-muted">{model.id.slice(0, 8)}</p>
-                    </td>
-                    <td role="cell" data-column="模型服务" className="py-3 pr-4 text-ink-soft">{providerNames.get(model.provider_id) ?? "—"}</td>
-                    <td role="cell" data-column="用途" className="py-3 pr-4"><Badge tone="neutral">{model.kind}</Badge></td>
-                    <td role="cell" data-column="上下文" className="py-3 pr-4">
-                      <div>
-                      <p className={model.kind === "chat" && model.context_window_tokens < 1_000_000 ? "text-rust" : "text-ink"}>
-                        {formatNumber(model.context_window_tokens)}
+                      <p className="mt-0.5 text-xs text-muted">
+                        {providerNames.get(model.provider_id) ?? "—"} · <span className="font-mono text-[11px]">{model.id.slice(0, 8)}</span>
                       </p>
-                      <p className="text-[11px] text-muted">输出上限 {formatNumber(model.max_output_tokens)}</p>
-                      </div>
                     </td>
-                    <td role="cell" data-column="核验状态" className="py-3 pr-4 text-xs text-muted">
+                    <td role="cell" data-column="用途 / 上下文" className="py-3 pr-4">
+                      <div className="flex items-center gap-2">
+                        <Badge tone="neutral">{model.kind}</Badge>
+                        <span className={model.kind === "chat" && model.context_window_tokens < 1_000_000 ? "text-xs font-medium text-rust" : "text-xs font-medium text-ink"}>
+                          {formatNumber(model.context_window_tokens)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted">输出上限 {formatNumber(model.max_output_tokens)}</p>
+                    </td>
+                    <td role="cell" data-column="核验 / 价格" className="py-3 pr-4 text-xs text-muted">
                       {model.verified_at ? (
-                        <>
-                          <p>{formatDateTime(model.verified_at)}</p>
-                          <p className="max-w-[180px] truncate" title={model.verification_source}>{model.verification_source}</p>
-                        </>
+                        <p className="max-w-[200px] truncate text-ink-soft" title={`${formatDateTime(model.verified_at)} · ${model.verification_source}`}>
+                          已核验 · {formatDateTime(model.verified_at)}
+                        </p>
                       ) : (
                         <Badge tone="warning">未核验</Badge>
                       )}
+                      <p className="mt-0.5 text-[11px] text-muted">
+                        入 ${model.input_price_per_million} / 出 ${model.output_price_per_million} (每百万)
+                      </p>
                     </td>
-                    <td role="cell" data-column="价格 / 百万" className="py-3 pr-4 text-xs text-ink-soft">
-                      入 ${model.input_price_per_million} / 出 ${model.output_price_per_million}
-                    </td>
-                    <td role="cell" data-column="可用性" className="py-3 pr-4">
+                    <td role="cell" data-column="可用性 / 状态" className="py-3 pr-4">
                       {(() => {
                         const healthItem = healthByModel.get(model.id);
                         return (
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone={statusTone(model.status)}>{statusLabel(model.status)}</Badge>
                             <Badge tone={healthTone(healthItem?.status)}>{healthLabel(healthItem?.status)}</Badge>
                             {healthItem && healthItem.failures > 0 ? <span className="text-[11px] text-muted">失败 {healthItem.failures} 次</span> : null}
                           </div>
                         );
                       })()}
                     </td>
-                    <td role="cell" data-column="状态" className="py-3 pr-4"><Badge tone={statusTone(model.status)}>{statusLabel(model.status)}</Badge></td>
                     <td role="cell" data-row="actions" className="py-3">
-                      <RowMenu name={model.remote_model_name}>
-                        <MenuItem icon="edit" onClick={() => setEditing(model)}>编辑</MenuItem>
-                        <MenuItem icon="trash" danger onClick={() => { setDeleting(model); setDeleteError(null); }}>删除</MenuItem>
-                      </RowMenu>
+                      <div className="inline-flex items-center gap-1">
+                        <Button size="sm" variant="ghost" onClick={() => setEditing(model)}>编辑</Button>
+                        <RowMenu name={model.remote_model_name}>
+                          <MenuItem icon="edit" onClick={() => setEditing(model)}>编辑</MenuItem>
+                          <MenuItem icon="trash" danger onClick={() => { setDeleting(model); setDeleteError(null); }}>删除</MenuItem>
+                        </RowMenu>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -604,9 +657,13 @@ export default function ModelsPage() {
           </div>
           </>
         ) : (
-          <EmptyState title="还没有可用模型" description="先接入模型服务，再登记至少一个已核验的生成模型。" action={<Button size="sm" aria-haspopup="dialog" onClick={() => setEditing("new")} disabled={!providers.data?.items.length}>登记模型</Button>} />
+          <EmptyState
+            title={items.length > 0 ? "没有匹配的模型" : "还没有可用模型"}
+            description={items.length > 0 ? "调整搜索关键字、用途或状态筛选后重试。" : "先接入模型服务，再登记至少一个已核验的生成模型。"}
+            action={items.length === 0 ? <Button size="sm" aria-haspopup="dialog" onClick={() => setEditing("new")} disabled={!providers.data?.items.length}>登记模型</Button> : undefined}
+          />
         )}
-        <Pager page={paging.page} totalPages={paging.totalPages} total={items.length} busy={models.loading} onChange={paging.setPage} />
+        <Pager page={paging.page} totalPages={paging.totalPages} total={filteredItems.length} busy={models.loading} onChange={paging.setPage} />
       </Card>
       <ConfirmDialog
         open={deleting !== null}

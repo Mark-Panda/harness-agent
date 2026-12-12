@@ -511,8 +511,44 @@ type AuthConfig struct {
 	JWTVerificationKeys []JWTVerificationKey `yaml:"jwt_verification_keys"`
 	RefreshTokenPepper  string               `yaml:"refresh_token_pepper"`
 	// RegistrationEnabled 是否允许开放注册；关闭时由管理员邀请创建用户。
-	RegistrationEnabled bool            `yaml:"registration_enabled"`
-	LoginRateLimit      RateLimitConfig `yaml:"login_rate_limit"`
+	RegistrationEnabled bool                 `yaml:"registration_enabled"`
+	LoginRateLimit      RateLimitConfig      `yaml:"login_rate_limit"`
+	BootstrapAdmin      BootstrapAdminConfig `yaml:"bootstrap_admin"`
+}
+
+const (
+	// DefaultBootstrapAdminUsername 是开发环境默认内置超管用户名。
+	DefaultBootstrapAdminUsername = "admin"
+	// DefaultBootstrapAdminPassword 是开发环境默认内置超管初始密码（生产环境禁止使用）。
+	DefaultBootstrapAdminPassword = "HarnessAdmin!2026"
+)
+
+// BootstrapAdminConfig 控制启动时自动引导默认内置超管账号（幂等，不覆盖既有账号）。
+type BootstrapAdminConfig struct {
+	// Enabled 是否在服务启动时自动确保内置超管存在。
+	Enabled bool `yaml:"enabled"`
+	// Username 初始超管用户名；开发环境留空时默认为 admin。
+	Username string `yaml:"username"`
+	// Password 初始超管密码；开发环境留空时使用开发默认值，非开发环境必须显式注入。
+	Password string `yaml:"password"`
+}
+
+// Resolved 返回按运行环境补齐后的引导账号凭据；未启用时返回 ok=false。
+func (b BootstrapAdminConfig) Resolved(environment string) (username, password string, ok bool) {
+	if !b.Enabled {
+		return "", "", false
+	}
+	username = strings.TrimSpace(b.Username)
+	password = strings.TrimSpace(b.Password)
+	if environment == "development" {
+		if username == "" {
+			username = DefaultBootstrapAdminUsername
+		}
+		if password == "" {
+			password = DefaultBootstrapAdminPassword
+		}
+	}
+	return username, password, true
 }
 
 type CredentialsConfig struct {
@@ -978,6 +1014,17 @@ func (c Config) Validate() error {
 	}
 	if c.Auth.LoginRateLimit.MaxAttempts <= 0 || c.Auth.LoginRateLimit.Window.Duration <= 0 {
 		return fmt.Errorf("auth.login_rate_limit must have positive attempts and window")
+	}
+	if username, password, enabled := c.Auth.BootstrapAdmin.Resolved(c.Environment); enabled {
+		if len(username) < 3 || len(username) > 64 {
+			return fmt.Errorf("auth.bootstrap_admin.username must contain between 3 and 64 characters")
+		}
+		if len(password) < 12 || len(password) > 1024 {
+			return fmt.Errorf("auth.bootstrap_admin.password must contain between 12 and 1024 bytes")
+		}
+		if c.Environment != "development" && password == DefaultBootstrapAdminPassword {
+			return fmt.Errorf("auth.bootstrap_admin.password must not use the development default outside development")
+		}
 	}
 	// API 限流配额 0 表示关闭该维度，负数视为非法配置。
 	if c.Server.APIRateLimit.GlobalPerMinute < 0 || c.Server.APIRateLimit.PerUserPerMinute < 0 || c.Server.APIRateLimit.PerIPPerMinute < 0 {

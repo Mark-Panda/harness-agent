@@ -225,6 +225,73 @@ func (s *AuthService) LoginWithFeishu(ctx context.Context, code string) (AuthRes
 	return s.issueSession(ctx, user, uuid.New(), nil)
 }
 
+// activeAdminCounter 是可选的活跃管理员计数能力，用于保护最后一位管理员不被误禁用或降级。
+type activeAdminCounter interface {
+	CountActiveAdmins(ctx context.Context) (int64, error)
+}
+
+// EnsureBootstrapAdmin 在服务启动时幂等引导默认内置超管账号；账号已存在时不覆盖密码。
+// 若库内尚无任何活跃管理员且同名活跃账号已存在，则自动将其提升为管理员（保留其原密码）。
+func (s *AuthService) EnsureBootstrapAdmin(ctx context.Context, username, password string) (bool, error) {
+	normalized := biz.NormalizeUsername(username)
+	if len(normalized) < 3 || len(normalized) > 64 {
+		return false, ErrInvalidUsername
+	}
+	existing, err := s.users.GetUserByNormalizedUsername(ctx, normalized)
+	if err == nil {
+		if existing.Role == biz.RoleAdmin {
+			return false, nil
+		}
+		if existing.Status == biz.UserStatusActive {
+			if counter, ok := s.users.(activeAdminCounter); ok {
+				admins, countErr := counter.CountActiveAdmins(ctx)
+				if countErr != nil {
+					return false, countErr
+				}
+				if admins == 0 {
+					event := authEvent(existing.ID, "auth.admin.bootstrapped", "user", existing.ID.String(),
+						"auth.admin.bootstrapped.promote:"+existing.ID.String(), "success")
+					event.Payload["source"] = "server-bootstrap-promote"
+					if err := s.users.UpdateUserRole(ctx, existing.ID, biz.RoleAdmin, event); err != nil {
+						return false, err
+					}
+					slog.Warn("promoted existing user to bootstrap admin because no active admin existed", "username", normalized)
+					return true, nil
+				}
+			}
+		}
+		slog.Warn("bootstrap admin username already exists with non-admin role; skipping", "username", normalized, "role", existing.Role, "status", existing.Status)
+		return false, nil
+	}
+	if !errors.Is(err, biz.ErrUserNotFound) {
+		return false, err
+	}
+	passwordHash, err := auth.HashPassword(password)
+	if err != nil {
+		return false, err
+	}
+	userID := uuid.New()
+	user := biz.User{
+		ID:                userID,
+		Username:          normalized,
+		PasswordHash:      passwordHash,
+		Role:              biz.RoleAdmin,
+		Status:            biz.UserStatusActive,
+		CredentialVersion: 1,
+	}
+	event := authEvent(userID, "auth.admin.bootstrapped", "user", userID.String(),
+		"auth.admin.bootstrapped:"+normalized, "success")
+	event.Payload["source"] = "server-bootstrap"
+	_, err = s.users.CreateUser(ctx, user, event)
+	if errors.Is(err, biz.ErrUserAlreadyExists) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // CreateUser 由管理员邀请创建普通用户；不签发令牌，初始密码通过安全渠道交付。
 func (s *AuthService) CreateUser(ctx context.Context, actor biz.Principal, username, password string) (PublicUser, error) {
 	if actor.UserID == uuid.Nil || actor.Role != biz.RoleAdmin {
@@ -250,7 +317,7 @@ func (s *AuthService) CreateUser(ctx context.Context, actor biz.Principal, usern
 	return PublicUser{ID: user.ID, Username: user.Username, Role: user.Role, Status: user.Status}, nil
 }
 
-// SetUserRole 由管理员调整目标用户角色；禁止移除自己的管理员角色以避免误锁死管理入口。
+// SetUserRole 由管理员调整目标用户角色；禁止移除自己或最后一位活跃管理员的角色，变更后吊销旧令牌。
 func (s *AuthService) SetUserRole(ctx context.Context, actor biz.Principal, targetID uuid.UUID, role biz.Role, reason string) error {
 	if actor.UserID == uuid.Nil || actor.Role != biz.RoleAdmin {
 		return biz.ErrForbidden
@@ -268,6 +335,20 @@ func (s *AuthService) SetUserRole(ctx context.Context, actor biz.Principal, targ
 	if err != nil || user.Status == biz.UserStatusDeleted {
 		return biz.ErrUserNotFound
 	}
+	if user.Role == role {
+		return nil
+	}
+	if user.Role == biz.RoleAdmin && role != biz.RoleAdmin && user.Status == biz.UserStatusActive {
+		if counter, ok := s.users.(activeAdminCounter); ok {
+			admins, err := counter.CountActiveAdmins(ctx)
+			if err != nil {
+				return err
+			}
+			if admins <= 1 {
+				return fmt.Errorf("%w: cannot demote the last active admin", biz.ErrInvalidConfig)
+			}
+		}
+	}
 	event := authEvent(user.ID, "auth.user.role_changed", "user", user.ID.String(),
 		"auth.user.role:"+user.ID.String()+":"+uuid.NewString(), "success")
 	event.Payload["role"] = string(role)
@@ -275,7 +356,11 @@ func (s *AuthService) SetUserRole(ctx context.Context, actor biz.Principal, targ
 	if reason != "" {
 		event.Payload["reason"] = reason
 	}
-	return s.users.UpdateUserRole(ctx, targetID, role, event)
+	if err := s.users.UpdateUserRole(ctx, targetID, role, event); err != nil {
+		return err
+	}
+	return s.tokens.RevokeAllUserTokens(ctx, user.ID, s.clock.Now().UTC(), authEvent(user.ID, "auth.logout_all",
+		"user", user.ID.String(), "auth.user.role_changed.logout:"+user.ID.String()+":"+uuid.NewString(), "success"))
 }
 
 // ListUsers 由管理员分页读取用户目录，支持按状态和用户名关键字筛选。
@@ -519,7 +604,7 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uuid.UUID, curr
 		"user", user.ID.String(), "auth.password.changed.logout:"+user.ID.String()+":"+uuid.NewString(), "success"))
 }
 
-// SetUserStatus 由管理员启用或禁用用户；禁用时提升凭据版本并撤销全部令牌。
+// SetUserStatus 由管理员启用或禁用用户；禁止禁用自己或最后一位活跃管理员，禁用时提升凭据版本并撤销全部令牌。
 func (s *AuthService) SetUserStatus(ctx context.Context, actor biz.Principal, targetID uuid.UUID, status biz.UserStatus, reason string) error {
 	if actor.UserID == uuid.Nil || actor.Role != biz.RoleAdmin {
 		return biz.ErrForbidden
@@ -527,12 +612,26 @@ func (s *AuthService) SetUserStatus(ctx context.Context, actor biz.Principal, ta
 	if status != biz.UserStatusActive && status != biz.UserStatusDisabled {
 		return fmt.Errorf("%w: unsupported user status", biz.ErrInvalidConfig)
 	}
+	if targetID == actor.UserID && status == biz.UserStatusDisabled {
+		return fmt.Errorf("%w: cannot disable your own account", biz.ErrInvalidConfig)
+	}
 	if len(reason) > 512 {
 		reason = reason[:512]
 	}
 	user, err := s.users.GetUserByID(ctx, targetID)
 	if err != nil || user.Status == biz.UserStatusDeleted {
 		return biz.ErrUserNotFound
+	}
+	if status == biz.UserStatusDisabled && user.Role == biz.RoleAdmin && user.Status == biz.UserStatusActive {
+		if counter, ok := s.users.(activeAdminCounter); ok {
+			admins, err := counter.CountActiveAdmins(ctx)
+			if err != nil {
+				return err
+			}
+			if admins <= 1 {
+				return fmt.Errorf("%w: cannot disable the last active admin", biz.ErrInvalidConfig)
+			}
+		}
 	}
 	user.Status = status
 	if status == biz.UserStatusDisabled {

@@ -349,6 +349,17 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if username, password, enabled := cfg.Auth.BootstrapAdmin.Resolved(cfg.Environment); enabled {
+		bootstrapCtx, cancelBootstrap := context.WithTimeout(context.Background(), 10*time.Second)
+		created, bootstrapErr := authService.EnsureBootstrapAdmin(bootstrapCtx, username, password)
+		cancelBootstrap()
+		if bootstrapErr != nil {
+			return fmt.Errorf("bootstrap admin %q: %w", username, bootstrapErr)
+		}
+		if created {
+			slog.Info("default bootstrap admin created", "username", biz.NormalizeUsername(username))
+		}
+	}
 	limiter, err := ratelimit.NewRedisLimiter(redisClient, "auth", cfg.Auth.LoginRateLimit.MaxAttempts, cfg.Auth.LoginRateLimit.Window.Duration)
 	if err != nil {
 		return err
@@ -590,6 +601,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	deletionService.WithActiveAdminCounter(userRepository)
 	exportService, err := biz.NewExportService(sessionRepository, summaryRepository, factRepository, memoryRepository, nil, biz.WithExportAgents(agentRepository))
 	if err != nil {
 		return err

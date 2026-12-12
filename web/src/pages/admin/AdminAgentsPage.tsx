@@ -1,6 +1,6 @@
-// 管理员全局助手视图：跨用户只读审计，不展示会话内容与配置快照。
+// 管理员全局助手视图：跨用户审计与运维处置，不展示会话内容与配置快照。
 import { useState } from "react";
-import { Badge, Button, Card, ConfirmDialog, CursorPager, EmptyState, ErrorBanner, LoadingState, PageHeader, Select } from "../../components/ui";
+import { Badge, Button, Card, ConfirmDialog, CursorPager, EmptyState, ErrorBanner, Field, LoadingState, PageHeader, Select, Textarea } from "../../components/ui";
 import { mutate, requestJSON } from "../../lib/api";
 import { describeError } from "../../lib/errors";
 import { formatDateTime, statusLabel, statusTone } from "../../lib/format";
@@ -17,6 +17,7 @@ export default function AdminAgentsPage() {
   const [userID, setUserID] = useState("");
   const [status, setStatus] = useState("");
   const [deleting, setDeleting] = useState<AdminAgent | null>(null);
+  const [deleteReason, setDeleteReason] = useState("");
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const users = useRemote(() => requestJSON<Page<AdminUser>>("/api/v1/admin/users?limit=100"), []);
@@ -49,7 +50,7 @@ export default function AdminAgentsPage() {
     paging.reset();
   };
 
-  // 管理员跨用户删除助手版本；历史会话与运行记录保留。
+  // 管理员跨用户删除助手版本；历史会话与运行记录保留，删除理由写入审计。
   const remove = async () => {
     if (!deleting) {
       return;
@@ -57,8 +58,11 @@ export default function AdminAgentsPage() {
     setBusy(true);
     setDeleteError(null);
     try {
-      await mutate<void>(`/api/v1/admin/agents/${deleting.id}`, "DELETE");
+      await mutate<void>(`/api/v1/admin/agents/${deleting.id}`, "DELETE", {
+        reason: deleteReason.trim(),
+      });
       setDeleting(null);
+      setDeleteReason("");
       agents.reload();
     } catch (failure) {
       setDeleteError(describeError(failure));
@@ -70,15 +74,13 @@ export default function AdminAgentsPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="平台设置 · 审计"
         title="全部助手"
-        description="跨用户查看助手的版本、状态与选模规则，仅用于平台运维排查；不展示会话内容与配置快照。"
       />
       {agents.error ? <ErrorBanner message={agents.error} onRetry={agents.reload} /> : null}
       {users.error ? <ErrorBanner message={`用户筛选不可用：${users.error}`} onRetry={users.reload} /> : null}
       <Card
         title="助手列表"
-        description={`本页 ${items.length} 条，按创建时间倒序。`}
+        description={`本页 ${items.length} 条`}
         actions={
           <div className="flex flex-nowrap items-center gap-2">
             <div className="w-36 shrink-0 sm:w-40">
@@ -137,7 +139,7 @@ export default function AdminAgentsPage() {
                       <td role="cell" data-column="版本" className="py-3 pr-4 text-xs text-muted">v{agent.version}</td>
                       <td role="cell" data-column="更新时间" className="py-3 pr-4 text-xs text-muted">{formatDateTime(agent.updated_at)}</td>
                       <td role="cell" data-row="actions" className="py-3">
-                        <Button size="sm" variant="danger" onClick={() => { setDeleting(agent); setDeleteError(null); }}>删除</Button>
+                        <Button size="sm" variant="danger" onClick={() => { setDeleting(agent); setDeleteReason(""); setDeleteError(null); }}>删除</Button>
                       </td>
                     </tr>
                   ))}
@@ -166,10 +168,13 @@ export default function AdminAgentsPage() {
         description="将以管理员身份删除该助手版本；历史会话与运行记录保留，但不再关联此助手。删除后无法恢复。"
         confirmLabel="确认删除"
         busy={busy}
-        onCancel={() => { setDeleting(null); setDeleteError(null); }}
+        onCancel={() => { setDeleting(null); setDeleteReason(""); setDeleteError(null); }}
         onConfirm={() => void remove()}
       >
-        {deleteError ? <p role="alert" className="text-xs text-rust">{deleteError}</p> : null}
+        <Field label="删除理由（建议填写）" hint="理由将写入管理员审计记录。">
+          <Textarea className="min-h-20" value={deleteReason} onChange={(event) => setDeleteReason(event.target.value)} maxLength={512} placeholder="例如：合规处置或清理已停用测试版本" />
+        </Field>
+        {deleteError ? <p role="alert" className="mt-2 text-xs text-rust">{deleteError}</p> : null}
       </ConfirmDialog>
     </div>
   );

@@ -227,6 +227,24 @@ func (s *MCPService) List(ctx context.Context, principal Principal) ([]MCP, erro
 	return s.repo.ListMCPs(ctx)
 }
 
+// ListEnabled 列出已启用的平台 MCP，供登录用户在助手编排中选择（不含凭据与内网地址）。
+func (s *MCPService) ListEnabled(ctx context.Context, principal Principal) ([]MCP, error) {
+	if principal.UserID == uuid.Nil {
+		return nil, ErrForbidden
+	}
+	all, err := s.repo.ListMCPs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	enabled := make([]MCP, 0, len(all))
+	for _, item := range all {
+		if item.Status == string(MCPEnabled) {
+			enabled = append(enabled, item)
+		}
+	}
+	return enabled, nil
+}
+
 // Inspect 使用已保存的加密凭证初始化 MCP 会话并读取工具列表，用于连通性测试与能力展示。
 func (s *MCPService) Inspect(ctx context.Context, principal Principal, mcpID uuid.UUID) (MCPInspection, error) {
 	if err := RequireAdmin(principal); err != nil {

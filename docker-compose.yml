@@ -11,6 +11,9 @@ x-app-environment: &app-environment
   AUDIT_PSEUDONYM_KEY: ${AUDIT_PSEUDONYM_KEY:-dev-only-audit-key-01234567890123456789}
   CREDENTIAL_ENCRYPTION_KEY_ID: dev
   CREDENTIAL_ENCRYPTION_KEY_SECRET: ${CREDENTIAL_ENCRYPTION_KEY_SECRET:-dev-only-credential-key-01234567}
+  # 默认内置超管账号（仅首次启动幂等创建，已存在时不覆盖密码）。
+  BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+  BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-HarnessAdmin!2026}
   # 本地开发允许访问公司内网 MCP（例如 contextforge）；生产按实际网络策略显式开启。
   MCP_ALLOW_PRIVATE_ENDPOINTS: "true"
   # 飞书事件接入；长连接模式只需 FEISHU_ENABLED=true、FEISHU_EVENT_MODE=long_connection。
@@ -39,6 +42,9 @@ x-migrate-environment: &migrate-environment
   AUDIT_PSEUDONYM_KEY: ${AUDIT_PSEUDONYM_KEY:-dev-only-audit-key-01234567890123456789}
   CREDENTIAL_ENCRYPTION_KEY_ID: dev
   CREDENTIAL_ENCRYPTION_KEY_SECRET: ${CREDENTIAL_ENCRYPTION_KEY_SECRET:-dev-only-credential-key-01234567}
+  # 默认内置超管账号（仅首次启动幂等创建，已存在时不覆盖密码）。
+  BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+  BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-HarnessAdmin!2026}
 
 services:
   postgres:

@@ -376,6 +376,11 @@ auth:
     max_attempts: 5
     # 登录尝试计数窗口。
     window: 5m
+  # 启动时幂等引导默认内置超管账号（账号已存在时不覆盖密码；生产默认关闭）。
+  bootstrap_admin:
+    enabled: true
+    username: ${BOOTSTRAP_ADMIN_USERNAME}
+    password: ${BOOTSTRAP_ADMIN_PASSWORD}
 
 credentials:
   # 当前凭证加密密钥版本标识。

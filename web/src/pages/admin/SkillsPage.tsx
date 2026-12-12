@@ -1,6 +1,7 @@
 // Skill 模板管理：提示词模板与参数 Schema，管理员维护平台级能力。
 import { useRef, useState } from "react";
 import { FormDrawer } from "../../components/FormDrawer";
+import { Icon } from "../../components/Icon";
 import { SkillBundlePanel } from "../../components/SkillBundlePanel";
 import { useToast } from "../../components/Toast";
 import { Badge, Button, Callout, Card, ConfirmDialog, EmptyState, ErrorBanner, Field, Input, LoadingState, MenuItem, PageHeader, Pager, RowMenu, Select, Textarea } from "../../components/ui";
@@ -65,7 +66,7 @@ function SkillForm({ initial, onSaved, onCancel }: { initial: Skill | null; onSa
 
   return (
     <FormDrawer
-      title={initial ? `编辑技能：${initial.name}` : "新建技能"} description="技能会作为额外说明交给助手。把它想成岗位手册，不要写密钥或个人隐私。"
+      title={initial ? `编辑技能：${initial.name}` : "新建技能"}
       submitLabel={initial ? "保存修改" : "创建技能"}
       busy={busy}
       dirty={JSON.stringify(form) !== JSON.stringify(initialForm)}
@@ -73,8 +74,8 @@ function SkillForm({ initial, onSaved, onCancel }: { initial: Skill | null; onSa
       onSubmit={submit}
       onCancel={onCancel}
     >
-      <Field label="技能名称" hint="例如“需求结构化”“代码审查清单”。">
-        <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={128} />
+      <Field label="技能名称">
+        <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={128} placeholder="例如：需求结构化、代码审查清单" />
       </Field>
       <Field label="状态">
         <Select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value as SkillStatus })}>
@@ -84,17 +85,17 @@ function SkillForm({ initial, onSaved, onCancel }: { initial: Skill | null; onSa
         </Select>
       </Field>
       <div className="sm:col-span-2">
-        <Field label="一句话说明" hint="告诉使用者在什么场景下选这个技能。">
+        <Field label="一句话说明">
           <Input value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} maxLength={512} placeholder="例如：把零散需求整理成带优先级的清单" />
         </Field>
       </div>
       <div className="sm:col-span-2">
-        <Field label="技能说明（会发给助手）" hint="用自然语言写做事步骤、输出格式和禁忌。">
+        <Field label="技能说明">
           <Textarea className="min-h-40 text-xs" value={form.promptTemplate} onChange={(event) => setForm({ ...form, promptTemplate: event.target.value })} required spellCheck={false} />
         </Field>
       </div>
       <div className="sm:col-span-2">
-        <Field label="参数定义（高级，可保持 {}）" hint="需要动态参数时才填写 JSON Schema。">
+        <Field label="参数定义（JSON Schema，可选）">
           <Textarea className="min-h-28 font-mono text-xs" value={form.parameters} onChange={(event) => setForm({ ...form, parameters: event.target.value })} spellCheck={false} />
         </Field>
       </div>
@@ -112,9 +113,17 @@ export default function SkillsPage() {
   const [importError, setImportError] = useState<string | null>(null);
   const [importNote, setImportNote] = useState<string | null>(null);
   const [bundleSkill, setBundleSkill] = useState<Skill | null>(null);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"" | SkillStatus>("");
   const importRef = useRef<HTMLInputElement | null>(null);
   const skillItems = skills.data?.items ?? [];
-  const paging = useClientPage(skillItems, 10);
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredSkills = skillItems.filter((skill) => {
+    if (statusFilter && skill.status !== statusFilter) return false;
+    if (!normalizedSearch) return true;
+    return `${skill.name} ${skill.description}`.toLowerCase().includes(normalizedSearch);
+  });
+  const paging = useClientPage(filteredSkills, 10);
 
   // importPackage 解析 SKILL 包后直接创建草稿并打开编辑器，用户确认后再发布。
   const importPackage = async (file: File) => {
@@ -171,9 +180,7 @@ export default function SkillsPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="平台设置 · 能力"
-        title="技能"
-        description="技能是一段可复用的做事说明。创建助手中可以勾选，让助手按你的习惯工作。"
+        title="平台技能"
         actions={
           <>
             <input
@@ -199,10 +206,39 @@ export default function SkillsPage() {
       {importError ? <ErrorBanner message={importError} /> : null}
       {importNote ? <Callout tone="success">{importNote}</Callout> : null}
       {editing ? <SkillForm initial={editing === "new" ? null : editing} onCancel={() => setEditing(null)} onSaved={() => { setEditing(null); skills.reload(); }} /> : null}
-      <Card title="已有技能" description={`共 ${skillItems.length} 个技能`}>
+      <Card
+        title="已有技能"
+        description={normalizedSearch || statusFilter ? `筛选命中 ${filteredSkills.length} / 共 ${skillItems.length} 个技能` : `共 ${skillItems.length} 个技能`}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-44">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
+              <Input
+                value={search}
+                onChange={(event) => { setSearch(event.target.value); paging.setPage(1); }}
+                placeholder="搜索技能名称/说明"
+                aria-label="搜索平台技能"
+                className="pl-8"
+              />
+            </div>
+            <div className="w-28">
+              <Select
+                value={statusFilter}
+                onChange={(event) => { setStatusFilter(event.target.value as "" | SkillStatus); paging.setPage(1); }}
+                aria-label="按状态筛选技能"
+              >
+                <option value="">全部状态</option>
+                <option value="published">已发布</option>
+                <option value="draft">草稿</option>
+                <option value="disabled">已停用</option>
+              </Select>
+            </div>
+          </div>
+        }
+      >
         {skills.loading && !skills.data ? (
           <LoadingState />
-        ) : skills.data && skills.data.items.length > 0 ? (
+        ) : filteredSkills.length > 0 ? (
           <div className="flex flex-col gap-3">
             {paging.pageItems.map((skill) => (
               <article key={skill.id} className="rounded-lg border border-line bg-paper-deep/40 p-4">
@@ -219,6 +255,7 @@ export default function SkillsPage() {
                     <p className="mt-1 text-[11px] text-muted">更新于 {formatDateTime(skill.updated_at)}</p>
                   </div>
                   <div className="flex items-center gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => setEditing(skill)}>编辑</Button>
                     {skill.bundle ? (
                       <Button size="sm" variant="secondary" onClick={() => setBundleSkill(skill)}>文件</Button>
                     ) : null}
@@ -250,7 +287,7 @@ export default function SkillsPage() {
         ) : (
           <EmptyState title="还没有技能" description="创建一段做事说明，之后可以在助手中勾选使用。" action={<Button size="sm" onClick={() => setEditing("new")}>新建技能</Button>} />
         )}
-        <Pager page={paging.page} totalPages={paging.totalPages} total={skillItems.length} busy={skills.loading} onChange={paging.setPage} />
+        <Pager page={paging.page} totalPages={paging.totalPages} total={filteredSkills.length} busy={skills.loading} onChange={paging.setPage} />
       </Card>
       <ConfirmDialog
         open={deleting !== null}

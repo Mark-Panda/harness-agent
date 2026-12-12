@@ -3,6 +3,9 @@ environment: production
 auth:
   # 生产默认关闭开放注册，由管理员通过 /api/v1/admin/users 邀请创建。
   registration_enabled: false
+  # 生产默认关闭内置超管自动引导，如需引导须通过密钥管理显式注入非默认强密码。
+  bootstrap_admin:
+    enabled: false
 
 agent:
   sandbox:

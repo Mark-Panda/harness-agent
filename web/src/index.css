@@ -34,6 +34,28 @@
   scroll-padding-top: 5rem;
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-paper: #0f1411;
+  --color-paper-raised: #161d19;
+  --color-paper-deep: #1e2823;
+  --color-ink: #eef3ef;
+  --color-ink-soft: #c2cec6;
+  --color-muted: #8a9b91;
+  --color-line: #27332c;
+  --color-line-strong: #394a40;
+  --color-accent: #34b364;
+  --color-accent-hover: #2a9b54;
+  --color-accent-ink: #07140c;
+  --color-accent-soft: #132c1d;
+  --color-jade: #2dd4bf;
+  --color-jade-soft: #112a27;
+  --color-rust: #f07659;
+  --color-rust-soft: #311a14;
+  --color-ochre: #f2a93b;
+  --color-ochre-soft: #2f2311;
+}
+
 body {
   margin: 0;
   min-width: 320px;
@@ -62,12 +84,23 @@ dialog::backdrop {
   background: rgb(18 23 20 / 0.45);
 }
 
+:root[data-theme="dark"] dialog::backdrop {
+  background: rgb(4 7 5 / 0.7);
+}
+
 /* 工作台与认证页共用节点网格，呼应助手的执行流程。 */
 .workspace-grid {
   background-image:
     radial-gradient(ellipse at 90% 18%, #dcf3e4 0%, transparent 60%),
     radial-gradient(ellipse at 5% 90%, #fdeedd 0%, transparent 58%),
     linear-gradient(115deg, #ffffff 0%, #f5f9f5 80%);
+}
+
+:root[data-theme="dark"] .workspace-grid {
+  background-image:
+    radial-gradient(ellipse at 90% 18%, rgb(52 179 100 / 0.16) 0%, transparent 60%),
+    radial-gradient(ellipse at 5% 90%, rgb(242 169 59 / 0.12) 0%, transparent 58%),
+    linear-gradient(115deg, #161d19 0%, #101612 80%);
 }
 
 .workflow-art {
@@ -161,11 +194,24 @@ body:has(dialog:modal) {
   container-type: inline-size;
 }
 
+.admin-table tbody tr {
+  transition: background-color 120ms ease;
+}
+
+.admin-table tbody tr:hover {
+  background-color: color-mix(in srgb, var(--color-paper-deep) 60%, transparent);
+}
+
 .admin-table [data-row="actions"] {
   position: sticky;
   right: 0;
   text-align: right;
   background-color: var(--color-paper-raised);
+  transition: background-color 120ms ease;
+}
+
+.admin-table tbody tr:hover [data-row="actions"] {
+  background-color: color-mix(in srgb, var(--color-paper-deep) 60%, var(--color-paper-raised));
 }
 
 .admin-table th:last-child {

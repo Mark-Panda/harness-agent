@@ -83,7 +83,6 @@ function UserSkillForm({ initial, onSaved, onCancel }: { initial: UserSkill | nu
   return (
     <FormDrawer
       title={initial ? `编辑技能：${initial.name}` : "新建技能"}
-      description="技能会作为额外说明交给助手。待确认的草稿可以修改，发布后正文不可原地编辑。"
       submitLabel={initial ? "保存修改" : "创建草稿"}
       busy={busy}
       dirty={JSON.stringify(form) !== JSON.stringify(initialForm)}
@@ -91,30 +90,31 @@ function UserSkillForm({ initial, onSaved, onCancel }: { initial: UserSkill | nu
       onSubmit={submit}
       onCancel={onCancel}
     >
-      <Field label="技能名称" hint={initial ? "名称创建后保持不变。" : "例如“周报整理”“需求结构化”。"}>
+      <Field label="技能名称" hint={initial ? "名称创建后不可修改。" : undefined}>
         <Input
           value={form.name}
           onChange={(event) => setForm({ ...form, name: event.target.value })}
           required
           maxLength={128}
           disabled={initial !== null}
+          placeholder="例如：周报整理、需求结构化"
         />
       </Field>
       <Field label="来源">
         <Input value={initial ? originLabel(initial.origin) : "手动创建"} disabled />
       </Field>
       <div className="sm:col-span-2">
-        <Field label="一句话说明" hint="告诉使用者在什么场景下选这个技能；建议 150-300 字，超过 300 Token 的部分运行时不会进入系统提示。">
+        <Field label="一句话说明" hint="建议 150–300 字，超出 300 Token 不会注入系统提示。">
           <Input value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} maxLength={1024} placeholder="例如：把零散需求整理成带优先级的清单" />
         </Field>
       </div>
       <div className="sm:col-span-2">
-        <Field label="技能说明（会发给助手）" hint="用自然语言写做事步骤、输出格式和禁忌。">
+        <Field label="技能说明">
           <Textarea className="min-h-40 text-xs" value={form.promptTemplate} onChange={(event) => setForm({ ...form, promptTemplate: event.target.value })} required spellCheck={false} />
         </Field>
       </div>
       <div className="sm:col-span-2">
-        <Field label="参数定义（高级，可保持 {}）" hint="需要动态参数时才填写 JSON 对象。">
+        <Field label="参数定义（JSON 对象，可选）">
           <Textarea className="min-h-28 font-mono text-xs" value={form.parameters} onChange={(event) => setForm({ ...form, parameters: event.target.value })} spellCheck={false} />
         </Field>
       </div>
@@ -179,7 +179,7 @@ function SynthesisSettingsCard() {
   };
 
   return (
-    <Card title="自动提炼设置" description="每天按助手分析有效对话，自动生成并发布技能，直接绑定到对应助手；已有同类自动技能会原地优化并保留历史。群聊共享会话不参与个人技能提炼。这里决定是否分析你的对话，以及由哪个已发布的模型策略执行提炼。">
+    <Card title="自动提炼设置">
       {settings.loading && !settings.data ? (
         <LoadingState />
       ) : settings.error ? (
@@ -195,10 +195,10 @@ function SynthesisSettingsCard() {
             />
             <span className="min-w-0">
               <span className="block text-sm font-medium text-ink">开启每日技能自动提炼</span>
-              <span className="mt-0.5 block text-xs leading-5 text-muted">关闭后系统不再分析你的对话，已生成的草稿仍会保留。</span>
+              <span className="mt-0.5 block text-xs leading-5 text-muted">每日从个人对话自动提炼并绑定技能（不含群聊）。</span>
             </span>
           </label>
-          <Field label="提炼模型策略" hint="只能选择已发布的策略；留空时跟随管理员配置的平台默认策略。">
+          <Field label="提炼模型策略" hint="留空时跟随平台默认策略。">
             <Select value={policyID} onChange={(event) => setPolicyID(event.target.value)}>
               <option value="">跟随平台默认策略</option>
               {publishedPolicies.map((policy) => (
@@ -212,7 +212,7 @@ function SynthesisSettingsCard() {
           {policies.error ? <ErrorBanner message={policies.error} onRetry={policies.reload} /> : null}
           {!policies.loading && publishedPolicies.length === 0 ? (
             <Callout tone="warning" title="暂无可选策略">
-              目前没有已发布的模型策略。可以跟随平台默认策略；如需指定策略，请联系管理员在“平台设置 · 选模规则”中发布。
+              目前没有已发布的模型策略。可以跟随平台默认策略；如需指定策略，请联系管理员在“管理后台 · 选模规则”中发布。
             </Callout>
           ) : null}
           {staleSelection ? <Callout tone="warning">当前选择的策略已不可用，请重新选择后再保存。</Callout> : null}
@@ -278,10 +278,10 @@ function SynthesisRunsCard() {
   };
 
   return (
-    <Card title="自动提炼记录" description="每天最多一条记录；只分析上次提炼后的新对话，重试会更新当天结果。可分页查看最近 90 天记录。">
+    <Card title="自动提炼记录">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
         <p className="text-xs text-muted">
-          {enabled ? "开启状态下可随时手动执行一次，只处理上次提炼后的新对话。" : "开启自动提炼后才可以手动触发。"}
+          {enabled ? "仅处理上次提炼后的新对话。" : "开启自动提炼后可手动触发。"}
         </p>
         <Button size="sm" variant="secondary" loading={triggering} disabled={!enabled || triggering} onClick={() => void triggerSynthesis()}>
           立即提炼一次
@@ -292,7 +292,7 @@ function SynthesisRunsCard() {
       ) : runs.error ? (
         <ErrorBanner message={runs.error} onRetry={runs.reload} />
       ) : items.length === 0 ? (
-        <EmptyState title="还没有执行记录" description="开启自动提炼后系统每天执行一次；升级前的历史任务也会补录执行事实。" />
+        <EmptyState title="还没有执行记录" />
       ) : (
         <ul className="divide-y divide-line">
           {paging.pageItems.map((run) => (
@@ -469,9 +469,7 @@ export default function UserSkillsPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="工作区 · 能力"
         title="我的技能"
-        description="这里是你私有的技能库。开启每日技能提炼后，系统会按助手从有效对话中生成并发布技能，直接绑定到对应助手；同类技能会原地优化并保留历史。也可以手动创建或导入标准 SKILL 包，发布后即可在助手中勾选使用。"
         actions={
           <>
             <input

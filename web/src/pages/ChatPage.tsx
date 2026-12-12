@@ -4,7 +4,7 @@ import { Link, useParams } from "react-router-dom";
 import { Icon } from "../components/Icon";
 import { MessageBubble, ProcessRecord, formatFileSize, toolCallNames } from "../components/ChatMessage";
 import { useToast } from "../components/Toast";
-import { ActionLink, Badge, Button, ConfirmDialog, ErrorBanner, LoadingState, cn } from "../components/ui";
+import { ActionLink, Badge, Button, ConfirmDialog, ErrorBanner, Input, LoadingState, cn } from "../components/ui";
 import { downloadAttachment, mutate, requestJSON, streamRunEvents, uploadAttachment } from "../lib/api";
 import { describeError } from "../lib/errors";
 import { formatDateTime, formatSessionSource, statusLabel, statusTone } from "../lib/format";
@@ -199,6 +199,13 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
   const [olderLoading, setOlderLoading] = useState(false);
   const [runsVersion, setRunsVersion] = useState(0);
   const runs = useRemote(() => requestJSON<Page<Run>>(`/api/v1/sessions/${sessionId}/runs?limit=20`), [sessionId, runsVersion]);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [switcherQuery, setSwitcherQuery] = useState("");
+  const switcherRef = useRef<HTMLDialogElement>(null);
+  const recentSessions = useRemote(
+    () => (switcherOpen ? requestJSON<Page<Session>>("/api/v1/sessions?limit=50") : Promise.resolve(null)),
+    [switcherOpen],
+  );
 
   const [draft, setDraft] = useState("");
   const [replacementDraft, setReplacementDraft] = useState<string | null>(null);
@@ -834,6 +841,15 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
   }, [persistedMessages, liveMessages, runActive, pendingApprovals.length]);
 
   useLayoutEffect(() => {
+    const dialog = switcherRef.current;
+    if (!switcherOpen || !dialog) return;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+    };
+  }, [switcherOpen]);
+
+  useLayoutEffect(() => {
     const inspector = inspectorRef.current;
     if (!inspectorOpen || !inspector) return;
     inspector.showModal();
@@ -901,6 +917,21 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
         <ActionLink to="/sessions" variant="ghost" size="sm" aria-label="返回对话列表" title="返回对话列表" className="size-10 shrink-0 px-0">
           <Icon name="back" />
         </ActionLink>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="shrink-0 gap-1.5 px-2.5"
+          aria-haspopup="dialog"
+          aria-expanded={switcherOpen}
+          title="快速切换最近对话"
+          onClick={() => {
+            setSwitcherQuery("");
+            setSwitcherOpen(true);
+          }}
+        >
+          <Icon name="history" className="size-4" />
+          <span className="hidden sm:inline">切换对话</span>
+        </Button>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-base tracking-tight text-ink sm:text-lg">{session.data?.title ?? (session.loading ? "加载对话…" : "对话")}</h1>
           {session.data ? (
@@ -1245,6 +1276,92 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
                   </ul>
                 ) : <p className="text-sm text-muted">还没有处理记录</p>}
               </section>
+            </div>
+          </div>
+        </dialog>
+      ) : null}
+      {switcherOpen ? (
+        <dialog
+          ref={switcherRef}
+          aria-label="最近对话"
+          onCancel={(event) => {
+            event.preventDefault();
+            setSwitcherOpen(false);
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setSwitcherOpen(false);
+            }
+          }}
+          className="editor-drawer fixed inset-y-0 left-0 m-0 h-dvh max-h-none w-[min(22rem,92vw)] max-w-none border-r border-line bg-paper p-0 text-ink shadow-xl"
+        >
+          <div className="flex h-full flex-col">
+            <header className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold">最近对话</h2>
+                <p className="text-[11px] text-muted">最近 50 条会话，点击立即切换</p>
+              </div>
+              <Button size="sm" variant="ghost" aria-label="关闭最近对话" onClick={() => setSwitcherOpen(false)}>
+                <Icon name="close" />
+              </Button>
+            </header>
+            <div className="flex items-center gap-2 border-b border-line px-4 py-3">
+              <div className="relative min-w-0 flex-1">
+                <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted" />
+                <Input
+                  value={switcherQuery}
+                  onChange={(event) => setSwitcherQuery(event.target.value)}
+                  placeholder="搜索会话标题…"
+                  aria-label="搜索最近对话"
+                  className="pl-9"
+                />
+              </div>
+              <ActionLink to="/sessions?new=1" size="sm" onClick={() => setSwitcherOpen(false)} title="新建对话">
+                <Icon name="plus" className="size-4" />
+              </ActionLink>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-3">
+              {recentSessions.error ? (
+                <ErrorBanner message={recentSessions.error} onRetry={recentSessions.reload} />
+              ) : recentSessions.loading && !recentSessions.data ? (
+                <LoadingState label="加载最近对话" rows={4} />
+              ) : (() => {
+                const q = switcherQuery.trim().toLowerCase();
+                const list = (recentSessions.data?.items ?? []).filter((item) =>
+                  !q || item.title.toLowerCase().includes(q),
+                );
+                if (list.length === 0) {
+                  return <p className="px-2 py-8 text-center text-xs text-muted">没有匹配的对话。</p>;
+                }
+                return (
+                  <ul className="flex flex-col gap-1">
+                    {list.map((item) => {
+                      const active = item.id === sessionId;
+                      return (
+                        <li key={item.id}>
+                          <Link
+                            to={`/sessions/${item.id}`}
+                            onClick={() => setSwitcherOpen(false)}
+                            className={cn(
+                              "flex items-center gap-2.5 rounded-lg px-3 py-2.5 transition-colors",
+                              active ? "bg-accent-soft text-accent" : "text-ink hover:bg-paper-deep",
+                            )}
+                          >
+                            <Icon name="chat" className="size-4 shrink-0" />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-medium">{item.title}</span>
+                              <span className={cn("block truncate text-[11px]", active ? "text-accent/80" : "text-muted")}>
+                                {formatSessionSource(item.source)} · {formatDateTime(item.last_message_at ?? item.created_at)}
+                              </span>
+                            </span>
+                            {active ? <Badge tone="success">当前</Badge> : null}
+                          </Link>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                );
+              })()}
             </div>
           </div>
         </dialog>

@@ -106,12 +106,24 @@ type DeletionExecutor interface {
 	DeleteAccount(ctx context.Context, userID uuid.UUID) error
 }
 
+// ActiveAdminCounter 统计当前处于活跃状态的管理员人数，用于阻止删除最后一位管理员。
+type ActiveAdminCounter interface {
+	CountActiveAdmins(ctx context.Context) (int64, error)
+}
+
 // DeletionService 创建与查询异步删除请求。
 type DeletionService struct {
-	repo     DeletionRepository
-	sessions SessionRepository
-	clock    func() time.Time
-	logger   *slog.Logger
+	repo         DeletionRepository
+	sessions     SessionRepository
+	adminCounter ActiveAdminCounter
+	clock        func() time.Time
+	logger       *slog.Logger
+}
+
+// WithActiveAdminCounter 注入活跃管理员计数端口，保护最后一位管理员不被误注销。
+func (s *DeletionService) WithActiveAdminCounter(counter ActiveAdminCounter) *DeletionService {
+	s.adminCounter = counter
+	return s
 }
 
 // NewDeletionService 构造删除编排服务。
@@ -171,6 +183,15 @@ func (s *DeletionService) RequestMemoryDeletion(ctx context.Context, principal P
 func (s *DeletionService) RequestAccountDeletion(ctx context.Context, principal Principal, source string) (DeletionRequest, error) {
 	if principal.UserID == uuid.Nil {
 		return DeletionRequest{}, ErrForbidden
+	}
+	if principal.Role == RoleAdmin && s.adminCounter != nil {
+		admins, err := s.adminCounter.CountActiveAdmins(ctx)
+		if err != nil {
+			return DeletionRequest{}, err
+		}
+		if admins <= 1 {
+			return DeletionRequest{}, invalid("cannot delete the last active admin account")
+		}
 	}
 	request := DeletionRequest{
 		ID: uuid.New(), UserID: principal.UserID, ResourceType: DeletionResourceAccount,

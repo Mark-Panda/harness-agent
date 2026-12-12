@@ -1,8 +1,9 @@
 // Run 执行详情：步骤树、Attempt 切换、脱敏载荷、审批结果与受控导出。
 import { useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
-import { Badge, Button, Card, EmptyState, ErrorBanner, Field, LoadingState, PageHeader, Textarea, cn } from "../components/ui";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { Badge, Button, Callout, Card, EmptyState, ErrorBanner, Field, LoadingState, PageHeader, Textarea, cn } from "../components/ui";
 import { mutate, requestJSON } from "../lib/api";
+import { useAuth } from "../lib/auth";
 import { describeError } from "../lib/errors";
 import { formatCost, formatDateTime, formatDuration, formatNumber, statusLabel, statusTone } from "../lib/format";
 import { useRemote } from "../lib/hooks";
@@ -39,12 +40,46 @@ function downloadText(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
+interface BreakGlassResponse {
+  run: Run;
+  steps: ExecutionStep[];
+  payloads: ExecutionPayload[];
+  model_calls: ModelAttempt[];
+}
+
 export default function RunPage() {
   const { runId = "" } = useParams();
-  const run = useRemote(() => requestJSON<Run>(`/api/v1/runs/${runId}`), [runId]);
-  const steps = useRemote(() => requestJSON<{ steps: ExecutionStep[] }>(`/api/v1/runs/${runId}/steps`), [runId]);
-  const approvals = useRemote(() => requestJSON<{ items: ToolApproval[] }>(`/api/v1/runs/${runId}/approvals`), [runId]);
-  const attempts = useRemote(() => requestJSON<{ items: ModelAttempt[] }>(`/api/v1/runs/${runId}/attempts`), [runId]);
+  const [searchParams] = useSearchParams();
+  const { user } = useAuth();
+  const breakGlassUserID = searchParams.get("break_glass_user") ?? "";
+  const breakGlassUsername = searchParams.get("target_user") ?? "";
+  const isBreakGlass = Boolean(breakGlassUserID && user?.role === "admin" && breakGlassUserID !== user?.id);
+
+  const [breakGlassData, setBreakGlassData] = useState<BreakGlassResponse | null>(null);
+  const [breakGlassReason, setBreakGlassReason] = useState("");
+  const [breakGlassBusy, setBreakGlassBusy] = useState(false);
+  const [breakGlassError, setBreakGlassError] = useState<string | null>(null);
+
+  const run = useRemote(
+    () => (isBreakGlass ? Promise.resolve(null) : requestJSON<Run>(`/api/v1/runs/${runId}`)),
+    [runId, isBreakGlass],
+  );
+  const steps = useRemote(
+    () => (isBreakGlass ? Promise.resolve(null) : requestJSON<{ steps: ExecutionStep[] }>(`/api/v1/runs/${runId}/steps`)),
+    [runId, isBreakGlass],
+  );
+  const approvals = useRemote(
+    () => (isBreakGlass ? Promise.resolve(null) : requestJSON<{ items: ToolApproval[] }>(`/api/v1/runs/${runId}/approvals`)),
+    [runId, isBreakGlass],
+  );
+  const attempts = useRemote(
+    () => (isBreakGlass ? Promise.resolve(null) : requestJSON<{ items: ModelAttempt[] }>(`/api/v1/runs/${runId}/attempts`)),
+    [runId, isBreakGlass],
+  );
+
+  const activeRun = isBreakGlass ? breakGlassData?.run ?? null : run.data ?? null;
+  const activeSteps = isBreakGlass ? breakGlassData?.steps ?? [] : steps.data?.steps ?? [];
+  const activeAttempts = isBreakGlass ? breakGlassData?.model_calls ?? [] : attempts.data?.items ?? [];
 
   const [payloads, setPayloads] = useState<ExecutionPayload[]>([]);
   const [payloadStepID, setPayloadStepID] = useState<string | null>(null);
@@ -58,7 +93,36 @@ export default function RunPage() {
   const [replayBusy, setReplayBusy] = useState(false);
   const [replayError, setReplayError] = useState<string | null>(null);
 
-  const orderedSteps = [...(steps.data?.steps ?? [])].sort((left, right) => left.step_seq - right.step_seq);
+  const activePayloads = isBreakGlass ? breakGlassData?.payloads ?? [] : payloads;
+
+  const submitBreakGlass = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = breakGlassReason.trim();
+    if (trimmed.length < 4 || trimmed.length > 500) {
+      setBreakGlassError("请填写 4–500 字的书面审计理由，该理由会永久写入目标 Run 审计事件。");
+      return;
+    }
+    setBreakGlassBusy(true);
+    setBreakGlassError(null);
+    try {
+      const response = await requestJSON<BreakGlassResponse>("/api/v1/admin/break-glass", {
+        method: "POST",
+        body: JSON.stringify({
+          user_id: breakGlassUserID,
+          run_id: runId,
+          reason: trimmed,
+        }),
+      });
+      setBreakGlassData(response);
+      setPayloadOpen(true);
+    } catch (failure) {
+      setBreakGlassError(describeError(failure));
+    } finally {
+      setBreakGlassBusy(false);
+    }
+  };
+
+  const orderedSteps = [...activeSteps].sort((left, right) => left.step_seq - right.step_seq);
   // 按 parent_step_id 还原执行树：父步骤作为节点，模型与工具步骤挂在其下。
   const stepRows = useMemo(() => {
     const byID = new Map(orderedSteps.map((step) => [step.id, step]));
@@ -85,7 +149,7 @@ export default function RunPage() {
     }
     return rows;
   }, [orderedSteps]);
-  const modelNames = useMemo(() => candidateNames(run.data?.model_policy_snapshot), [run.data?.model_policy_snapshot]);
+  const modelNames = useMemo(() => candidateNames(activeRun?.model_policy_snapshot), [activeRun?.model_policy_snapshot]);
 
   // openPayloadPanel 展开输入输出区域并滚动定位；需要填写理由时同时聚焦输入框。
   const openPayloadPanel = (focusReason: boolean) => {
@@ -125,11 +189,13 @@ export default function RunPage() {
   const exportAudit = () => {
     const bundle = {
       exported_at: new Date().toISOString(),
-      run: run.data,
-      steps: steps.data?.steps ?? [],
+      break_glass: isBreakGlass,
+      run: activeRun,
+      steps: activeSteps,
+      model_calls: activeAttempts,
       approvals: approvals.data?.items ?? [],
-      payloads,
-      payload_access_reason: reason.trim() || null,
+      payloads: activePayloads,
+      payload_access_reason: (isBreakGlass ? breakGlassReason : reason).trim() || null,
     };
     downloadText(`run-${runId}.json`, JSON.stringify(bundle, null, 2));
   };
@@ -172,40 +238,99 @@ export default function RunPage() {
     }
   };
 
-  if (run.loading) {
+  if (isBreakGlass && !breakGlassData) {
+    return (
+      <div className="mx-auto flex max-w-2xl flex-col gap-6">
+        <PageHeader
+          eyebrow="管理员特权审计 · Break-Glass"
+          title="跨用户读取执行记录"
+          description={`目标用户：${breakGlassUsername || breakGlassUserID.slice(0, 8)} · Run ${runId.slice(0, 12)}`}
+          actions={
+            <Link to="/audit" className="inline-flex h-10 items-center rounded-lg border border-line-strong bg-paper-raised px-4 text-sm text-ink hover:border-accent">
+              返回运行记录
+            </Link>
+          }
+        />
+        <Callout tone="warning" title="强制审计声明">
+          此操作仅返回脱敏后的步骤树、模型尝试与脱敏载荷（不包含凭证或原始会话），本次查阅的管理员身份与书面理由将强制写入目标 Run 的审计事件流。
+        </Callout>
+        <Card title="填写查阅理由">
+          <form className="flex flex-col gap-4" onSubmit={submitBreakGlass}>
+            <Field label="书面理由（必填）" hint="4–500 字，例如：排查用户反馈的工具调用超时故障（工单 #1024）。" error={breakGlassError}>
+              <Textarea
+                rows={4}
+                value={breakGlassReason}
+                onChange={(event) => setBreakGlassReason(event.target.value)}
+                maxLength={500}
+                required
+                placeholder="请写明排查工单号或具体运维原因"
+              />
+            </Field>
+            <div className="flex gap-2">
+              <Button type="submit" loading={breakGlassBusy} disabled={breakGlassReason.trim().length < 4}>
+                记录审计并读取记录
+              </Button>
+              <Link to="/audit" className="inline-flex h-10 items-center rounded-lg border border-line-strong px-4 text-sm text-muted hover:text-ink">
+                取消
+              </Link>
+            </div>
+          </form>
+        </Card>
+      </div>
+    );
+  }
+
+  if (!isBreakGlass && run.loading) {
     return <LoadingState label="正在加载处理记录" />;
   }
-  if (run.error || !run.data) {
-    return <ErrorBanner message={run.error ?? "处理记录不存在"} onRetry={run.reload} />;
+  if (!activeRun) {
+    return (
+      <div className="flex flex-col gap-4">
+        <ErrorBanner message={run.error ?? "处理记录不存在"} onRetry={isBreakGlass ? undefined : run.reload} />
+        {user?.role === "admin" && !isBreakGlass ? (
+          <p className="text-xs text-muted">
+            如果这是其他用户的运行记录，请从<Link to="/audit" className="mx-1 text-accent underline">运行记录</Link>点击对应行的「特权审计」进入 Break-Glass 流程。
+          </p>
+        ) : null}
+      </div>
+    );
   }
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="运行记录"
-        title="这一次处理"
-        description={`边做边想 · 创建于 ${formatDateTime(run.data.created_at)} · 对话 ${run.data.session_id.slice(0, 8)}`}
+        eyebrow={isBreakGlass ? "管理员特权审计 · 只读" : "运行记录"}
+        title={isBreakGlass ? `跨用户审计：${breakGlassUsername || breakGlassUserID.slice(0, 8)}` : "这一次处理"}
+        description={`边做边想 · 创建于 ${formatDateTime(activeRun.created_at)} · 对话 ${activeRun.session_id.slice(0, 8)}`}
         actions={
           <>
-            <Link to={`/sessions/${run.data.session_id}`} className="inline-flex h-10 items-center rounded-lg border border-line-strong bg-paper-raised px-4 text-sm text-ink hover:border-accent">
-              返回对话
-            </Link>
-            {(run.data.status === "queued" || run.data.status === "running") ? (
-              <Button variant="secondary" loading={replayBusy} onClick={() => void replayRun()}>重新投递</Button>
-            ) : null}
+            {isBreakGlass ? (
+              <Link to="/audit" className="inline-flex h-10 items-center rounded-lg border border-line-strong bg-paper-raised px-4 text-sm text-ink hover:border-accent">
+                返回运行记录
+              </Link>
+            ) : (
+              <>
+                <Link to={`/sessions/${activeRun.session_id}`} className="inline-flex h-10 items-center rounded-lg border border-line-strong bg-paper-raised px-4 text-sm text-ink hover:border-accent">
+                  返回对话
+                </Link>
+                {(activeRun.status === "queued" || activeRun.status === "running") ? (
+                  <Button variant="secondary" loading={replayBusy} onClick={() => void replayRun()}>重新投递</Button>
+                ) : null}
+              </>
+            )}
             <Button variant="secondary" onClick={exportAudit}>导出详情 JSON</Button>
           </>
         }
       />
-      {steps.error ? <ErrorBanner message={steps.error} onRetry={steps.reload} /> : null}
-      {attempts.error ? <ErrorBanner message={attempts.error} onRetry={attempts.reload} /> : null}
+      {!isBreakGlass && steps.error ? <ErrorBanner message={steps.error} onRetry={steps.reload} /> : null}
+      {!isBreakGlass && attempts.error ? <ErrorBanner message={attempts.error} onRetry={attempts.reload} /> : null}
 
       <div className="grid gap-4 md:grid-cols-4">
         {[
-          ["状态", <Badge key="status" tone={statusTone(run.data.status)}>{statusLabel(run.data.status)}</Badge>],
-          ["尝试次数", String(run.data.attempt_no)],
-          ["当前步骤", String(run.data.current_step_seq)],
-          ["耗时", formatDuration(run.data.started_at, run.data.finished_at)],
+          ["状态", <Badge key="status" tone={statusTone(activeRun.status)}>{statusLabel(activeRun.status)}</Badge>],
+          ["尝试次数", String(activeRun.attempt_no)],
+          ["当前步骤", String(activeRun.current_step_seq)],
+          ["耗时", formatDuration(activeRun.started_at, activeRun.finished_at)],
         ].map(([label, value]) => (
           <div key={label as string} className="rounded-xl border border-line bg-paper-raised px-4 py-3">
             <p className="text-[11px] uppercase tracking-wider text-muted">{label}</p>
@@ -213,15 +338,15 @@ export default function RunPage() {
           </div>
         ))}
       </div>
-      {run.data.error_message ? (
-        <ErrorBanner message={`${run.data.error_code ?? "error"}：${run.data.error_message}`} />
+      {activeRun.error_message ? (
+        <ErrorBanner message={`${activeRun.error_code ?? "error"}：${activeRun.error_message}`} />
       ) : null}
       <nav aria-label="本页分区" className="flex flex-wrap gap-2 text-xs">
         {[
           ["#steps", "步骤明细"],
           ["#models", "模型使用记录"],
           ["#payloads", "输入与输出"],
-          ["#approvals", "工具审批"],
+          ...(!isBreakGlass ? [["#approvals", "工具审批"]] : []),
           ["#snapshot", "配置快照"],
         ].map(([href, label]) => (
           <a
@@ -235,7 +360,7 @@ export default function RunPage() {
       </nav>
       {replayError ? <ErrorBanner message={`重新投递失败：${replayError}`} /> : null}
 
-      {run.data.status === "reconciliation_required" ? (
+      {!isBreakGlass && activeRun.status === "reconciliation_required" ? (
         <Card
           title="需要人工对账"
           description="工具副作用结果未知，系统不会自动重试。请核对下游结果后填写说明并结案。"
@@ -256,7 +381,7 @@ export default function RunPage() {
         </Card>
       ) : null}
 
-      <Card id="steps" title="步骤明细" description="按顺序展示助手做了什么；失败与重试都会保留。">
+      <Card id="steps" title="步骤明细">
         {steps.loading ? (
           <LoadingState />
         ) : stepRows.length === 0 ? (
@@ -282,15 +407,17 @@ export default function RunPage() {
                   <div className="flex items-center gap-2 text-xs text-muted">
                     <span>调用 #{step.attempt_no}</span>
                     <span>{formatDuration(step.started_at, step.finished_at)}</span>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      loading={payloadBusy && payloadStepID === step.id}
-                      title="点击后会在下方展开输入输出；首次查看需要填写查看理由"
-                      onClick={() => void loadPayloads(step.id)}
-                    >
-                      查看输入输出
-                    </Button>
+                    {!isBreakGlass ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={payloadBusy && payloadStepID === step.id}
+                        title="点击后会在下方展开输入输出；首次查看需要填写查看理由"
+                        onClick={() => void loadPayloads(step.id)}
+                      >
+                        查看输入输出
+                      </Button>
+                    ) : null}
                   </div>
                 </div>
                 {step.error_code ? <p className="mt-2 text-xs text-rust">错误码：{step.error_code}</p> : null}
@@ -301,10 +428,10 @@ export default function RunPage() {
         )}
       </Card>
 
-      <Card id="models" collapsible defaultOpen={false} title="模型使用记录" description="每次调用用了哪个模型、花了多少 Token 与费用，以及失败后切换到哪个模型。">
-        {attempts.loading ? (
+      <Card id="models" collapsible defaultOpen={isBreakGlass} title="模型使用记录">
+        {!isBreakGlass && attempts.loading ? (
           <LoadingState />
-        ) : attempts.data && attempts.data.items.length > 0 ? (
+        ) : activeAttempts.length > 0 ? (
           <div className="admin-table-container overflow-x-auto">
             <table role="table" className="admin-table w-full min-w-[900px] text-left text-sm">
               <thead className="text-xs uppercase tracking-wide text-muted">
@@ -318,7 +445,7 @@ export default function RunPage() {
                 </tr>
               </thead>
               <tbody role="rowgroup" className="divide-y divide-line">
-                {attempts.data.items.map((attempt) => (
+                {activeAttempts.map((attempt) => (
                   <tr role="row" key={attempt.id}>
                     <td role="cell" data-row="main" className="py-3 pr-4">
                       <p className="text-ink">#{attempt.attempt_no}</p>
@@ -354,25 +481,27 @@ export default function RunPage() {
         title="查看输入与输出"
         description="这里保存模型请求、响应与工具读写的脱敏副本。查看需要填写理由，并会记入审计记录。"
       >
-        <div className="grid gap-4 md:grid-cols-[320px_1fr]">
-          <div className="flex flex-col gap-3">
-            <Field label="查看理由" error={reasonError}>
-              <Textarea
-                id="payload-reason"
-                className="min-h-20"
-                value={reason}
-                onChange={(event) => setReason(event.target.value)}
-                placeholder="例如：核对失败步骤的错误响应"
-              />
-            </Field>
-            <p className="text-xs leading-5 text-muted">先填写查看理由，再点击任意步骤的“查看输入输出”；点击后会自动定位到这里。敏感内容会按脱敏策略展示。</p>
-          </div>
+        <div className={cn("grid gap-4", !isBreakGlass && "md:grid-cols-[320px_1fr]")}>
+          {!isBreakGlass ? (
+            <div className="flex flex-col gap-3">
+              <Field label="查看理由" error={reasonError}>
+                <Textarea
+                  id="payload-reason"
+                  className="min-h-20"
+                  value={reason}
+                  onChange={(event) => setReason(event.target.value)}
+                  placeholder="例如：核对失败步骤的错误响应"
+                />
+              </Field>
+              <p className="text-xs leading-5 text-muted">先填写查看理由，再点击任意步骤的“查看输入输出”；点击后会自动定位到这里。敏感内容会按脱敏策略展示。</p>
+            </div>
+          ) : null}
           <div className="min-w-0">
-            {payloads.length === 0 ? (
-              <p className="text-xs text-muted">还没有加载输入输出。</p>
+            {activePayloads.length === 0 ? (
+              <p className="text-xs text-muted">{isBreakGlass ? "本次处理没有已落库的脱敏载荷。" : "还没有加载输入输出。"}</p>
             ) : (
               <div className="flex flex-col gap-3">
-                {payloads.map((payload) => (
+                {activePayloads.map((payload) => (
                   <article key={payload.id} className="rounded-lg border border-line bg-paper-deep/40 p-3">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
                       <Badge tone="info">{payload.type}</Badge>
@@ -392,40 +521,42 @@ export default function RunPage() {
         </div>
       </Card>
 
-      <Card id="approvals" collapsible defaultOpen={false} title="工具审批" description="展示风险等级、参数、决策人和执行结果。">
-        {approvals.data && approvals.data.items.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            {approvals.data.items.map((approval) => (
-              <article key={approval.id} className="rounded-lg border border-line bg-paper-deep/40 p-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm text-ink">{approval.tool_name}</span>
-                    <Badge tone={approval.risk_level === "high" ? "danger" : approval.risk_level === "medium" ? "warning" : "neutral"}>{approval.risk_level === "high" ? "高风险" : approval.risk_level === "medium" ? "需留意" : "低风险"}</Badge>
-                    <Badge tone={statusTone(approval.status)}>{statusLabel(approval.status)}</Badge>
+      {!isBreakGlass ? (
+        <Card id="approvals" collapsible defaultOpen={false} title="工具审批">
+          {approvals.data && approvals.data.items.length > 0 ? (
+            <div className="flex flex-col gap-3">
+              {approvals.data.items.map((approval) => (
+                <article key={approval.id} className="rounded-lg border border-line bg-paper-deep/40 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm text-ink">{approval.tool_name}</span>
+                      <Badge tone={approval.risk_level === "high" ? "danger" : approval.risk_level === "medium" ? "warning" : "neutral"}>{approval.risk_level === "high" ? "高风险" : approval.risk_level === "medium" ? "需留意" : "低风险"}</Badge>
+                      <Badge tone={statusTone(approval.status)}>{statusLabel(approval.status)}</Badge>
+                    </div>
+                    <span className="text-muted">{formatDateTime(approval.created_at)}</span>
                   </div>
-                  <span className="text-muted">{formatDateTime(approval.created_at)}</span>
-                </div>
-                {approval.arguments ? (
-                  <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-paper-raised p-2 font-mono text-[11px] text-muted">{JSON.stringify(approval.arguments, null, 2)}</pre>
-                ) : null}
-                {approval.error_message ? <p className={cn("mt-1", "text-rust")}>{approval.error_code}: {approval.error_message}</p> : null}
-              </article>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-muted">这次处理没有需要审批的工具调用。</p>
-        )}
-      </Card>
+                  {approval.arguments ? (
+                    <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-paper-raised p-2 font-mono text-[11px] text-muted">{JSON.stringify(approval.arguments, null, 2)}</pre>
+                  ) : null}
+                  {approval.error_message ? <p className={cn("mt-1", "text-rust")}>{approval.error_code}: {approval.error_message}</p> : null}
+                </article>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-muted">这次处理没有需要审批的工具调用。</p>
+          )}
+        </Card>
+      ) : null}
 
-      <Card id="snapshot" collapsible defaultOpen={false} title="当时的配置快照" description="这次处理开始时冻结的助手与选模规则，用于事后复现。">
+      <Card id="snapshot" collapsible defaultOpen={false} title="配置快照">
         <div className="grid gap-3 md:grid-cols-2">
           <div>
             <p className="mb-1 text-xs font-medium text-ink-soft">助手配置</p>
-            <pre className="max-h-64 overflow-auto rounded border border-line bg-paper-raised p-3 font-mono text-[11px] text-muted">{JSON.stringify(run.data.config_snapshot, null, 2)}</pre>
+            <pre className="max-h-64 overflow-auto rounded border border-line bg-paper-raised p-3 font-mono text-[11px] text-muted">{JSON.stringify(activeRun.config_snapshot, null, 2)}</pre>
           </div>
           <div>
             <p className="mb-1 text-xs font-medium text-ink-soft">选模规则</p>
-            <pre className="max-h-64 overflow-auto rounded border border-line bg-paper-raised p-3 font-mono text-[11px] text-muted">{JSON.stringify(run.data.model_policy_snapshot, null, 2)}</pre>
+            <pre className="max-h-64 overflow-auto rounded border border-line bg-paper-raised p-3 font-mono text-[11px] text-muted">{JSON.stringify(activeRun.model_policy_snapshot, null, 2)}</pre>
           </div>
         </div>
       </Card>

@@ -43,6 +43,10 @@ func registerPlatformRoutes(mux *http.ServeMux, auth *authHTTPHandler, platform 
 	// 管理员接口：Provider、模型目录、路由策略、Skill 与 MCP。
 	// 内置工具目录对所有已认证用户只读，用于 Agent 创建时选择绑定。
 	handle("GET /api/v1/builtin-tools", handler.listBuiltinTools)
+	// 租户只读目录：普通登录用户编排助手时读取已发布策略、已发布平台技能与已启用 MCP 摘要（不含敏感内网地址与凭据）。
+	handle("GET /api/v1/catalog/model-policies", handler.listCatalogPolicies)
+	handle("GET /api/v1/catalog/skills", handler.listCatalogSkills)
+	handle("GET /api/v1/catalog/mcps", handler.listCatalogMCPs)
 	handleWrite("POST /api/v1/providers", "llm_provider", handler.createProvider)
 	handle("GET /api/v1/providers", handler.listProviders)
 	handle("GET /api/v1/providers/{id}", handler.getProvider)
@@ -186,18 +190,27 @@ func registerPlatformRoutes(mux *http.ServeMux, auth *authHTTPHandler, platform 
 		handle("GET /api/v1/memory/export", handler.exportMemory)
 		handle("GET /api/v1/account/export", handler.exportAccount)
 	}
-	// 飞书机器人注册与助手绑定：注册仅管理员可写，绑定要求助手已发布。
+	// 飞书机器人注册与助手绑定：/admin/feishu-bots* 严格仅管理员可用，/feishu/* 供租户自助管理本人机器人。
 	if platform.FeishuBots != nil && platform.FeishuBotBindings != nil {
-		handle("GET /api/v1/admin/feishu-bots", handler.listFeishuBots)
-		handleWrite("POST /api/v1/admin/feishu-bots", "feishu_bot", handler.createFeishuBot)
-		handle("GET /api/v1/admin/feishu-bots/{id}", handler.getFeishuBot)
-		handleReveal("POST /api/v1/admin/feishu-bots/{id}/reveal-credential", handler.revealFeishuBotCredential)
-		handleWrite("PUT /api/v1/admin/feishu-bots/{id}", "feishu_bot", handler.updateFeishuBot)
-		handleWrite("DELETE /api/v1/admin/feishu-bots/{id}", "feishu_bot", handler.deleteFeishuBot)
-		handleWrite("POST /api/v1/admin/feishu-bots/{id}/test", "feishu_bot", handler.testFeishuBot)
+		adminOnly := func(endpoint http.HandlerFunc) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				if err := biz.RequireAdmin(requestPrincipal(r)); err != nil {
+					writePlatformError(w, err)
+					return
+				}
+				endpoint(w, r)
+			}
+		}
+		handle("GET /api/v1/admin/feishu-bots", adminOnly(handler.listFeishuBots))
+		handleWrite("POST /api/v1/admin/feishu-bots", "feishu_bot", adminOnly(handler.createFeishuBot))
+		handle("GET /api/v1/admin/feishu-bots/{id}", adminOnly(handler.getFeishuBot))
+		handleReveal("POST /api/v1/admin/feishu-bots/{id}/reveal-credential", adminOnly(handler.revealFeishuBotCredential))
+		handleWrite("PUT /api/v1/admin/feishu-bots/{id}", "feishu_bot", adminOnly(handler.updateFeishuBot))
+		handleWrite("DELETE /api/v1/admin/feishu-bots/{id}", "feishu_bot", adminOnly(handler.deleteFeishuBot))
+		handleWrite("POST /api/v1/admin/feishu-bots/{id}/test", "feishu_bot", adminOnly(handler.testFeishuBot))
 		// 多租户 SaaS：普通用户可创建与管理自己的机器人，归属与操作权限由 biz 层校验。
 		handleWrite("POST /api/v1/feishu/bots", "feishu_bot", handler.createFeishuBot)
-		// 租户自助视图：只返回归属当前用户的机器人，管理员返回全部。
+		// 租户自助视图：只返回归属当前用户的机器人（管理员也只看到本人归属的机器人）。
 		handle("GET /api/v1/feishu/my-bots", handler.listMyFeishuBots)
 		handle("GET /api/v1/feishu/bots", handler.listFeishuBotOptions)
 		handleReveal("POST /api/v1/feishu/bots/{id}/reveal-credential", handler.revealFeishuBotCredential)
@@ -650,16 +663,34 @@ func (h *platformHTTPHandler) testFeishuBot(w http.ResponseWriter, r *http.Reque
 	writePlatformResult(w, http.StatusOK, map[string]any{"ok": result.OK, "message": result.Message}, nil)
 }
 
-// listFeishuBots 处理 GET /api/v1/admin/feishu-bots：列出机器人及绑定助手。
+// listFeishuBots 处理 GET /api/v1/admin/feishu-bots：管理员跨租户列出全部机器人及绑定助手。
 func (h *platformHTTPHandler) listFeishuBots(w http.ResponseWriter, r *http.Request) {
-	bots, err := h.service.FeishuBots.List(r.Context(), requestPrincipal(r))
+	bots, err := h.service.FeishuBots.ListAll(r.Context(), requestPrincipal(r))
 	writePlatformResult(w, http.StatusOK, map[string]any{"items": mapItems(bots, feishuBotResponse)}, err)
 }
 
-// listMyFeishuBots 处理 GET /api/v1/feishu/my-bots：返回当前用户归属的机器人，管理员返回全部。
+// listMyFeishuBots 处理 GET /api/v1/feishu/my-bots：只返回归属当前用户的机器人。
 func (h *platformHTTPHandler) listMyFeishuBots(w http.ResponseWriter, r *http.Request) {
-	bots, err := h.service.FeishuBots.List(r.Context(), requestPrincipal(r))
+	bots, err := h.service.FeishuBots.ListMine(r.Context(), requestPrincipal(r))
 	writePlatformResult(w, http.StatusOK, map[string]any{"items": mapItems(bots, feishuBotResponse)}, err)
+}
+
+// listCatalogPolicies 处理 GET /api/v1/catalog/model-policies：返回已发布的选模策略供普通用户编排助手。
+func (h *platformHTTPHandler) listCatalogPolicies(w http.ResponseWriter, r *http.Request) {
+	policies, err := h.service.Policies.ListPublished(r.Context(), requestPrincipal(r))
+	writePlatformResult(w, http.StatusOK, map[string]any{"items": mapItems(policies, policyResponse)}, err)
+}
+
+// listCatalogSkills 处理 GET /api/v1/catalog/skills：返回已发布平台技能的脱敏摘要供普通用户选择。
+func (h *platformHTTPHandler) listCatalogSkills(w http.ResponseWriter, r *http.Request) {
+	skills, err := h.service.Skills.ListPublished(r.Context(), requestPrincipal(r))
+	writePlatformResult(w, http.StatusOK, map[string]any{"items": mapItems(skills, catalogSkillResponse)}, err)
+}
+
+// listCatalogMCPs 处理 GET /api/v1/catalog/mcps：返回已启用平台 MCP 的脱敏摘要（不含内网地址与凭据信息）。
+func (h *platformHTTPHandler) listCatalogMCPs(w http.ResponseWriter, r *http.Request) {
+	mcps, err := h.service.MCPs.ListEnabled(r.Context(), requestPrincipal(r))
+	writePlatformResult(w, http.StatusOK, map[string]any{"items": mapItems(mcps, catalogMCPResponse)}, err)
 }
 
 // listFeishuBotOptions 处理 GET /api/v1/feishu/bots：返回当前用户可绑定的机器人。
@@ -1046,7 +1077,19 @@ func (h *platformHTTPHandler) adminDeleteAgent(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	err := h.service.Agents.AdminDelete(r.Context(), requestPrincipal(r), id)
+	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct {
+			Reason string `json:"reason"`
+		}
+		if !decodeJSON(w, r, &body, 4096) {
+			return
+		}
+		if trimmed := strings.TrimSpace(body.Reason); trimmed != "" {
+			reason = trimmed
+		}
+	}
+	err := h.service.Agents.AdminDelete(r.Context(), requestPrincipal(r), id, reason)
 	writePlatformResult(w, http.StatusOK, map[string]any{"deleted": true}, err)
 }
 
@@ -1503,6 +1546,23 @@ func mcpResponse(mcp biz.MCP) map[string]any {
 		"key_version": mcp.KeyVersion, "risk_level": mcp.RiskLevel, "status": mcp.Status,
 		"tool_timeouts": mcp.ToolTimeouts,
 		"created_at":    mcp.CreatedAt, "updated_at": mcp.UpdatedAt,
+	}
+}
+
+// catalogSkillResponse 构造普通用户编排助手可见的平台技能摘要（不含完整系统提示词正文）。
+func catalogSkillResponse(skill biz.SkillTemplate) map[string]any {
+	return map[string]any{
+		"id": skill.ID, "name": skill.Name, "version": skill.Version, "description": skill.Description,
+		"status": skill.Status, "bundle": bundleResponse(skill.Bundle),
+		"created_at": skill.CreatedAt, "updated_at": skill.UpdatedAt,
+	}
+}
+
+// catalogMCPResponse 构造普通用户编排助手可见的平台 MCP 摘要（隐去内网 endpoint 与认证细节）。
+func catalogMCPResponse(mcp biz.MCP) map[string]any {
+	return map[string]any{
+		"id": mcp.ID, "name": mcp.Name, "risk_level": mcp.RiskLevel, "status": mcp.Status,
+		"created_at": mcp.CreatedAt, "updated_at": mcp.UpdatedAt,
 	}
 }
 

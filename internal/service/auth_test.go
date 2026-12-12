@@ -233,6 +233,7 @@ func TestSetUserRoleGuardsAndAudit(t *testing.T) {
 			return nil
 		},
 	)
+	fixture.tokens.EXPECT().RevokeAllUserTokens(gomock.Any(), target.ID, gomock.Any(), gomock.Any()).Return(nil)
 	if err := fixture.service.SetUserRole(context.Background(), admin, target.ID, biz.RoleAdmin, "promote"); err != nil {
 		t.Fatal(err)
 	}

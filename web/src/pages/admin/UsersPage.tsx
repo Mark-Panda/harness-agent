@@ -54,7 +54,7 @@ export default function UsersPage() {
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
   const [resetResult, setResetResult] = useState<{ user: AdminUser; token: string; expiresAt: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"token" | "link" | null>(null);
 
   const [roleTarget, setRoleTarget] = useState<{ user: AdminUser; role: Role } | null>(null);
   const [roleBusy, setRoleBusy] = useState(false);
@@ -152,14 +152,17 @@ export default function UsersPage() {
     }
   };
 
-  const copyToken = async () => {
+  const copyToken = async (mode: "token" | "link") => {
     if (!resetResult) {
       return;
     }
+    const text = mode === "link"
+      ? `${window.location.origin}/reset-password?token=${encodeURIComponent(resetResult.token)}`
+      : resetResult.token;
     try {
-      await navigator.clipboard.writeText(resetResult.token);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      await navigator.clipboard.writeText(text);
+      setCopied(mode);
+      window.setTimeout(() => setCopied(null), 1500);
     } catch {
       setActionError("复制失败，请手动选择令牌文本。");
     }
@@ -168,9 +171,7 @@ export default function UsersPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="平台设置 · 账号"
         title="用户管理"
-        description="查看账号状态、邀请新用户、处理离职或异常账号。禁用会立即撤销该账号的全部登录令牌。"
         actions={<Button aria-haspopup="dialog" onClick={() => setFormOpen(true)}>邀请用户</Button>}
       />
 
@@ -206,7 +207,7 @@ export default function UsersPage() {
 
       <Card
         title="账号目录"
-        description={`本页 ${items.length} 个账号，按创建时间倒序。`}
+        description={`本页 ${items.length} 个`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <form
@@ -276,9 +277,9 @@ export default function UsersPage() {
                           <RowMenu name={user.username}>
                             {user.status === "disabled" ? (
                               <MenuItem onClick={() => void changeStatus(user, "active", "")}>启用</MenuItem>
-                            ) : (
+                            ) : user.id !== currentUser?.id ? (
                               <MenuItem danger onClick={() => { setStatusTarget(user); setReason(""); setStatusError(null); }}>禁用</MenuItem>
-                            )}
+                            ) : null}
                             <MenuItem icon="edit" onClick={() => { setResetTarget(user); setResetError(null); }}>重置密码</MenuItem>
                             {user.id !== currentUser?.id ? (
                               <MenuItem
@@ -319,9 +320,10 @@ export default function UsersPage() {
       {resetResult ? (
         <Callout tone="warning" title={`「${resetResult.user.username}」的改密令牌（只显示这一次）`}>
           <p className="break-all font-mono text-xs text-ink">{resetResult.token}</p>
-          <p className="mt-2 text-xs text-muted">有效期至 {formatDateTime(resetResult.expiresAt)}。请通过安全渠道交给对方，并让对方立即使用。</p>
-          <div className="mt-3 flex gap-2">
-            <Button size="sm" variant="secondary" onClick={() => void copyToken()}>{copied ? "已复制" : "复制令牌"}</Button>
+          <p className="mt-2 text-xs text-muted">有效期至 {formatDateTime(resetResult.expiresAt)}。对方可在登录页点击“使用重置令牌重设密码”或直接打开重置链接完成改密。</p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" onClick={() => void copyToken("link")}>{copied === "link" ? "已复制链接" : "复制重置链接"}</Button>
+            <Button size="sm" variant="secondary" onClick={() => void copyToken("token")}>{copied === "token" ? "已复制令牌" : "复制令牌"}</Button>
             <Button size="sm" variant="ghost" onClick={() => setResetResult(null)}>关闭</Button>
           </div>
         </Callout>
@@ -349,7 +351,7 @@ export default function UsersPage() {
       <ConfirmDialog
         open={roleTarget !== null}
         title={`${roleTarget?.role === "admin" ? "设为管理员" : "降为普通用户"}：${roleTarget?.user.username ?? ""}？`}
-        description={roleTarget?.role === "admin" ? "管理员可以访问平台设置、用户管理与全部配置。请确认对方确实需要这些权限。" : "降级后对方将无法访问平台设置与用户管理，但已有对话和数据会保留。"}
+        description={roleTarget?.role === "admin" ? "管理员可以访问管理后台、用户管理与全部配置。请确认对方确实需要这些权限。" : "降级后对方将无法访问管理后台与用户管理，但已有对话和数据会保留。"}
         confirmLabel="确认调整"
         tone={roleTarget?.role === "admin" ? "primary" : "danger"}
         busy={roleBusy}

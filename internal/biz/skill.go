@@ -279,6 +279,24 @@ func (s *SkillService) List(ctx context.Context, principal Principal) ([]SkillTe
 	return s.repo.ListSkills(ctx)
 }
 
+// ListPublished 列出已发布的平台 Skill 模板，供登录用户在助手编排中选择。
+func (s *SkillService) ListPublished(ctx context.Context, principal Principal) ([]SkillTemplate, error) {
+	if principal.UserID == uuid.Nil {
+		return nil, ErrForbidden
+	}
+	all, err := s.repo.ListSkills(ctx)
+	if err != nil {
+		return nil, err
+	}
+	published := make([]SkillTemplate, 0, len(all))
+	for _, skill := range all {
+		if skill.Status == SkillPublished {
+			published = append(published, skill)
+		}
+	}
+	return published, nil
+}
+
 // validateSkill 校验名称、模板长度、状态与参数 JSON 大小。
 func validateSkill(skill *SkillTemplate) error {
 	skill.Name = strings.TrimSpace(skill.Name)

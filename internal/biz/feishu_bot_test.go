@@ -307,9 +307,13 @@ func TestFeishuBotServiceRevealCredential(t *testing.T) {
 	if err != nil || !revealed.Configured || revealed.Value != "app-secret" {
 		t.Fatalf("owner reveal = %#v, %v", revealed, err)
 	}
-	revealed, err = service.RevealCredential(context.Background(), admin, bot.ID, "verification_token")
+	// 跨租户管理员不得直接解密查看其他用户的私有飞书应用密钥。
+	if _, err := service.RevealCredential(context.Background(), admin, bot.ID, "verification_token"); !errors.Is(err, biz.ErrForbidden) {
+		t.Fatalf("cross-tenant admin reveal error = %v, want forbidden", err)
+	}
+	revealed, err = service.RevealCredential(context.Background(), owner, bot.ID, "verification_token")
 	if err != nil || !revealed.Configured || revealed.Value != "verification-secret" {
-		t.Fatalf("admin reveal = %#v, %v", revealed, err)
+		t.Fatalf("owner verification_token reveal = %#v, %v", revealed, err)
 	}
 	revealed, err = service.RevealCredential(context.Background(), owner, bot.ID, "encrypt_key")
 	if err != nil || revealed.Configured || revealed.Value != "" {
@@ -317,6 +321,17 @@ func TestFeishuBotServiceRevealCredential(t *testing.T) {
 	}
 	if len(audit.events) != 3 {
 		t.Fatalf("reveal audit count = %d", len(audit.events))
+	}
+	// 管理员查看归属自己的机器人密钥仍然允许并记录审计事件。
+	adminBot, err := service.Create(context.Background(), admin, biz.FeishuBotInput{
+		Name: "管理员机器人", AppID: "cli_admin_reveal", AppSecret: "admin-secret", Status: biz.FeishuBotEnabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revealed, err = service.RevealCredential(context.Background(), admin, adminBot.ID, "app_secret")
+	if err != nil || !revealed.Configured || revealed.Value != "admin-secret" {
+		t.Fatalf("admin self-owned bot reveal = %#v, %v", revealed, err)
 	}
 	for index, field := range []string{"app_secret", "verification_token", "encrypt_key"} {
 		event := audit.events[index]
@@ -334,7 +349,7 @@ func TestFeishuBotServiceRevealCredential(t *testing.T) {
 	if _, err := service.RevealCredential(context.Background(), other, bot.ID, "app_secret"); !errors.Is(err, biz.ErrForbidden) {
 		t.Fatalf("cross-tenant reveal error = %v", err)
 	}
-	if len(audit.events) != 3 {
+	if len(audit.events) != 4 {
 		t.Fatalf("failed reveal must not append success audit: %#v", audit.events)
 	}
 }

@@ -4,6 +4,7 @@ import { AdminRoute, AppShell, ProtectedRoute } from "./components/AppShell";
 import { EmptyState } from "./components/ui";
 import { ToastProvider } from "./components/Toast";
 import { AuthProvider } from "./lib/auth";
+import { ThemeProvider } from "./lib/theme";
 import AgentWizardPage from "./pages/AgentWizardPage";
 import AgentsPage from "./pages/AgentsPage";
 import AuditPage from "./pages/AuditPage";
@@ -13,10 +14,12 @@ import HomePage from "./pages/HomePage";
 import LoginPage from "./pages/LoginPage";
 import MemoryGraphPage from "./pages/MemoryGraphPage";
 import RegisterPage from "./pages/RegisterPage";
+import ResetPasswordPage from "./pages/ResetPasswordPage";
 import RunPage from "./pages/RunPage";
 import SessionsPage from "./pages/SessionsPage";
 import UserSkillsPage from "./pages/UserSkillsPage";
 import AdminAgentsPage from "./pages/admin/AdminAgentsPage";
+import AdminOverviewPage from "./pages/admin/AdminOverviewPage";
 import MCPsPage from "./pages/admin/MCPsPage";
 import ModelsPage from "./pages/admin/ModelsPage";
 import PoliciesPage from "./pages/admin/PoliciesPage";
@@ -29,6 +32,7 @@ export const appRoutes = createRoutesFromElements(
   <>
     <Route path="/login" element={<LoginPage />} />
     <Route path="/register" element={<RegisterPage />} />
+    <Route path="/reset-password" element={<ResetPasswordPage />} />
     <Route
       element={
         <ProtectedRoute>
@@ -47,6 +51,7 @@ export const appRoutes = createRoutesFromElements(
       <Route path="/sessions/:sessionId" element={<ChatPage />} />
       <Route path="/audit" element={<AuditPage />} />
       <Route path="/runs/:runId" element={<RunPage />} />
+      <Route path="/admin" element={<AdminRoute><AdminOverviewPage /></AdminRoute>} />
       <Route path="/admin/providers" element={<AdminRoute><ProvidersPage /></AdminRoute>} />
       <Route path="/admin/models" element={<AdminRoute><ModelsPage /></AdminRoute>} />
       <Route path="/admin/policies" element={<AdminRoute><PoliciesPage /></AdminRoute>} />
@@ -64,10 +69,12 @@ const browserRouter = createBrowserRouter(appRoutes);
 
 export default function App({ router = browserRouter }: { router?: typeof browserRouter } = {}) {
   return (
-    <AuthProvider>
-      <ToastProvider>
-        <RouterProvider router={router} />
-      </ToastProvider>
-    </AuthProvider>
+    <ThemeProvider>
+      <AuthProvider>
+        <ToastProvider>
+          <RouterProvider router={router} />
+        </ToastProvider>
+      </AuthProvider>
+    </ThemeProvider>
   );
 }

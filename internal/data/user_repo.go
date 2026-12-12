@@ -168,7 +168,21 @@ func (r *UserRepository) ListUsers(ctx context.Context, filter biz.UserFilter, l
 	return page, nil
 }
 
-// UpdateUserRole 更新目标用户角色并与审计事件同事务提交。
+// CountActiveAdmins 返回系统中处于活跃状态的管理员人数，用于防止误禁用/降级/删除最后一位管理员。
+func (r *UserRepository) CountActiveAdmins(ctx context.Context) (int64, error) {
+	var count int64
+	err := WithScope(ctx, r.appDB, Scope{System: true}, func(tx *gorm.DB) error {
+		return tx.Model(&userModel{}).
+			Where("role = ? AND status = ?", string(biz.RoleAdmin), string(biz.UserStatusActive)).
+			Count(&count).Error
+	})
+	if err != nil {
+		return 0, fmt.Errorf("count active admins: %w", err)
+	}
+	return count, nil
+}
+
+// UpdateUserRole 更新目标用户角色、提升凭据版本并与审计事件同事务提交。
 // 角色校验由应用服务层完成；数据库层仍通过 RLS 限定只能更新目标用户自身行。
 func (r *UserRepository) UpdateUserRole(ctx context.Context, userID uuid.UUID, role biz.Role, event biz.OutboxEvent) error {
 	if userID == uuid.Nil || role != biz.RoleUser && role != biz.RoleAdmin {
@@ -183,7 +197,9 @@ func (r *UserRepository) UpdateUserRole(ctx context.Context, userID uuid.UUID, r
 	updatedAt := time.Now().UTC()
 	err := WithScope(ctx, r.appDB, Scope{UserID: userID}, func(tx *gorm.DB) error {
 		result := tx.Model(&userModel{}).Where("id = ?", userID).Updates(map[string]any{
-			"role": string(role), "updated_at": updatedAt,
+			"role":               string(role),
+			"credential_version": gorm.Expr("credential_version + 1"),
+			"updated_at":         updatedAt,
 		})
 		if result.Error != nil {
 			return result.Error

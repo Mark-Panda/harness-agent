@@ -520,11 +520,22 @@ export function ErrorBanner({ message, onRetry }: { message: string; onRetry?: (
   );
 }
 
-export function LoadingState({ label = "加载中" }: { label?: string }) {
+export function LoadingState({ label = "加载中", rows = 3 }: { label?: string; rows?: number }) {
   return (
-    <div role="status" className="flex items-center gap-3 rounded-lg border border-line bg-paper-raised px-4 py-6 text-sm text-muted">
-      <span aria-hidden className="size-4 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-      {label}
+    <div role="status" aria-live="polite" className="flex flex-col gap-3 rounded-xl border border-line bg-paper-raised p-4">
+      <div className="flex items-center gap-2.5 text-xs text-muted">
+        <span aria-hidden className="size-3.5 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+        <span>{label}</span>
+      </div>
+      <div aria-hidden="true" className="flex flex-col gap-2.5">
+        {Array.from({ length: Math.max(1, rows) }).map((_, index) => (
+          <div key={index} className="flex items-center gap-3 rounded-lg bg-paper p-3">
+            <span className="h-3.5 w-1/4 animate-pulse rounded bg-paper-deep" />
+            <span className="h-3.5 w-2/5 animate-pulse rounded bg-paper-deep" />
+            <span className="ml-auto h-3.5 w-16 animate-pulse rounded bg-paper-deep" />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

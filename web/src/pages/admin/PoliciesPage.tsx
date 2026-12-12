@@ -1,6 +1,8 @@
 // 选模规则：用“主选 + 替补”的排班方式替代 JSON 配置，降低理解成本。
 import { useState } from "react";
+import { AdminSetupStepper } from "../../components/AdminSetupStepper";
 import { FormDrawer } from "../../components/FormDrawer";
+import { Icon } from "../../components/Icon";
 import { useToast } from "../../components/Toast";
 import { Badge, Button, Callout, Card, ConfirmDialog, EmptyState, ErrorBanner, Field, Input, LoadingState, MenuItem, PageHeader, Pager, RowMenu, Select } from "../../components/ui";
 import { ApiError, mutate, requestJSON } from "../../lib/api";
@@ -127,7 +129,6 @@ function PolicyForm({ initial, models, onSaved, onCancel }: { initial: ModelPoli
   return (
     <FormDrawer
       title={initial ? `编辑「${initial.name}」` : "新建选模规则"}
-      description="先排主选，再按顺序添加替补。系统遇到失败、超时或熔断时会自动切换到下一个。"
       submitLabel={initial ? "保存修改" : "创建规则"}
       busy={busy}
       dirty={JSON.stringify(form) !== JSON.stringify(initialForm)}
@@ -137,16 +138,13 @@ function PolicyForm({ initial, models, onSaved, onCancel }: { initial: ModelPoli
       onSubmit={submit}
       onCancel={onCancel}
     >
-      <Field label="规则名称" hint="例如“日常任务”“高精度长文档”。给助手选择时你会看到这个名字。">
-        <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={128} autoFocus placeholder="给规则起个容易记住的名字" />
+      <Field label="规则名称">
+        <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={128} autoFocus placeholder="例如：日常任务、高精度长文档" />
       </Field>
 
       <div className="rounded-lg border border-line bg-paper-deep/30 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <p className="text-sm font-medium text-ink">模型出场顺序</p>
-            <p className="mt-1 text-xs leading-5 text-muted">第 1 个是主选，其余依序替补。用「上移」「下移」调整顺序。</p>
-          </div>
+          <p className="text-sm font-medium text-ink">模型出场顺序（主选 → 替补）</p>
           <Badge tone="neutral">{form.candidates.length} 个候选</Badge>
         </div>
 
@@ -291,9 +289,17 @@ export default function PoliciesPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"" | "draft" | "published" | "archived">("");
 
   const items = policies.data?.items ?? [];
-  const paging = useClientPage(items, 10);
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredItems = items.filter((policy) => {
+    if (statusFilter && policy.status !== statusFilter) return false;
+    if (!normalizedSearch) return true;
+    return `${policy.name} v${policy.version}`.toLowerCase().includes(normalizedSearch);
+  });
+  const paging = useClientPage(filteredItems, 10);
 
   const runAction = async (action: () => Promise<unknown>) => {
     setBusy(true);
@@ -381,15 +387,14 @@ export default function PoliciesPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        eyebrow="平台设置"
         title="选模规则"
-        description="把模型想成值班表：先安排主选，再排替补。助手遇到模型失败或熔断时，会按这个顺序自动切换。大多数情况用默认值即可；上下文下限与附加规则在表单的“高级选项”里调整。"
         actions={<Button onClick={() => setEditing("new")} disabled={!hasModels}>新建规则</Button>}
       />
+      <AdminSetupStepper current={3} />
 
       {!hasModels ? (
         <Callout tone="warning" title="先登记模型">
-          还没有可用的生成模型。请先到“平台设置 → 可用模型”登记并核验至少一个模型，再回来创建规则。
+          还没有可用的生成模型。请先到“管理后台 → 可用模型”登记并核验至少一个模型，再回来创建规则。
         </Callout>
       ) : null}
 
@@ -459,19 +464,47 @@ export default function PoliciesPage() {
 
       <Card
         title="已有规则"
-        description={`状态为“已发布”的规则才能被助手选择。共 ${items.length} 条。`}
+        description={
+          normalizedSearch || statusFilter
+            ? `筛选命中 ${filteredItems.length} / 共 ${items.length} 条`
+            : `共 ${items.length} 条`
+        }
         actions={
-          selected.size > 0 ? (
-            <>
-              <span className="text-xs text-muted">已选 {selected.size} 项</span>
-              <Button size="sm" variant="danger" onClick={() => setBatchOpen(true)}>批量删除</Button>
-            </>
-          ) : null
+          <div className="flex flex-wrap items-center gap-2">
+            {selected.size > 0 ? (
+              <>
+                <span className="text-xs text-muted">已选 {selected.size} 项</span>
+                <Button size="sm" variant="danger" onClick={() => setBatchOpen(true)}>批量删除</Button>
+              </>
+            ) : null}
+            <div className="relative w-40">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
+              <Input
+                value={search}
+                onChange={(event) => { setSearch(event.target.value); paging.setPage(1); }}
+                placeholder="搜索规则名称"
+                aria-label="搜索选模规则"
+                className="pl-8"
+              />
+            </div>
+            <div className="w-28">
+              <Select
+                value={statusFilter}
+                onChange={(event) => { setStatusFilter(event.target.value as "" | "draft" | "published" | "archived"); paging.setPage(1); }}
+                aria-label="按状态筛选规则"
+              >
+                <option value="">全部状态</option>
+                <option value="published">已发布</option>
+                <option value="draft">草稿</option>
+                <option value="archived">已归档</option>
+              </Select>
+            </div>
+          </div>
         }
       >
         {policies.loading && !policies.data ? (
           <LoadingState />
-        ) : policies.data && policies.data.items.length > 0 ? (
+        ) : filteredItems.length > 0 ? (
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-2 text-xs text-muted">
               <input type="checkbox" checked={allSelected} onChange={toggleAll} aria-label="全选当前页规则" />
@@ -540,7 +573,7 @@ export default function PoliciesPage() {
             action={<Button size="sm" onClick={() => setEditing("new")} disabled={!hasModels}>新建规则</Button>}
           />
         )}
-        <Pager page={paging.page} totalPages={paging.totalPages} total={items.length} busy={policies.loading} onChange={paging.setPage} />
+        <Pager page={paging.page} totalPages={paging.totalPages} total={filteredItems.length} busy={policies.loading} onChange={paging.setPage} />
       </Card>
 
       <ConfirmDialog
