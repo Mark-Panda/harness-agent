@@ -130,23 +130,47 @@ func (c *ClientCache) Get(ctx context.Context, key string, build func(context.Co
 		c.evictLocked()
 		c.mu.Unlock()
 
-		client, err := build(ctx)
-		var tools []Tool
-		if err == nil {
-			tools, err = client.ListTools(ctx)
-		}
-
-		c.mu.Lock()
-		ready := entry.ready
-		if err != nil {
-			// 发现失败不缓存，下一次调用重新尝试。
-			delete(c.entries, key)
-		} else {
-			entry.client, entry.tools, entry.expires = client, tools, time.Now().Add(c.ttl)
-			entry.ready = nil
-		}
-		close(ready)
-		c.mu.Unlock()
+		var (
+			client *Client
+			tools  []Tool
+			err    error
+		)
+		completed := false
+		func() {
+			defer func() {
+				if !completed {
+					c.mu.Lock()
+					if c.entries[key] == entry {
+						delete(c.entries, key)
+					}
+					if entry.ready != nil {
+						close(entry.ready)
+						entry.ready = nil
+					}
+					c.mu.Unlock()
+				}
+			}()
+			client, err = build(ctx)
+			if err == nil {
+				tools, err = client.ListTools(ctx)
+			}
+			c.mu.Lock()
+			ready := entry.ready
+			if err != nil {
+				// 仅在仍为当前占位条目时清理，避免误删并发 Invalidate 后重建的新条目。
+				if c.entries[key] == entry {
+					delete(c.entries, key)
+				}
+			} else {
+				entry.client, entry.tools, entry.expires = client, tools, time.Now().Add(c.ttl)
+				entry.ready = nil
+			}
+			if ready != nil {
+				close(ready)
+			}
+			completed = true
+			c.mu.Unlock()
+		}()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -164,6 +188,21 @@ func (c *ClientCache) Invalidate(key string) {
 		entry.client.CloseIdleConnections()
 	}
 	delete(c.entries, key)
+	c.mu.Unlock()
+}
+
+// InvalidateAll 清空全部缓存客户端（在 MCP 配置变更或删除时调用，避免陈旧连接滞留至 TTL 到期）。
+func (c *ClientCache) InvalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	for key, entry := range c.entries {
+		if entry != nil && entry.client != nil {
+			entry.client.CloseIdleConnections()
+		}
+		delete(c.entries, key)
+	}
 	c.mu.Unlock()
 }
 

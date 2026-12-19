@@ -495,6 +495,8 @@ func (w *MemoryEmbedWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 解析任务、读取来源消息并按索引版本批量写入向量，全程续约并遵守 fencing 租约。
 func (w *MemoryEmbedWorker) handle(ctx context.Context, job Job) {
+	ctx, endSpan := startJobSpan(ctx, "job.memory_embed", job)
+	defer endSpan()
 	finishJob := beginJob()
 	defer finishJob("done")
 	runCtx, lease := beginJobLease(ctx, w.jobs, job, w.config.WorkerID, w.config.Lease, w.config.Heartbeat, w.clock)
@@ -566,8 +568,7 @@ func (w *MemoryEmbedWorker) handle(ctx context.Context, job Job) {
 		}
 		if err := w.embedMessages(runCtx, task.UserID, task.SessionID, index, task.MessageIDs, lease, newJobWriteFence(job, w.config.WorkerID)); err != nil {
 			if errors.Is(err, ErrEmbeddingModelUnavailable) {
-				// 确定性不可用：完成任务避免无意义重试，同时通知维护循环暂停回填，
-				// 防止每次维护都重复入队同一批未向量化消息。
+				// 确定性不可用：完成任务避免无意义重试并暂停回填；恢复后回填会通过 rearmTerminalBackfillJob 重新激活。
 				if w.health != nil {
 					w.health.MarkEmbeddingUnavailable(w.clock().Add(embeddingUnavailableBackoff))
 				}

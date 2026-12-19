@@ -1,0 +1,43 @@
+# OpenSandbox 本地开发配置（配合 docker-compose.opensandbox.yml 使用）
+# OpenSandbox Docker 运行时仅在 network_mode = "bridge" 下支持挂载 egress sidecar 执行 networkPolicy；
+# 默认 bridge 网络本身与 postgres / redis / app 所在的 compose default 网络隔离，同时由 egress sidecar
+# 放行公网并拦截私网与云元数据地址，由 opensandbox 服务端代理 execd 数据面。
+# 警告：docker 运行时挂载 /var/run/docker.sock 仅限本地开发，生产请使用 Kubernetes（gVisor / Kata / Firecracker）。
+
+[server]
+host = "0.0.0.0"
+port = 8080
+max_sandbox_timeout_seconds = 86400
+
+[proxy]
+# OpenSandbox Server 运行在 Compose 容器内，沙箱容器在宿主机 bridge 网络上发布端口，
+# 须通过 [docker].host_ip ("host.docker.internal") 经宿主机端口转发访问 execd 与 egress sidecar。
+resolve_internal = false
+
+[log]
+level = "INFO"
+
+[runtime]
+type = "docker"
+execd_image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:latest"
+
+[store]
+type = "sqlite"
+path = "/tmp/opensandbox.db"
+
+[docker]
+network_mode = "bridge"
+host_ip = "host.docker.internal"
+port_range_min = 40000
+port_range_max = 60000
+drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+no_new_privileges = true
+pids_limit = 512
+
+[ingress]
+mode = "direct"
+
+[egress]
+image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:latest"
+mode = "dns"
+readiness_timeout_seconds = 30.0

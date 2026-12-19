@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Mark-Panda/harness-agent/internal/biz"
+	"github.com/Mark-Panda/harness-agent/internal/platform/observability"
 	"github.com/google/uuid"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -505,7 +506,11 @@ func (r *JobRepository) EnqueueSkillSynthesis(ctx context.Context, task biz.Skil
 	if availableAt.IsZero() {
 		availableAt = time.Now().UTC()
 	}
-	payload, err := json.Marshal(biz.EncodeSkillSynthesisTask(task))
+	taskPayload := biz.EncodeSkillSynthesisTask(task)
+	if carrier := observability.InjectTraceCarrier(ctx); len(carrier) > 0 {
+		taskPayload["trace"] = carrier
+	}
+	payload, err := json.Marshal(taskPayload)
 	if err != nil {
 		return err
 	}

@@ -36,7 +36,7 @@ export interface Provider {
   name: string;
   provider_type: string;
   base_url: string;
-  key_version: number;
+  key_version: string;
   status: ProviderStatus;
   data_region: string;
   created_at: string;
@@ -250,7 +250,7 @@ export interface MCP {
   name: string;
   endpoint: string;
   auth_type: string;
-  key_version: number;
+  key_version: string;
   risk_level: string;
   status: MCPStatus;
   tool_timeouts: Record<string, number>;
@@ -276,6 +276,7 @@ export interface MCPTool {
 }
 
 export type AgentMode = "react";
+export type AgentApprovalMode = "require_approval" | "auto";
 export type AgentStatus = "draft" | "published" | "disabled" | "archived";
 
 // FeishuBotStatus 飞书机器人启停状态。
@@ -335,6 +336,7 @@ export interface Agent {
   name: string;
   description: string;
   mode: AgentMode;
+  approval_mode: AgentApprovalMode;
   model_policy_id: string | null;
   model_policy_version: number | null;
   version: number;
@@ -354,6 +356,7 @@ export interface AgentInput {
   name: string;
   description: string;
   mode: AgentMode;
+  approval_mode: AgentApprovalMode;
   model_policy_id: string | null;
   model_policy_version: number | null;
   skill_ids: string[];
@@ -379,6 +382,7 @@ export interface AgentSnapshotRevision {
 
 export type SessionStatus = "active" | "archived" | "deleted";
 export type SessionSource = "web" | "feishu" | "api";
+export type SessionMemoryPolicy = "private" | "group" | "disabled";
 
 export interface Session {
   id: string;
@@ -386,6 +390,7 @@ export interface Session {
   title: string;
   source: SessionSource;
   status: SessionStatus;
+  memory_policy?: SessionMemoryPolicy;
   version: number;
   last_message_at: string | null;
   created_at: string;
@@ -458,6 +463,7 @@ export interface AdminAgent {
   name: string;
   description: string;
   mode: AgentMode;
+  approval_mode?: AgentApprovalMode;
   status: AgentStatus;
   version: number;
   model_policy_id: string | null;

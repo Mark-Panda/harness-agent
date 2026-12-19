@@ -16,9 +16,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
 	"github.com/Mark-Panda/harness-agent/pkg/mcp"
+	"github.com/Mark-Panda/harness-agent/pkg/sandbox"
 	"github.com/Mark-Panda/harness-agent/pkg/skillpkg"
 	"github.com/google/uuid"
 )
@@ -43,10 +45,17 @@ const (
 type SkillExecutionConfig struct {
 	// AllowLocalExecution 是否允许在本机进程执行脚本；生产必须为 false。
 	AllowLocalExecution bool
+	// AllowSandboxExecution 是否允许把技能包上传到支持技能脚本的隔离沙箱（如 OpenSandbox）中执行。
+	AllowSandboxExecution bool
 	// Timeout 单次执行超时，零值使用默认值。
 	Timeout time.Duration
 	// MaxOutputBytes 单次输出截断上限，零值使用默认值。
 	MaxOutputBytes int
+}
+
+// scriptExecutionEnabled 判断当前环境是否允许暴露并执行技能包脚本（本机开发或隔离沙箱）。
+func (c SkillExecutionConfig) scriptExecutionEnabled() bool {
+	return c.AllowLocalExecution || c.AllowSandboxExecution
 }
 
 // normalize 补齐脚本执行默认配置。
@@ -91,22 +100,41 @@ func (w *ExecutionWorker) prepareSkillTools(ctx context.Context, run Run) (react
 	if len(files) == 0 {
 		return nil, "", noop, nil
 	}
-	skills, cleanup, err := materializeSkillBundles(files)
-	if err != nil {
-		w.logger.Warn("materialize skill bundles failed; continuing without skill tools", "run_id", run.ID, "error", err)
-		return nil, "", noop, nil
-	}
 	config := w.config.SkillExecution.normalize()
 	if w.config.RequireSandboxForHighRisk {
-		// 技能脚本依赖 Worker 本地临时目录，无法走远端 MCP 沙箱；强制沙箱模式下必须关闭本地脚本执行。
+		// 强制沙箱模式下始终禁止本机进程执行；若已接入支持技能脚本的真沙箱（如 OpenSandbox），则改为沙箱内执行。
 		config.AllowLocalExecution = false
+		config.AllowSandboxExecution = sandboxSupportsSkillScripts(w.sandbox)
+	} else if sandboxSupportsSkillScripts(w.sandbox) {
+		// 显式配置了支持技能脚本的沙箱时，即使未开启强制模式也优先走沙箱执行，避免静默落回应用进程。
+		config.AllowLocalExecution = false
+		config.AllowSandboxExecution = true
+	}
+	// 仅在本机进程执行脚本启用时落盘到 /tmp；只读与沙箱路径全部直接读取内存中的 skill.Files，避免无谓 tmpfs 抖动。
+	var (
+		skills  []*skillRuntime
+		cleanup func()
+	)
+	if config.AllowLocalExecution {
+		skills, cleanup, err = materializeSkillBundles(files)
+		if err != nil {
+			w.logger.Warn("materialize skill bundles failed; continuing without skill tools", "run_id", run.ID, "error", err)
+			return nil, "", noop, nil
+		}
+	} else {
+		skills, err = loadSkillBundlesInMemory(files)
+		if err != nil {
+			w.logger.Warn("load skill bundles failed; continuing without skill tools", "run_id", run.ID, "error", err)
+			return nil, "", noop, nil
+		}
+		cleanup = noop
 	}
 	registry := newSkillToolRegistry(skills, config, w.skillExecSem)
 	if len(registry.specs) == 0 {
 		cleanup()
 		return nil, "", noop, nil
 	}
-	return registry, skillResourcePrompt(skills, config), cleanup, nil
+	return registry, skillResourcePromptWithApproval(skills, config, snapshotApprovalMode(run) == AgentApprovalAuto), cleanup, nil
 }
 
 // snapshotBoundSkills 从 Run 快照读取平台与用户技能绑定。
@@ -148,6 +176,33 @@ func skillIDs(skills []snapshotSkill) []uuid.UUID {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// loadSkillBundlesInMemory 在内存中组装技能视图（不落盘 /tmp），供只读与沙箱执行复用。
+func loadSkillBundlesInMemory(files []SkillBundleFile) ([]*skillRuntime, error) {
+	grouped := map[string]*skillRuntime{}
+	order := make([]string, 0)
+	for _, file := range files {
+		if _, err := joinSkillRoot("/virtual", file.Path); err != nil {
+			return nil, err
+		}
+		key := string(file.Owner) + ":" + file.SkillID.String()
+		skill, exists := grouped[key]
+		if !exists {
+			skill = &skillRuntime{
+				ID: file.SkillID, Name: file.SkillName, Owner: file.Owner,
+				Files: map[string]SkillBundleFile{},
+			}
+			grouped[key] = skill
+			order = append(order, key)
+		}
+		skill.Files[file.Path] = file
+	}
+	result := make([]*skillRuntime, 0, len(order))
+	for _, key := range order {
+		result = append(result, grouped[key])
+	}
+	return result, nil
 }
 
 // materializeSkillBundles 把技能包文件写入隔离的临时目录，返回可执行视图。
@@ -230,7 +285,7 @@ func newSkillToolRegistry(skills []*skillRuntime, config SkillExecutionConfig, g
 	}
 	add(&skillTool{kind: skillToolList, skills: skills, config: config})
 	add(&skillTool{kind: skillToolRead, skills: skills, config: config})
-	if config.AllowLocalExecution && hasExecutableScript(skills) {
+	if config.scriptExecutionEnabled() && hasExecutableScript(skills) {
 		add(&skillTool{kind: skillToolRun, skills: skills, config: config, sem: make(chan struct{}, 1), globalSem: globalSem})
 	}
 	return registry
@@ -379,7 +434,7 @@ func (t *skillTool) invokeList(arguments json.RawMessage) (json.RawMessage, erro
 			file := skill.Files[name]
 			files = append(files, map[string]any{
 				"path": file.Path, "size": file.SizeBytes, "script": file.IsScript, "mime": file.MIME,
-				"executable": file.IsScript && file.ExecutionEnabled && t.config.AllowLocalExecution && skillpkg.Interpreter(file.Path) != "",
+				"executable": file.IsScript && file.ExecutionEnabled && t.config.scriptExecutionEnabled() && skillpkg.Interpreter(file.Path) != "",
 			})
 		}
 		payload = append(payload, map[string]any{
@@ -402,12 +457,68 @@ func (t *skillTool) invokeRead(arguments json.RawMessage) (json.RawMessage, erro
 	if len(file.Content) > MaxSkillFileReadBytes {
 		return nil, fmt.Errorf("%w: file exceeds the read limit", ErrSkillBundleUnsupported)
 	}
-	if !skillpkg.IsTextMIME(file.MIME) {
-		return nil, fmt.Errorf("%w: only text files can be read", ErrSkillBundleUnsupported)
+	if !skillpkg.IsTextMIME(file.MIME) || !utf8.Valid(file.Content) {
+		return nil, fmt.Errorf("%w: only UTF-8 text files can be read", ErrSkillBundleUnsupported)
 	}
 	return json.Marshal(map[string]any{
 		"skill": skill.Name, "path": file.Path, "mime": file.MIME, "content": string(file.Content),
 	})
+}
+
+// buildSandboxScriptTarget 校验参数并打包技能包文件，供 OpenSandbox 等隔离沙箱执行。
+func (t *skillTool) buildSandboxScriptTarget(arguments json.RawMessage) (*sandbox.SkillScriptTarget, error) {
+	if t.kind != skillToolRun {
+		return nil, fmt.Errorf("%w: only skill_run_script can be forwarded to sandbox", ErrSkillBundleUnsupported)
+	}
+	var request skillRunArguments
+	if err := json.Unmarshal(arguments, &request); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	skill, file, err := t.resolveFile(request.Skill, request.Path)
+	if err != nil {
+		return nil, err
+	}
+	interpreter := skillpkg.Interpreter(file.Path)
+	if !file.IsScript || interpreter == "" {
+		return nil, fmt.Errorf("%w: file is not an executable script", ErrSkillBundleUnsupported)
+	}
+	if !file.ExecutionEnabled {
+		return nil, fmt.Errorf("%w: script execution is disabled for this skill", ErrSkillBundleUnsupported)
+	}
+	if len(request.Args) > maxSkillScriptArgs {
+		return nil, fmt.Errorf("too many script arguments: %d", len(request.Args))
+	}
+	for _, arg := range request.Args {
+		if len(arg) > maxSkillScriptArgBytes || strings.ContainsRune(arg, 0) {
+			return nil, fmt.Errorf("script argument is invalid")
+		}
+	}
+	paths := make([]string, 0, len(skill.Files))
+	for name := range skill.Files {
+		paths = append(paths, name)
+	}
+	sort.Strings(paths)
+	bundleFiles := make([]sandbox.SkillFile, 0, len(paths))
+	for _, name := range paths {
+		entry := skill.Files[name]
+		mode := 0o644
+		if entry.IsScript {
+			mode = 0o700
+		}
+		bundleFiles = append(bundleFiles, sandbox.SkillFile{
+			Path:    entry.Path,
+			Content: append([]byte(nil), entry.Content...),
+			Mode:    mode,
+		})
+	}
+	return &sandbox.SkillScriptTarget{
+		SkillID:     skill.ID,
+		SkillName:   skill.Name,
+		ScriptPath:  file.Path,
+		Interpreter: interpreter,
+		Args:        append([]string(nil), request.Args...),
+		Files:       bundleFiles,
+	}, nil
 }
 
 // invokeRun 执行技能包内脚本；启动后的超时或取消表示副作用未知，必须进入人工对账。
@@ -626,13 +737,22 @@ func (b *truncatingBuffer) Truncated() bool {
 	return b.truncated
 }
 
-// skillResourcePrompt 生成注入系统提示的技能资源清单。
+// skillResourcePrompt 生成注入系统提示的技能资源清单（默认需要审批文案）。
 func skillResourcePrompt(skills []*skillRuntime, config SkillExecutionConfig) string {
+	return skillResourcePromptWithApproval(skills, config, false)
+}
+
+// skillResourcePromptWithApproval 根据助手审批模式生成技能资源清单提示。
+func skillResourcePromptWithApproval(skills []*skillRuntime, config SkillExecutionConfig, autoApprove bool) string {
 	var builder strings.Builder
 	builder.WriteString("\n\n## Skill 资源文件\n")
 	builder.WriteString("已绑定的技能包含以下文件；需要查看内容时调用 skill_read_file。")
-	if config.AllowLocalExecution && hasExecutableScript(skills) {
-		builder.WriteString("脚本可通过 skill_run_script 执行，该操作需要人工审批。")
+	if config.scriptExecutionEnabled() && hasExecutableScript(skills) {
+		if autoApprove {
+			builder.WriteString("脚本可通过 skill_run_script 自动执行（当前助手为全自动模式，无需人工审批）。")
+		} else {
+			builder.WriteString("脚本可通过 skill_run_script 执行，该操作需要人工审批。")
+		}
 	} else {
 		builder.WriteString("当前环境不允许执行技能脚本，只能读取文本资源。")
 	}

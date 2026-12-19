@@ -1,0 +1,108 @@
+# 本地一键启用 OpenSandbox 真沙箱 + 内置 sandbox-runner（高风险 MCP 代理）覆盖配置：
+#   docker compose -f docker-compose.yml -f docker-compose.opensandbox.yml up --build -d
+#
+# 说明：
+# - 在 macOS (Docker Desktop) 与 Linux 宿主机均可直接运行。
+# - 所有内置工具（shell_exec / http_request / fs_*）与技能脚本（skill_run_script）
+#   均在 OpenSandbox 独立容器内执行，按 (user_id, session_id) 隔离与复用。
+# - 高风险 MCP 通过独立 sandbox-runner 服务（/execute/mcp）代理执行，应用进程不直接持有执行入口。
+# - 本地开发允许沙箱访问公网（http_request / pip install / curl 等），网络层面沙箱容器运行在 Docker 默认
+#   bridge 网络（与 postgres / redis / app 所在的 Compose default 网络隔离），并通过 egress sidecar +
+#   egress_deny 屏蔽私网与云元数据地址（可通过 OPENSANDBOX_EGRESS_DENY 覆盖）。
+# - 安全提醒：挂载 /var/run/docker.sock 仅限本地开发调试！生产环境严禁挂载宿主 docker.sock，
+#   请改用 Kubernetes 后端（gVisor / Kata / Firecracker）、启用 HTTPS 与 API Key，且生产环境强制
+#   default_network_action=deny。
+
+services:
+  opensandbox:
+    image: ${OPENSANDBOX_SERVER_IMAGE:-sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/server:latest}
+    restart: unless-stopped
+    command: ["--config", "/etc/opensandbox/config.toml"]
+    volumes:
+      # 仅限本地开发：生产严禁挂载 docker.sock，须改用 K8s gVisor / Kata / Firecracker 运行时。
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./deploy/sandbox/opensandbox.dev.toml:/etc/opensandbox/config.toml:ro
+    environment:
+      # 仅限本地开发免 API Key 启动；生产必须移除并配置 server.api_key。
+      OPENSANDBOX_INSECURE_SERVER: "YES"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8090:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  sandbox-runner:
+    build:
+      context: .
+    restart: unless-stopped
+    entrypoint: ["/app/harness-sandbox-runner"]
+    environment:
+      APP_ENV: ${APP_ENV:-dev}
+      DATABASE_URL: postgres://harness_app:${POSTGRES_PASSWORD:-harness}@postgres:5432/harness?sslmode=disable
+      AUTH_DATABASE_URL: postgres://harness_auth:${POSTGRES_PASSWORD:-harness}@postgres:5432/harness?sslmode=disable
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-harness}
+      JWT_SIGNING_KEY_ID: dev
+      JWT_SIGNING_KEY_SECRET: ${JWT_SIGNING_KEY_SECRET:-dev-only-jwt-secret-01234567890123456789}
+      REFRESH_TOKEN_PEPPER: ${REFRESH_TOKEN_PEPPER:-dev-only-refresh-pepper-0123456789012345}
+      AUDIT_PSEUDONYM_KEY: ${AUDIT_PSEUDONYM_KEY:-dev-only-audit-key-01234567890123456789}
+      CREDENTIAL_ENCRYPTION_KEY_ID: dev
+      CREDENTIAL_ENCRYPTION_KEY_SECRET: ${CREDENTIAL_ENCRYPTION_KEY_SECRET:-dev-only-credential-key-01234567}
+      MCP_ALLOW_PRIVATE_ENDPOINTS: ${MCP_ALLOW_PRIVATE_ENDPOINTS:-true}
+      SANDBOX_RUNNER_ADDR: 0.0.0.0:8081
+      SANDBOX_RUNNER_TOKEN: ${SANDBOX_RUNNER_TOKEN:-dev-only-sandbox-runner-token}
+      SANDBOX_RUNNER_OPENSANDBOX_ENDPOINT: http://opensandbox:8080
+      SANDBOX_RUNNER_ALLOW_INSECURE_BACKEND: "true"
+      OPENSANDBOX_IMAGE: ${OPENSANDBOX_IMAGE:-sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/code-interpreter:v1.0.1}
+      OPENSANDBOX_USE_SERVER_PROXY: "true"
+      OPENSANDBOX_NETWORK_DEFAULT: ${OPENSANDBOX_NETWORK_DEFAULT:-allow}
+      OPENSANDBOX_EGRESS_ALLOW: ${OPENSANDBOX_EGRESS_ALLOW:-}
+      OPENSANDBOX_EGRESS_DENY: ${OPENSANDBOX_EGRESS_DENY:-169.254.0.0/16,100.100.100.200/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10}
+      OTEL_SERVICE_NAME: ${SANDBOX_RUNNER_OTEL_SERVICE_NAME:-harness-sandbox-runner}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      opensandbox:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/health | grep -q '\"status\":\"ok\"'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    environment:
+      SANDBOX_PROVIDER: ${SANDBOX_PROVIDER:-opensandbox}
+      SANDBOX_REQUIRED: "true"
+      SANDBOX_ENDPOINT: ${SANDBOX_ENDPOINT:-http://opensandbox:8080}
+      SANDBOX_ALLOW_INSECURE: "true"
+      SANDBOX_SKILL_SCRIPTS: ${SANDBOX_SKILL_SCRIPTS:-true}
+      OPENSANDBOX_IMAGE: ${OPENSANDBOX_IMAGE:-sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/code-interpreter:v1.0.1}
+      # Docker Compose 内网场景通过 OpenSandbox Server 代理数据面访问容器内 execd，
+      # 沙箱容器无需暴露端口给 app，也无法访问 postgres / redis。
+      OPENSANDBOX_USE_SERVER_PROXY: "true"
+      # 本地开发允许沙箱访问公网（http_request / pip install 等），同时屏蔽私网与云元数据地址。
+      OPENSANDBOX_NETWORK_DEFAULT: ${OPENSANDBOX_NETWORK_DEFAULT:-allow}
+      OPENSANDBOX_EGRESS_ALLOW: ${OPENSANDBOX_EGRESS_ALLOW:-}
+      OPENSANDBOX_EGRESS_DENY: ${OPENSANDBOX_EGRESS_DENY:-169.254.0.0/16,100.100.100.200/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10}
+      # 高风险 MCP 经由独立 sandbox-runner 代理执行。
+      OPENSANDBOX_MCP_PROXY_ENDPOINT: ${OPENSANDBOX_MCP_PROXY_ENDPOINT:-http://sandbox-runner:8081}
+      OPENSANDBOX_MCP_PROXY_TOKEN: ${OPENSANDBOX_MCP_PROXY_TOKEN:-dev-only-sandbox-runner-token}
+    depends_on:
+      opensandbox:
+        condition: service_healthy
+      sandbox-runner:
+        condition: service_healthy

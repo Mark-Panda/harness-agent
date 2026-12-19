@@ -33,6 +33,45 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// StringList 支持 YAML 列表或逗号分隔字符串（便于通过环境变量注入列表）。
+type StringList []string
+
+// UnmarshalYAML 解析 YAML 序列或逗号分隔标量并去除空白项。
+func (s *StringList) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		raw := strings.TrimSpace(node.Value)
+		if raw == "" {
+			*s = nil
+			return nil
+		}
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		*s = out
+		return nil
+	case yaml.SequenceNode:
+		var items []string
+		if err := node.Decode(&items); err != nil {
+			return err
+		}
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		*s = out
+		return nil
+	default:
+		return fmt.Errorf("string list must be a sequence or comma-separated scalar")
+	}
+}
+
 type Config struct {
 	Environment   string              `yaml:"environment"`
 	Server        ServerConfig        `yaml:"server"`
@@ -54,6 +93,10 @@ type QuotasConfig struct {
 	MaxAgentsPerUser int `yaml:"max_agents_per_user"`
 	// MaxSessionsPerUser 单用户会话总数上限。
 	MaxSessionsPerUser int `yaml:"max_sessions_per_user"`
+	// MaxUserSkillsPerUser 单用户自定义技能总数上限；零值默认 50。
+	MaxUserSkillsPerUser int `yaml:"max_user_skills_per_user"`
+	// MaxUserSkillBytesPerUser 单用户技能包总存储字节上限；零值默认 50 MiB。
+	MaxUserSkillBytesPerUser int64 `yaml:"max_user_skill_bytes_per_user"`
 }
 
 type ServerConfig struct {
@@ -213,13 +256,73 @@ type SkillExecutionConfig struct {
 	MaxOutputBytes int `yaml:"max_output_bytes"`
 }
 
+// SandboxProvider 定义沙箱后端实现类型。
+const (
+	// SandboxProviderHTTP 传统自托管 HTTP Sandbox Runner（默认，保持向后兼容）。
+	SandboxProviderHTTP = "http"
+	// SandboxProviderOpenSandbox 集成 OpenSandbox（Docker / K8s gVisor / Kata / Firecracker）。
+	SandboxProviderOpenSandbox = "opensandbox"
+)
+
+// OpenSandboxConfig 配置 OpenSandbox Provider 连接与实例策略。
+type OpenSandboxConfig struct {
+	// Image 容器镜像 URI，默认 opensandbox/code-interpreter:v1.0.1。
+	Image string `yaml:"image"`
+	// WorkspaceDir 沙箱内工作目录，默认 /workspace。
+	WorkspaceDir string `yaml:"workspace_dir"`
+	// TTL 沙箱实例租期，默认 15m。
+	TTL Duration `yaml:"ttl"`
+	// ReadyTimeout 等待沙箱启动就绪超时，默认 30s。
+	ReadyTimeout Duration `yaml:"ready_timeout"`
+	// CPULimit 单个沙箱 CPU 上限，默认 "1"。
+	CPULimit string `yaml:"cpu_limit"`
+	// MemoryLimit 单个沙箱内存上限，默认 "512Mi"。
+	MemoryLimit string `yaml:"memory_limit"`
+	// UseServerProxy 是否经由 OpenSandbox Server 代理数据面。
+	UseServerProxy bool `yaml:"use_server_proxy"`
+	// EndpointHostRewrite 端点主机名重写（如 Docker 下 host.docker.internal）。
+	EndpointHostRewrite map[string]string `yaml:"endpoint_host_rewrite"`
+	// DefaultNetworkAction 出站默认策略：""（等价于 deny）、"deny" 或 "allow"；生产环境强制要求 "deny"。
+	DefaultNetworkAction string `yaml:"default_network_action"`
+	// EgressAllow 允许出站的域名/IP/CIDR 列表（default_network_action=deny 时生效）。
+	EgressAllow StringList `yaml:"egress_allow"`
+	// EgressDeny 拒绝出站的域名/IP/CIDR 列表（default_network_action=allow 时用于屏蔽内网与云元数据地址）。
+	EgressDeny StringList `yaml:"egress_deny"`
+	// MCPProxyEndpoint 可选高风险 MCP 代理 HTTP 端点（复用 /execute/mcp 契约）。
+	MCPProxyEndpoint string `yaml:"mcp_proxy_endpoint"`
+	// MCPProxyToken 高风险 MCP 代理认证令牌。
+	MCPProxyToken string `yaml:"mcp_proxy_token"`
+}
+
+// SandboxRunnerServerConfig 配置仓库内置独立 sandbox-runner 服务（承接 /execute、/execute/mcp 与 /release）。
+type SandboxRunnerServerConfig struct {
+	// Address HTTP 监听地址，默认 0.0.0.0:8081。
+	Address string `yaml:"addr"`
+	// Token 入站 Bearer 认证令牌；启动 sandbox-runner 时必须提供。
+	Token string `yaml:"token"`
+	// TLS 可选 HTTPS 服务端证书配置。
+	TLS HTTPTLSConfig `yaml:"tls"`
+	// OpenSandboxEndpoint 可选后端 OpenSandbox Server 端点；配置后 /execute 与 /release 转发至 OpenSandbox。
+	OpenSandboxEndpoint string `yaml:"opensandbox_endpoint"`
+	// OpenSandboxAPIKey 后端 OpenSandbox API Key。
+	OpenSandboxAPIKey string `yaml:"opensandbox_api_key"`
+	// AllowInsecureBackend 是否允许明文 HTTP 连接后端 OpenSandbox。
+	AllowInsecureBackend bool `yaml:"allow_insecure_backend"`
+	// MCPAllowPrivateNetwork 是否允许 /execute/mcp 访问 RFC1918 内网 MCP 端点。
+	MCPAllowPrivateNetwork bool `yaml:"mcp_allow_private_network"`
+	// MaxRequestBytes 入站请求体上限，默认 16MB（需容纳技能包上传）。
+	MaxRequestBytes int64 `yaml:"max_request_bytes"`
+}
+
 // SandboxConfig 配置高风险工具 Sandbox Runner。
 type SandboxConfig struct {
+	// Provider 沙箱后端类型：http（默认）或 opensandbox。
+	Provider string `yaml:"provider"`
 	// RequireForHighRisk 高风险工具必须在独立 Sandbox Runner 中执行。
 	RequireForHighRisk bool `yaml:"require_for_high_risk"`
-	// Endpoint Sandbox Runner HTTP 端点。
+	// Endpoint Sandbox Runner / OpenSandbox Server HTTP 端点。
 	Endpoint string `yaml:"endpoint"`
-	// Token 出口认证令牌。
+	// Token 出口认证令牌（http 为 Bearer Token；opensandbox 为 OPEN-SANDBOX-API-KEY）。
 	Token string `yaml:"token"`
 	// AllowInsecure 是否允许明文 HTTP，仅限内网调试。
 	AllowInsecure bool `yaml:"allow_insecure"`
@@ -227,6 +330,21 @@ type SandboxConfig struct {
 	Timeout Duration `yaml:"timeout"`
 	// MaxResponseBytes 响应最大字节数。
 	MaxResponseBytes int64 `yaml:"max_response_bytes"`
+	// SkillScripts 当 provider=http 时声明远端 Runner 支持 skill_script 与 /release 生命周期接口。
+	SkillScripts bool `yaml:"skill_scripts"`
+	// OpenSandbox 当 provider=opensandbox 时的详细配置。
+	OpenSandbox OpenSandboxConfig `yaml:"opensandbox"`
+	// Runner 仓库内置 sandbox-runner 独立服务端的启动配置。
+	Runner SandboxRunnerServerConfig `yaml:"runner"`
+}
+
+// NormalizedProvider 返回规范化后的沙箱 Provider；缺省为 http。
+func (c SandboxConfig) NormalizedProvider() string {
+	provider := strings.ToLower(strings.TrimSpace(c.Provider))
+	if provider == "" {
+		return SandboxProviderHTTP
+	}
+	return provider
 }
 
 // MemoryConfig 是会话记忆缓存与摘要配置。
@@ -483,7 +601,16 @@ type ExecutionRecordsConfig struct {
 }
 
 type ObservabilityConfig struct {
-	IncludeExecutionPayloads bool `yaml:"include_execution_payloads"`
+	IncludeExecutionPayloads bool          `yaml:"include_execution_payloads"`
+	Tracing                  TracingConfig `yaml:"tracing"`
+}
+
+// TracingConfig 配置 OpenTelemetry SDK 链路追踪与 OTLP 导出。
+type TracingConfig struct {
+	ServiceName  string  `yaml:"service_name"`
+	OTLPEndpoint string  `yaml:"otlp_endpoint"`
+	Insecure     bool    `yaml:"insecure"`
+	SampleRatio  float64 `yaml:"sample_ratio"`
 }
 
 // LoggingConfig 配置结构化日志级别与输出格式；保留期由部署侧日志采集与轮转统一管理。
@@ -994,8 +1121,17 @@ func (c Config) Validate() error {
 		return fmt.Errorf("retention.execution_records and retention.audit_logs must be positive")
 	}
 	sandbox := c.Agent.Sandbox
-	if sandbox.RequireForHighRisk {
-		if strings.TrimSpace(sandbox.Endpoint) == "" || strings.TrimSpace(sandbox.Token) == "" {
+	sandboxProvider := sandbox.NormalizedProvider()
+	switch sandboxProvider {
+	case SandboxProviderHTTP, SandboxProviderOpenSandbox:
+	default:
+		return fmt.Errorf("unsupported agent.sandbox.provider %q", sandbox.Provider)
+	}
+	sandboxConfigured := strings.TrimSpace(sandbox.Endpoint) != ""
+	if sandbox.RequireForHighRisk || sandboxConfigured {
+		// http Runner 始终要求令牌；opensandbox 在非开发环境强制要求 API Key，开发环境允许配合 insecure server 留空。
+		requireToken := sandboxProvider == SandboxProviderHTTP || c.Environment != "development" || !sandbox.AllowInsecure
+		if !sandboxConfigured || (requireToken && strings.TrimSpace(sandbox.Token) == "") {
 			return fmt.Errorf("agent.sandbox endpoint and token are required when high-risk tools are enforced")
 		}
 		if sandbox.Timeout.Duration <= 0 || sandbox.MaxResponseBytes <= 0 {
@@ -1007,6 +1143,32 @@ func (c Config) Validate() error {
 		}
 		if parsed.Scheme != "https" && !sandbox.AllowInsecure {
 			return fmt.Errorf("agent.sandbox endpoint must use https unless allow_insecure is enabled")
+		}
+		if sandboxProvider == SandboxProviderOpenSandbox {
+			osb := sandbox.OpenSandbox
+			if osb.TTL.Duration != 0 && (osb.TTL.Duration < time.Minute || osb.TTL.Duration > 24*time.Hour) {
+				return fmt.Errorf("agent.sandbox.opensandbox.ttl must be within [1m, 24h]")
+			}
+			if osb.ReadyTimeout.Duration < 0 {
+				return fmt.Errorf("agent.sandbox.opensandbox.ready_timeout must not be negative")
+			}
+			switch strings.ToLower(strings.TrimSpace(osb.DefaultNetworkAction)) {
+			case "", "deny", "allow":
+			default:
+				return fmt.Errorf("agent.sandbox.opensandbox.default_network_action must be deny, allow or empty")
+			}
+			if strings.TrimSpace(osb.MCPProxyEndpoint) != "" {
+				if strings.TrimSpace(osb.MCPProxyToken) == "" {
+					return fmt.Errorf("agent.sandbox.opensandbox.mcp_proxy_token is required when mcp_proxy_endpoint is set")
+				}
+				mcpParsed, mcpErr := url.Parse(osb.MCPProxyEndpoint)
+				if mcpErr != nil || mcpParsed.Host == "" {
+					return fmt.Errorf("agent.sandbox.opensandbox.mcp_proxy_endpoint must be a valid URL")
+				}
+				if mcpParsed.Scheme != "https" && !sandbox.AllowInsecure {
+					return fmt.Errorf("agent.sandbox.opensandbox.mcp_proxy_endpoint must use https unless allow_insecure is enabled")
+				}
+			}
 		}
 	}
 	if c.Auth.JWTIssuer == "" || c.Auth.JWTSigningKeyID == "" || len(c.Auth.JWTSigningKeySecret) < 32 || len(c.Auth.RefreshTokenPepper) < 32 {
@@ -1069,6 +1231,12 @@ func (c Config) Validate() error {
 		// 生产环境禁止沙箱明文回退：Bearer 令牌与工具参数不能走未加密链路。
 		if c.Agent.Sandbox.AllowInsecure {
 			return fmt.Errorf("agent.sandbox.allow_insecure must be disabled in production")
+		}
+		// 生产环境使用 OpenSandbox 时强制默认禁止出网，只能通过 egress_allow 显式放行白名单。
+		if sandboxProvider == SandboxProviderOpenSandbox && (sandbox.RequireForHighRisk || sandboxConfigured) {
+			if strings.ToLower(strings.TrimSpace(sandbox.OpenSandbox.DefaultNetworkAction)) != "deny" {
+				return fmt.Errorf("agent.sandbox.opensandbox.default_network_action must be deny in production")
+			}
 		}
 	}
 	if err := c.validateCredentials(); err != nil {

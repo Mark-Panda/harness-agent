@@ -210,7 +210,7 @@ func (r *FactRepository) saveFact(ctx context.Context, fact biz.MemoryFact, expe
 			return nil
 		}
 		if lockErr == nil {
-			if err := tx.Model(&memoryFactModel{}).Where("id = ?", active.ID).
+			if err := tx.Model(&memoryFactModel{}).Where("id = ? AND user_id = ?", active.ID, fact.UserID).
 				Updates(map[string]any{"valid_to": now, "updated_at": now}).Error; err != nil {
 				return err
 			}

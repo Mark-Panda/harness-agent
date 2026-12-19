@@ -519,9 +519,14 @@ func (s *RunService) buildSnapshots(ctx context.Context, principal Principal, in
 	if err != nil {
 		return nil, nil, err
 	}
+	approvalMode := agent.ApprovalMode
+	if approvalMode == "" {
+		approvalMode = AgentApprovalRequired
+	}
 	configSnapshot := map[string]any{
 		"agent": map[string]any{
-			"name": agent.Name, "description": agent.Description, "mode": agent.Mode, "version": agent.Version,
+			"name": agent.Name, "description": agent.Description, "mode": agent.Mode,
+			"approval_mode": approvalMode, "version": agent.Version,
 		},
 		"published_snapshot": agent.ConfigSnapshot,
 	}

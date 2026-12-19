@@ -225,3 +225,98 @@ func TestClientRespectsContextTimeout(t *testing.T) {
 		t.Fatalf("timeout error = %v", err)
 	}
 }
+
+// TestClientLifecycleSkillScriptsAndRelease 验证启用 SkillScripts 后的技能脚本转发与 /release 生命周期接口。
+func TestClientLifecycleSkillScriptsAndRelease(t *testing.T) {
+	var releaseReqs []ReleaseRequest
+	var failRelease bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/execute":
+			var req Request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SkillScript == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"output":{"ok":true}}`))
+		case "/release":
+			if failRelease {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			var req ReleaseRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			releaseReqs = append(releaseReqs, req)
+			_, _ = w.Write([]byte(`{"released":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	// 未启用 SkillScripts 时为兼容模式：Release 为空操作且 SupportsSkillScripts=false。
+	legacy, err := NewClient(Config{Endpoint: server.URL, Token: "tok", AllowInsecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.SupportsSkillScripts() {
+		t.Fatal("legacy client should not report SupportsSkillScripts")
+	}
+	userID, sessionID := uuid.New(), uuid.New()
+	if err := legacy.ReleaseSession(context.Background(), userID, sessionID); err != nil {
+		t.Fatalf("legacy ReleaseSession = %v", err)
+	}
+	if err := legacy.ReleaseUser(context.Background(), userID); err != nil {
+		t.Fatalf("legacy ReleaseUser = %v", err)
+	}
+	if len(releaseReqs) != 0 {
+		t.Fatalf("legacy client should not call /release, got %d", len(releaseReqs))
+	}
+	_ = legacy.Close(context.Background())
+
+	// 启用 SkillScripts 后转发 skill_script 并调用 /release。
+	client, err := NewClient(Config{
+		Endpoint: server.URL, Token: "tok", AllowInsecure: true,
+		Timeout: 5 * time.Second, SkillScripts: true, AcquireGrace: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !client.SupportsSkillScripts() {
+		t.Fatal("expected SupportsSkillScripts=true")
+	}
+	resp, err := client.Execute(context.Background(), Request{
+		UserID: &userID, SessionID: &sessionID, Arguments: json.RawMessage(`{}`), TimeoutMS: 500,
+		SkillScript: &SkillScriptTarget{SkillID: uuid.New(), ScriptPath: "run.sh", Interpreter: "sh"},
+	})
+	if err != nil || !strings.Contains(string(resp.Output), `"ok":true`) {
+		t.Fatalf("skill execute = %+v, %v", resp, err)
+	}
+	if err := client.ReleaseSession(context.Background(), userID, sessionID); err != nil {
+		t.Fatalf("ReleaseSession = %v", err)
+	}
+	if err := client.ReleaseUser(context.Background(), userID); err != nil {
+		t.Fatalf("ReleaseUser = %v", err)
+	}
+	if err := client.ReleaseSession(context.Background(), uuid.Nil, sessionID); err != nil {
+		t.Fatalf("nil user ReleaseSession = %v", err)
+	}
+	if err := client.ReleaseUser(context.Background(), uuid.Nil); err != nil {
+		t.Fatalf("nil user ReleaseUser = %v", err)
+	}
+	if len(releaseReqs) != 2 || releaseReqs[0].SessionID == nil || *releaseReqs[0].SessionID != sessionID || releaseReqs[1].SessionID != nil {
+		t.Fatalf("unexpected release requests: %+v", releaseReqs)
+	}
+	failRelease = true
+	if err := client.ReleaseUser(context.Background(), userID); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("failed release err = %v, want ErrSandboxUnavailable", err)
+	}
+	_ = client.Close(context.Background())
+}

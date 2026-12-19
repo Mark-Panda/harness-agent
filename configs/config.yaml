@@ -104,8 +104,8 @@ agent:
     cancel_poll: 2s
     # 单次模型 HTTP 调用超时。
     request_timeout: 120s
-    # 单次模型调用的最大输出 Token 数。
-    max_output_tokens: 8192
+    # 单次模型调用的最大输出 Token 数；0 表示遵循模型目录中各模型配置的 max_output_tokens。
+    max_output_tokens: 0
     # 可重试错误的基础退避时长。
     backoff_base: 200ms
     # 指数退避的最大时长。
@@ -187,18 +187,55 @@ agent:
       max_results: 200
   # 高风险工具的 Sandbox Runner 配置。
   sandbox:
+    # 沙箱后端类型：http（默认，兼容自定义 HTTP Runner）或 opensandbox（推荐，接入 OpenSandbox Server）。
+    provider: ${SANDBOX_PROVIDER}
     # 是否强制高风险工具必须在独立 Sandbox Runner 中执行；本地未配置时关闭。
     require_for_high_risk: ${SANDBOX_REQUIRED}
-    # Sandbox Runner HTTP 端点。
+    # Sandbox Runner / OpenSandbox Server HTTP 端点。
     endpoint: ${SANDBOX_ENDPOINT}
-    # 调用 Sandbox Runner 的出口认证令牌。
+    # 认证令牌（http 为 Bearer Token；opensandbox 为 OPEN-SANDBOX-API-KEY）。
     token: ${SANDBOX_TOKEN}
-    # 是否允许明文 HTTP 连接 Sandbox Runner，仅限内网调试。
+    # 是否允许明文 HTTP 连接 Sandbox，仅限内网调试。
     allow_insecure: ${SANDBOX_ALLOW_INSECURE}
     # 单次 Sandbox 调用超时；不得小于内置工具与默认 MCP 超时，否则工具超时会被截断。
     timeout: 60s
     # Sandbox 响应允许的最大字节数。
     max_response_bytes: 1048576
+    # provider=http 时声明远端 Runner 支持技能包脚本（skill_script）与 /release 生命周期接口。
+    skill_scripts: ${SANDBOX_SKILL_SCRIPTS}
+    # provider=opensandbox 时的详细配置。
+    opensandbox:
+      # 容器镜像 URI，默认 opensandbox/code-interpreter:v1.0.1。
+      image: ${OPENSANDBOX_IMAGE}
+      # 沙箱内隔离工作目录。
+      workspace_dir: /workspace
+      # 沙箱实例租期，活跃会话自动续期，空闲自动回收。
+      ttl: 15m
+      # 创建/连接沙箱等待就绪超时。
+      ready_timeout: 30s
+      # 单个沙箱资源限额。
+      cpu_limit: "1"
+      memory_limit: "512Mi"
+      # 跨网络无法直连 execd 时可启用服务端代理。
+      use_server_proxy: ${OPENSANDBOX_USE_SERVER_PROXY}
+      # 出站默认网络策略：留空等价于 deny（失败关闭）；生产环境强制要求 deny，本地开发可设为 allow 并配合 egress_deny 屏蔽内网。
+      default_network_action: ${OPENSANDBOX_NETWORK_DEFAULT}
+      # 允许出站的域名/IP/CIDR 列表（default_network_action=deny 时生效，支持逗号分隔环境变量或 YAML 列表）。
+      egress_allow: ${OPENSANDBOX_EGRESS_ALLOW}
+      # 拒绝出站的域名/IP/CIDR 列表（default_network_action=allow 时屏蔽内网与云元数据地址）。
+      egress_deny: ${OPENSANDBOX_EGRESS_DENY}
+      # 可选：高风险 MCP 独立代理端点（复用 /execute/mcp 契约）。
+      mcp_proxy_endpoint: ${OPENSANDBOX_MCP_PROXY_ENDPOINT}
+      mcp_proxy_token: ${OPENSANDBOX_MCP_PROXY_TOKEN}
+    # 仓库内置独立 sandbox-runner 服务端配置（cmd/sandbox-runner）。
+    runner:
+      addr: ${SANDBOX_RUNNER_ADDR}
+      token: ${SANDBOX_RUNNER_TOKEN}
+      opensandbox_endpoint: ${SANDBOX_RUNNER_OPENSANDBOX_ENDPOINT}
+      opensandbox_api_key: ${SANDBOX_RUNNER_OPENSANDBOX_API_KEY}
+      allow_insecure_backend: ${SANDBOX_RUNNER_ALLOW_INSECURE_BACKEND}
+      mcp_allow_private_network: ${MCP_ALLOW_PRIVATE_ENDPOINTS}
+      max_request_bytes: 16777216
   # 用户、Agent 与供应商的每日预算上限；填 0 表示该维度不限制。
   budgets:
     # 单用户每日 Token 上限。
@@ -395,6 +432,10 @@ quotas:
   max_agents_per_user: 50
   # 单用户可创建的会话总数上限。
   max_sessions_per_user: 200
+  # 单用户可创建的自定义技能总数上限。
+  max_user_skills_per_user: 50
+  # 单用户自定义技能包总存储字节上限（默认 50 MiB）。
+  max_user_skill_bytes_per_user: 52428800
 
 # 结构化日志配置；日志保留期由部署侧采集管道与容器日志轮转统一管理。
 logging:
@@ -415,6 +456,12 @@ retention:
 observability:
   # 是否在管理端执行记录中包含完整执行载荷；生产建议保持 false。
   include_execution_payloads: false
+  # OpenTelemetry SDK 链路追踪与 OTLP HTTP 导出配置；otlp_endpoint 为空时仍启用本地 SDK 生成合法 Span。
+  tracing:
+    service_name: ${OTEL_SERVICE_NAME}
+    otlp_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT}
+    insecure: false
+    sample_ratio: 1.0
 
 audit:
   # 关键写操作是否同步落审计日志，保证审计不丢。

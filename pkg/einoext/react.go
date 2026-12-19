@@ -38,6 +38,8 @@ type ReactConfig struct {
 	InitialCost float64
 	// LoopThreshold 连续重复工具调用阈值。
 	LoopThreshold int
+	// LoopGuardStore 可选的跨恢复持久化循环守卫存储（Redis，按 user_id + session_id + run_id 隔离）。
+	LoopGuardStore LoopGuardStore
 	// ContextBudget 每次模型调用前的 Prompt Token 预算。
 	ContextBudget int
 	// Trim 上下文裁剪函数，保持 system 与当前轮次。
@@ -46,11 +48,12 @@ type ReactConfig struct {
 
 // ReactAgent 是 Eino ReAct 执行器。
 type ReactAgent struct {
-	agent         *einoagent.Agent
-	model         *ChatModel
-	emitter       Emitter
-	maxSteps      int
-	loopThreshold int
+	agent          *einoagent.Agent
+	model          *ChatModel
+	emitter        Emitter
+	maxSteps       int
+	loopThreshold  int
+	loopGuardStore LoopGuardStore
 }
 
 // NewReactAgent 构建 Eino ReAct Agent。
@@ -95,7 +98,7 @@ func NewReactAgent(ctx context.Context, config ReactConfig) (*ReactAgent, error)
 	if err != nil {
 		return nil, fmt.Errorf("build eino react agent: %w", err)
 	}
-	return &ReactAgent{agent: agent, model: chatModel, emitter: config.Emitter, maxSteps: maxSteps, loopThreshold: config.LoopThreshold}, nil
+	return &ReactAgent{agent: agent, model: chatModel, emitter: config.Emitter, maxSteps: maxSteps, loopThreshold: config.LoopThreshold, loopGuardStore: config.LoopGuardStore}, nil
 }
 
 // Run 执行 ReAct 并返回统一结果。
@@ -107,8 +110,8 @@ func (a *ReactAgent) Run(ctx context.Context, messages []react.Message) (react.R
 	if a.emitter != nil {
 		ctx = WithEmitter(ctx, a.emitter)
 	}
-	// 循环守卫采用跨轮滑动窗口，拦截跨轮与 A/B 交替死循环。
-	ctx = WithLoopGuard(ctx, NewLoopGuard(a.loopThreshold))
+	// 循环守卫采用跨轮滑动窗口，拦截跨轮与 A/B 交替死循环；配置存储时跨审批暂停与崩溃恢复保留计数。
+	ctx = WithLoopGuard(ctx, NewLoopGuardWithStore(a.loopThreshold, a.loopGuardStore))
 	toolErrors := &toolErrorCollector{}
 	ctx = withToolErrorCollector(ctx, toolErrors)
 	stream, err := a.agent.Stream(ctx, ToSchemaMessages(messages))

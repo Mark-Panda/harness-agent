@@ -346,7 +346,13 @@ export function AppShell() {
     const changed = lastPath.current !== pathname;
     lastPath.current = pathname;
     if (!changed || navigationType === "POP") return;
-    window.scrollTo({ top: 0, behavior: "instant" });
+    if (typeof window.scrollTo === "function") {
+      try {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      } catch {
+        // jsdom 测试环境未实现 window.scrollTo，忽略即可。
+      }
+    }
     const main = mainRef.current;
     if (!document.querySelector("dialog:modal") && !main?.contains(document.activeElement)) {
       main?.focus({ preventScroll: true });

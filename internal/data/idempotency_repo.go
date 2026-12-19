@@ -79,7 +79,7 @@ func (r *IdempotencyRepository) Begin(ctx context.Context, userID uuid.UUID, key
 		// 过期记录不能回放：它可能对应早已变化的资源状态，且会阻止新请求占位。
 		// 复用同一行重置为新的处理中记录，保持 (user_id, key) 唯一约束不变。
 		if !record.ExpiresAt.After(now) {
-			return tx.Model(&idempotencyKeyModel{}).Where("id = ?", record.ID).Updates(map[string]any{
+			return tx.Model(&idempotencyKeyModel{}).Where("id = ? AND user_id = ?", record.ID, userID).Updates(map[string]any{
 				"request_hash": requestHash, "status": "in_progress", "response_json": nil,
 				"resource_type": resourceType, "resource_id": "", "expires_at": expiresAt, "created_at": now,
 			}).Error
@@ -105,7 +105,7 @@ func (r *IdempotencyRepository) Begin(ctx context.Context, userID uuid.UUID, key
 				return biz.ErrIdempotencyConflict
 			}
 			// 僵死的处理中记录（例如进程崩溃）允许同键重新占位，并重置处理计时。
-			return tx.Model(&idempotencyKeyModel{}).Where("id = ? AND status = ?", record.ID, "in_progress").
+			return tx.Model(&idempotencyKeyModel{}).Where("id = ? AND user_id = ? AND status = ?", record.ID, userID, "in_progress").
 				Updates(map[string]any{
 					"request_hash": requestHash, "response_json": nil, "resource_type": resourceType,
 					"resource_id": "", "expires_at": expiresAt, "created_at": now,

@@ -13,12 +13,19 @@ import (
 // AgentMode Agent 编排模式。
 type AgentMode string
 
+// AgentApprovalMode Agent 工具执行审批模式。
+type AgentApprovalMode string
+
 // AgentStatus Agent 版本生命周期状态。
 type AgentStatus string
 
 const (
 	// AgentModeReact ReAct 模式，多轮工具调用。
 	AgentModeReact AgentMode = "react"
+	// AgentApprovalRequired 需要审批（默认）：中高风险工具执行前需人工确认。
+	AgentApprovalRequired AgentApprovalMode = "require_approval"
+	// AgentApprovalAuto 全自动，无需审批：所有工具（内置工具、MCP、Skill）均自动执行。
+	AgentApprovalAuto AgentApprovalMode = "auto"
 	// AgentDraft 草稿版本，可编辑。
 	AgentDraft AgentStatus = "draft"
 	// AgentPublished 已发布版本，内容不可变，可被会话引用。
@@ -41,6 +48,8 @@ type Agent struct {
 	Description string
 	// Mode 编排模式。
 	Mode AgentMode
+	// ApprovalMode 工具审批模式：require_approval（默认）或 auto（全自动，无需审批）。
+	ApprovalMode AgentApprovalMode
 	// ModelPolicyID 引用的模型策略 ID，草稿可为空。
 	ModelPolicyID *uuid.UUID
 	// ModelPolicyVersion 引用的策略版本，与 ID 同时提供。
@@ -281,6 +290,9 @@ func (s *AgentService) Update(ctx context.Context, principal Principal, agent Ag
 	agent.Version = current.Version
 	agent.Status = AgentDraft
 	agent.ConfigSnapshot = nil
+	if agent.ApprovalMode == "" {
+		agent.ApprovalMode = current.ApprovalMode
+	}
 	if err := s.validate(ctx, &agent, false); err != nil {
 		return Agent{}, err
 	}
@@ -628,6 +640,12 @@ func (s *AgentService) validate(ctx context.Context, agent *Agent, publishing bo
 	if agent.Mode != AgentModeReact {
 		return invalid("unsupported agent mode")
 	}
+	if agent.ApprovalMode == "" {
+		agent.ApprovalMode = AgentApprovalRequired
+	}
+	if agent.ApprovalMode != AgentApprovalRequired && agent.ApprovalMode != AgentApprovalAuto {
+		return invalid("unsupported agent approval mode")
+	}
 	// 策略 ID 与版本必须成对出现，避免引用不存在的版本。
 	if (agent.ModelPolicyID == nil) != (agent.ModelPolicyVersion == nil) {
 		return invalid("model policy id and version must be provided together")
@@ -762,10 +780,18 @@ func (s *AgentService) buildSnapshot(ctx context.Context, agent Agent) (map[stri
 			return nil, invalid("published agents can only bind enabled MCPs")
 		}
 	}
+	approvalMode := agent.ApprovalMode
+	if approvalMode == "" {
+		approvalMode = AgentApprovalRequired
+	}
 	return map[string]any{
-		"agent":        map[string]any{"name": agent.Name, "description": agent.Description, "mode": agent.Mode, "version": agent.Version},
+		"agent": map[string]any{
+			"name": agent.Name, "description": agent.Description, "mode": agent.Mode,
+			"approval_mode": approvalMode, "version": agent.Version,
+		},
 		"model_policy": policy, "models": models, "skills": skills, "user_skills": userSkills, "mcps": mcps,
 		"builtin_tools": builtinSnapshotValue(agent.BuiltinTools),
+		"approval_mode": approvalMode,
 	}, nil
 }
 
@@ -780,10 +806,15 @@ func builtinSnapshotValue(tools []string) any {
 	return result
 }
 
-// agentMutationEvent 在审计载荷中记录内置工具绑定明细，保留 nil 与空切片的语义差异。
+// agentMutationEvent 在审计载荷中记录内置工具绑定与审批模式明细，保留 nil 与空切片的语义差异。
 func agentMutationEvent(actorID uuid.UUID, action string, agent Agent) OutboxEvent {
+	approvalMode := agent.ApprovalMode
+	if approvalMode == "" {
+		approvalMode = AgentApprovalRequired
+	}
 	return mutationEventWithDetails(actorID, action, "agent", agent.ID, map[string]any{
 		"builtin_tools": builtinSnapshotValue(agent.BuiltinTools),
+		"approval_mode": string(approvalMode),
 	})
 }
 

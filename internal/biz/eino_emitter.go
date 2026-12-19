@@ -31,14 +31,14 @@ func (e *einoWorkerEmitter) Emit(eventType string, payload map[string]any) {
 	e.sink(react.StepEvent{Type: eventType, Payload: payload})
 }
 
-// NextMessageIndex 分配会话消息序号。
+// NextMessageIndex 分配会话消息序号，并按最大序号单调更新 lastMessageID（避免并行工具乱序覆盖）。
 func (e *einoWorkerEmitter) NextMessageIndex() int {
+	e.lastMu.Lock()
 	index := e.initialMessageIndex + int(e.messageIndex.Add(1)) - 1
 	if e.runID != uuid.Nil {
-		e.lastMu.Lock()
 		e.lastMessageID = deterministicMessageIDForAttempt(e.runID, e.attemptNo, index).String()
-		e.lastMu.Unlock()
 	}
+	e.lastMu.Unlock()
 	return index
 }
 

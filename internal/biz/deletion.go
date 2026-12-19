@@ -271,6 +271,8 @@ type DeletionWorkerDependencies struct {
 	Requests DeletionRepository
 	// Executor 实际数据清理执行器。
 	Executor DeletionExecutor
+	// Sandbox 可选有状态沙箱释放器；删除会话或注销账号后销毁其沙箱实例，避免用户数据残留到 TTL 到期。
+	Sandbox DeletionSandboxReleaser
 	// Logger 结构化日志。
 	Logger *slog.Logger
 	// Clock 当前时间函数。
@@ -281,6 +283,7 @@ type DeletionWorkerDependencies struct {
 type DeletionWorker struct {
 	requests DeletionRepository
 	executor DeletionExecutor
+	sandbox  DeletionSandboxReleaser
 	config   DeletionWorkerConfig
 	clock    func() time.Time
 	logger   *slog.Logger
@@ -302,8 +305,17 @@ func NewDeletionWorker(dependencies DeletionWorkerDependencies, config DeletionW
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
-	return &DeletionWorker{requests: dependencies.Requests, executor: dependencies.Executor,
+	return &DeletionWorker{requests: dependencies.Requests, executor: dependencies.Executor, sandbox: dependencies.Sandbox,
 		config: config.normalize(), clock: clock, logger: logger}, nil
+}
+
+// DeletionSandboxReleaser 在删除会话或注销账号时销毁关联的有状态沙箱实例。
+// 实现必须幂等：沙箱不存在视为成功；失败会使删除请求整体退避重试。
+type DeletionSandboxReleaser interface {
+	// ReleaseSession 销毁指定用户与会话关联的沙箱。
+	ReleaseSession(ctx context.Context, userID, sessionID uuid.UUID) error
+	// ReleaseUser 销毁指定用户的全部沙箱。
+	ReleaseUser(ctx context.Context, userID uuid.UUID) error
 }
 
 // Start 启动配置数量的删除协程。
@@ -415,10 +427,21 @@ func (w *DeletionWorker) handle(ctx context.Context, request DeletionRequest) {
 			break
 		}
 		err = w.executor.DeleteSession(runCtx, request.UserID, sessionID)
+		if err == nil && w.sandbox != nil {
+			// 会话数据已清理，同步销毁沙箱工作区；失败则整单重试（执行器幂等）。
+			if releaseErr := w.sandbox.ReleaseSession(runCtx, request.UserID, sessionID); releaseErr != nil {
+				err = fmt.Errorf("release session sandbox: %w", releaseErr)
+			}
+		}
 	case DeletionResourceMemory:
 		err = w.executor.DeleteMemory(runCtx, request.UserID)
 	case DeletionResourceAccount:
 		err = w.executor.DeleteAccount(runCtx, request.UserID)
+		if err == nil && w.sandbox != nil {
+			if releaseErr := w.sandbox.ReleaseUser(runCtx, request.UserID); releaseErr != nil {
+				err = fmt.Errorf("release user sandboxes: %w", releaseErr)
+			}
+		}
 	default:
 		err = fmt.Errorf("%w: %s", ErrDeletionUnsupported, request.ResourceType)
 	}

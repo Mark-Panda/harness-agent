@@ -181,15 +181,11 @@ func (t *fileTool) Invoke(ctx context.Context, arguments json.RawMessage) (json.
 	}
 }
 
-// root 返回工具可访问的绝对根目录。
+// root 返回工具可访问的绝对根目录；未显式配置根目录时拒绝回退到进程工作目录，防止误暴露服务源码/配置。
 func (t *fileTool) root() (string, error) {
 	root := strings.TrimSpace(t.config.Root)
 	if root == "" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", fmt.Errorf("resolve working directory: %w", err)
-		}
-		return cwd, nil
+		return "", fmt.Errorf("file tool root directory is required")
 	}
 	absolute, err := filepath.Abs(root)
 	if err != nil {

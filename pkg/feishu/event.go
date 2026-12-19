@@ -19,6 +19,8 @@ const (
 	EventTypeMessageRecalled = "im.message.recalled_v1"
 	// EventTypeMessageUpdated 消息编辑事件。
 	EventTypeMessageUpdated = "im.message.updated_v1"
+	// EventTypeCardAction 交互式卡片按钮回调事件。
+	EventTypeCardAction = "card.action.trigger"
 )
 
 // 会话类型常量。
@@ -108,6 +110,8 @@ type MessageEvent struct {
 }
 
 // Mention 是被 @ 的用户信息。
+// 飞书 im.message.receive_v1 实际将 open_id/user_id 嵌套在 id 对象下；
+// UnmarshalJSON 同时兼容真实嵌套结构与扁平测试/历史载荷。
 type Mention struct {
 	// Key 消息正文中的占位符，如 @_user_1。
 	Key string `json:"key"`
@@ -117,6 +121,36 @@ type Mention struct {
 	UserID string `json:"user_id"`
 	// Name 被 @ 用户显示名。
 	Name string `json:"name"`
+}
+
+// UnmarshalJSON 兼容飞书真实事件 {"id":{"open_id":"...","user_id":"..."}} 与扁平格式。
+func (m *Mention) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Key    string `json:"key"`
+		OpenID string `json:"open_id"`
+		UserID string `json:"user_id"`
+		Name   string `json:"name"`
+		ID     *struct {
+			OpenID string `json:"open_id"`
+			UserID string `json:"user_id"`
+		} `json:"id"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Key = raw.Key
+	m.OpenID = raw.OpenID
+	m.UserID = raw.UserID
+	m.Name = raw.Name
+	if raw.ID != nil {
+		if m.OpenID == "" {
+			m.OpenID = raw.ID.OpenID
+		}
+		if m.UserID == "" {
+			m.UserID = raw.ID.UserID
+		}
+	}
+	return nil
 }
 
 // messageEventPayload 是飞书消息事件原始结构。
@@ -164,27 +198,35 @@ func ParseMessageEvent(raw json.RawMessage) (MessageEvent, error) {
 // mentionPlaceholder 匹配飞书文本中的 @ 占位符。
 var mentionPlaceholder = regexp.MustCompile(`@_user_\d+`)
 
-// Text 提取可用于 Agent 上下文的纯文本，并清理 @ 占位符。
+// Text 提取可用于 Agent 上下文的纯文本，并清理全部 @ 占位符。
 // 图片、文件等非文本消息返回空串，由调用方决定是否忽略或提示。
 func (e MessageEvent) Text() string {
+	return e.TextForBot("", "")
+}
+
+// TextForBot 提取可用于 Agent 上下文的纯文本：
+// 移除被 @ 的机器人占位符，同时把其他群成员的 @ 占位符还原为「@显示名」，保留完整语义。
+func (e MessageEvent) TextForBot(botOpenID, botName string) string {
 	switch e.MessageType {
 	case "text":
 		var content struct {
 			Text string `json:"text"`
 		}
 		if err := json.Unmarshal([]byte(e.Content), &content); err == nil {
-			return normalizeText(content.Text)
+			return normalizeTextWithMentions(content.Text, e.Mentions, botOpenID, botName)
 		}
 	case "post":
-		return extractPostText(e.Content)
+		return extractPostText(e.Content, e.Mentions, botOpenID, botName)
 	}
 	return ""
 }
 
 // postNode 是富文本中的一个节点。
 type postNode struct {
-	Tag  string `json:"tag"`
-	Text string `json:"text"`
+	Tag      string `json:"tag"`
+	Text     string `json:"text"`
+	UserID   string `json:"user_id"`
+	UserName string `json:"user_name"`
 }
 
 // postBody 是富文本正文，兼容扁平结构与 locale 包装后的内部结构。
@@ -193,9 +235,9 @@ type postBody struct {
 	Content [][]postNode `json:"content"`
 }
 
-// extractPostText 从富文本 post 中拼接文本节点，跳过图片与 @ 节点。
+// extractPostText 从富文本 post 中拼接文本节点并保留非机器人 @ 成员名，跳过图片节点。
 // 飞书部分回调把正文包装为 {"zh_cn": {...}}，这里同时兼容两种结构。
-func extractPostText(content string) string {
+func extractPostText(content string, mentions []Mention, botOpenID, botName string) string {
 	var post postBody
 	if err := json.Unmarshal([]byte(content), &post); err != nil {
 		return ""
@@ -222,19 +264,68 @@ func extractPostText(content string) string {
 		builder.WriteString(post.Title)
 		builder.WriteString("\n")
 	}
+	hasBotFilter := strings.TrimSpace(botOpenID) != "" || strings.TrimSpace(botName) != ""
 	for _, line := range post.Content {
 		for _, node := range line {
-			if node.Tag == "text" && node.Text != "" {
-				builder.WriteString(node.Text)
+			switch node.Tag {
+			case "text":
+				if node.Text != "" {
+					builder.WriteString(node.Text)
+				}
+			case "at":
+				if !hasBotFilter {
+					continue
+				}
+				name := strings.TrimSpace(node.UserName)
+				if name == "" {
+					continue
+				}
+				if isBotMention(node.UserID, name, botOpenID, botName) {
+					continue
+				}
+				builder.WriteString("@")
+				builder.WriteString(name)
+				builder.WriteString(" ")
 			}
 		}
 		builder.WriteString("\n")
 	}
-	return normalizeText(builder.String())
+	return normalizeTextWithMentions(builder.String(), mentions, botOpenID, botName)
 }
 
-// normalizeText 清理 @ 占位符并压缩首尾空白。
-func normalizeText(text string) string {
+func isBotMention(openID, name, botOpenID, botName string) bool {
+	botOpenID = strings.TrimSpace(botOpenID)
+	botName = strings.TrimSpace(botName)
+	if botOpenID != "" {
+		return strings.TrimSpace(openID) == botOpenID
+	}
+	if botName != "" {
+		return strings.TrimSpace(name) == botName
+	}
+	return true
+}
+
+// normalizeTextWithMentions 将非机器人 @ 占位符还原为「@显示名」，清理机器人与未知占位符并规范空白。
+func normalizeTextWithMentions(text string, mentions []Mention, botOpenID, botName string) string {
+	hasBotFilter := strings.TrimSpace(botOpenID) != "" || strings.TrimSpace(botName) != ""
+	if hasBotFilter && len(mentions) > 0 {
+		for _, mention := range mentions {
+			key := strings.TrimSpace(mention.Key)
+			if key == "" {
+				continue
+			}
+			if isBotMention(mention.OpenID, mention.Name, botOpenID, botName) {
+				text = strings.ReplaceAll(text, key, "")
+				continue
+			}
+			name := strings.TrimSpace(mention.Name)
+			if name != "" {
+				text = strings.ReplaceAll(text, key, "@"+name)
+			} else {
+				text = strings.ReplaceAll(text, key, "")
+			}
+		}
+	}
 	cleaned := mentionPlaceholder.ReplaceAllString(text, "")
 	return strings.TrimSpace(cleaned)
 }
@@ -256,6 +347,79 @@ func (e MessageEvent) Triggered(botOpenID, botName string) bool {
 		}
 	}
 	return false
+}
+
+// CardActionEvent 是飞书卡片按钮回调（card.action.trigger）的标准化事件。
+type CardActionEvent struct {
+	// OperatorOpenID 点击按钮的操作人 open_id。
+	OperatorOpenID string
+	// OperatorUserID 点击按钮的操作人租户内 user_id。
+	OperatorUserID string
+	// TenantKey 操作人所属租户键。
+	TenantKey string
+	// OpenMessageID 卡片所在消息 ID。
+	OpenMessageID string
+	// OpenChatID 卡片所在会话 ID。
+	OpenChatID string
+	// ActionTag 交互组件类型（如 button）。
+	ActionTag string
+	// ActionValue 按钮回调携带的自定义键值载荷。
+	ActionValue map[string]any
+}
+
+// ParseCardActionEvent 解析飞书 card.action.trigger 事件载荷。
+func ParseCardActionEvent(raw json.RawMessage) (CardActionEvent, error) {
+	var payload struct {
+		Operator struct {
+			TenantKey string `json:"tenant_key"`
+			OpenID    string `json:"open_id"`
+			UserID    string `json:"user_id"`
+		} `json:"operator"`
+		Action struct {
+			Tag   string         `json:"tag"`
+			Value map[string]any `json:"value"`
+		} `json:"action"`
+		Context struct {
+			OpenMessageID string `json:"open_message_id"`
+			OpenChatID    string `json:"open_chat_id"`
+		} `json:"context"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return CardActionEvent{}, fmt.Errorf("decode feishu card action event: %w", err)
+	}
+	if strings.TrimSpace(payload.Operator.OpenID) == "" || len(payload.Action.Value) == 0 {
+		return CardActionEvent{}, fmt.Errorf("feishu card action event is missing operator open_id or action value")
+	}
+	return CardActionEvent{
+		OperatorOpenID: strings.TrimSpace(payload.Operator.OpenID),
+		OperatorUserID: strings.TrimSpace(payload.Operator.UserID),
+		TenantKey:      strings.TrimSpace(payload.Operator.TenantKey),
+		OpenMessageID:  strings.TrimSpace(payload.Context.OpenMessageID),
+		OpenChatID:     strings.TrimSpace(payload.Context.OpenChatID),
+		ActionTag:      strings.TrimSpace(payload.Action.Tag),
+		ActionValue:    payload.Action.Value,
+	}, nil
+}
+
+// CardToast 是飞书卡片回调协议（card.action.trigger）返回的即时 Toast 提示。
+type CardToast struct {
+	Type    string `json:"type"`
+	Content string `json:"content"`
+}
+
+// CardActionAckToast 根据卡片按钮载荷生成即时提示文案，供长连接与 Webhook 回调复用。
+func CardActionAckToast(actionValue map[string]any) *CardToast {
+	action, _ := actionValue["action"].(string)
+	if action == "tool_approval" {
+		decision, _ := actionValue["decision"].(string)
+		switch strings.ToLower(strings.TrimSpace(decision)) {
+		case "approve":
+			return &CardToast{Type: "info", Content: "已提交批准请求，正在处理"}
+		case "deny":
+			return &CardToast{Type: "info", Content: "已提交拒绝请求，正在处理"}
+		}
+	}
+	return &CardToast{Type: "info", Content: "操作已收到，正在处理"}
 }
 
 // ThreadKey 返回话题维度键：优先 thread_id，其次 root_id，再 parent_id；都没有时返回空串。

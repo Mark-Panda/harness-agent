@@ -11,6 +11,9 @@ agent:
   sandbox:
     # 生产环境高风险工具禁止进程内执行，必须配置 Sandbox Runner 端点与令牌。
     require_for_high_risk: true
+    opensandbox:
+      # 生产环境强制默认拒绝沙箱出网，仅允许通过 egress_allow 显式放行白名单。
+      default_network_action: deny
 
 server:
   http:
@@ -22,3 +25,15 @@ server:
       key_file: ${TLS_KEY_FILE}
       min_version: 1.3
   cookie_secure: true
+
+observability:
+  include_execution_payloads: false
+  tracing:
+    service_name: ${OTEL_SERVICE_NAME}
+    otlp_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT}
+    insecure: false
+    sample_ratio: 0.2
+
+quotas:
+  max_user_skills_per_user: 50
+  max_user_skill_bytes_per_user: 52428800

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
 )
 
 // TestChatSuccessAndToolCalls 验证请求格式、鉴权头、工具调用解析与用量映射。
@@ -107,6 +109,77 @@ func TestChatDisablesThinkingWhenConfigured(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestChatWithDisableThinkingContextAndUnsupportedFallback 验证上下文强制关闭思考模式，以及网关不支持 thinking 参数时的自动回退。
+func TestChatWithDisableThinkingContextAndUnsupportedFallback(t *testing.T) {
+	// 1. 支持 thinking 参数的网关：收到 thinking.type=disabled 并直接成功。
+	var gotThinking any
+	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		gotThinking = payload["thinking"]
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"req-1","choices":[{"message":{"content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`)
+	}))
+	defer okServer.Close()
+	client, err := NewClient(okServer.URL, "secret-key", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Chat(WithDisableThinking(context.Background()), ChatRequest{
+		Model:    ModelRef{ProviderID: "p", ModelID: "m", RemoteModelName: "deepseek", ContextWindowTokens: 1_000_000, MaxOutputTokens: 1024},
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil || resp.Content != "answer" {
+		t.Fatalf("WithDisableThinking chat = (%+v, %v)", resp, err)
+	}
+	if m, ok := gotThinking.(map[string]any); !ok || m["type"] != "disabled" {
+		t.Fatalf("expected thinking.type=disabled, got %#v", gotThinking)
+	}
+
+	// 2. 不支持 thinking 参数的网关返回 HTTP 400：自动去掉 thinking 字段重发并成功。
+	var attempts int
+	fallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if _, hasThinking := payload["thinking"]; hasThinking {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"unknown parameter: thinking","code":"invalid_request_error"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"req-2","choices":[{"message":{"content":"fallback-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`)
+	}))
+	defer fallbackServer.Close()
+	fbClient, err := NewClient(fallbackServer.URL, "secret-key", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = fbClient.Chat(WithDisableThinking(context.Background()), ChatRequest{
+		Model:    ModelRef{ProviderID: "p", ModelID: "m", RemoteModelName: "openai-strict", ContextWindowTokens: 1_000_000, MaxOutputTokens: 1024},
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil || resp.Content != "fallback-ok" || attempts != 2 {
+		t.Fatalf("fallback chat = (%+v, %v) attempts=%d", resp, err, attempts)
+	}
+
+	// 3. HTTP 400 为 context_length_exceeded 时不得吞掉错误。
+	ctxErrServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"context_length_exceeded","code":"context_length_exceeded"}}`)
+	}))
+	defer ctxErrServer.Close()
+	ctxClient, _ := NewClient(ctxErrServer.URL, "secret-key", 5*time.Second)
+	if _, err := ctxClient.Chat(WithDisableThinking(context.Background()), ChatRequest{
+		Model:    ModelRef{ProviderID: "p", ModelID: "m", RemoteModelName: "m", ContextWindowTokens: 1_000_000, MaxOutputTokens: 1024},
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	}); !errors.Is(err, ErrContextExceeded) {
+		t.Fatalf("expected ErrContextExceeded, got %v", err)
 	}
 }
 
@@ -360,12 +433,12 @@ func TestChatStreamToolCallsRequireTerminationAndCountPayload(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		termination string
-		wantError   bool
+		wantError   error
 	}{
-		{name: "clean EOF", wantError: true},
-		{name: "blank finish reason", termination: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\" \"}]}\n\n", wantError: true},
-		{name: "output limit", termination: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", wantError: true},
-		{name: "filtered", termination: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", wantError: true},
+		{name: "clean EOF", wantError: ErrRetryable},
+		{name: "blank finish reason", termination: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\" \"}]}\n\n", wantError: ErrRetryable},
+		{name: "output limit", termination: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", wantError: ErrRetryable},
+		{name: "filtered", termination: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", wantError: react.ErrContentFiltered},
 		{name: "finish reason", termination: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"},
 		{name: "done", termination: "data: [DONE]\n\n"},
 	} {
@@ -384,9 +457,9 @@ func TestChatStreamToolCallsRequireTerminationAndCountPayload(t *testing.T) {
 			response, err := client.ChatStream(context.Background(), ChatRequest{
 				Model: ModelRef{Stream: true, Tools: true}, Messages: []ChatMessage{{Role: "user", Content: "search"}},
 			}, func(string) {})
-			if tc.wantError {
-				if !errors.Is(err, ErrRetryable) || len(response.ToolCalls) != 0 {
-					t.Fatalf("unterminated tools = %+v, error = %v", response.ToolCalls, err)
+			if tc.wantError != nil {
+				if !errors.Is(err, tc.wantError) || len(response.ToolCalls) != 0 {
+					t.Fatalf("unterminated tools = %+v, error = %v, want %v", response.ToolCalls, err, tc.wantError)
 				}
 			} else if err != nil || len(response.ToolCalls) != 1 || response.ToolCalls[0].Arguments != arguments {
 				t.Fatalf("terminated tools = %+v, error = %v", response.ToolCalls, err)

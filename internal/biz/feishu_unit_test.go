@@ -103,12 +103,28 @@ func (s *feishuJobsStub) Fail(_ context.Context, _ uuid.UUID, _ string, _ int64,
 // feishuIdentityStub 返回固定用户，模拟 open_id 精确匹配。
 type feishuIdentityStub struct {
 	biz.FeishuIdentityStore
-	userID uuid.UUID
-	err    error
+	userID       uuid.UUID
+	err          error
+	findNotFound bool
+	findErr      error
+	resolveCalls int
+	findCalls    int
 }
 
 func (s *feishuIdentityStub) Resolve(_ context.Context, _, _ string) (biz.FeishuIdentity, error) {
+	s.resolveCalls++
 	return biz.FeishuIdentity{UserID: s.userID}, s.err
+}
+
+func (s *feishuIdentityStub) Find(_ context.Context, _, _ string) (biz.FeishuIdentity, bool, error) {
+	s.findCalls++
+	if s.findErr != nil {
+		return biz.FeishuIdentity{}, false, s.findErr
+	}
+	if s.findNotFound || s.userID == uuid.Nil {
+		return biz.FeishuIdentity{}, false, nil
+	}
+	return biz.FeishuIdentity{UserID: s.userID}, true, nil
 }
 
 // feishuConversationStub 模拟话题绑定查找、创建与解绑。
@@ -2359,5 +2375,128 @@ func TestAcceptTrustedRejectsAppIDMismatch(t *testing.T) {
 	payload := []byte(`{"schema":"2.0","header":{"event_id":"evt-mismatch","event_type":"im.message.receive_v1","app_id":"cli_other"},"event":{}}`)
 	if _, err := service.AcceptTrusted(context.Background(), uuid.New(), "cli_expected", payload); err == nil {
 		t.Fatal("AcceptTrusted() should reject app id mismatch")
+	}
+}
+
+type feishuApprovalDeciderStub struct {
+	calls      int
+	principal  biz.Principal
+	runID      uuid.UUID
+	approvalID uuid.UUID
+	decision   string
+	err        error
+}
+
+func (s *feishuApprovalDeciderStub) DecideApproval(_ context.Context, principal biz.Principal, runID, approvalID uuid.UUID, decision string) (biz.ToolApproval, error) {
+	s.calls++
+	s.principal = principal
+	s.runID = runID
+	s.approvalID = approvalID
+	s.decision = decision
+	if s.err != nil {
+		return biz.ToolApproval{}, s.err
+	}
+	return biz.ToolApproval{ID: approvalID, RunID: runID}, nil
+}
+
+// TestFeishuEventWorkerCardActionApproval 验证卡片审批只读查询身份、绝不静默建号，并正确完成归属用户审批。
+func TestFeishuEventWorkerCardActionApproval(t *testing.T) {
+	ownerID := uuid.New()
+	runID := uuid.New()
+	approvalID := uuid.New()
+	cardBody, err := json.Marshal(map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"event_id":   "evt-card-1",
+			"event_type": feishu.EventTypeCardAction,
+			"tenant_key": "tenant-1",
+			"app_id":     "app-1",
+		},
+		"event": map[string]any{
+			"operator": map[string]any{"tenant_key": "tenant-1", "open_id": "ou_stranger"},
+			"action": map[string]any{
+				"tag": "button",
+				"value": map[string]any{
+					"action":      "tool_approval",
+					"run_id":      runID.String(),
+					"approval_id": approvalID.String(),
+					"decision":    "approve",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 未注册用户点击审批按钮：必须直接忽略且绝不调用 Resolve 创建新账号。
+	identities := &feishuIdentityStub{userID: ownerID, findNotFound: true}
+	approvals := &feishuApprovalDeciderStub{}
+	events := &feishuEventStoreStub{event: biz.FeishuEventRecord{
+		EventID: "evt-card-1", EventType: feishu.EventTypeCardAction, TenantKey: "tenant-1", AppID: "app-1",
+		Payload: map[string]any{"body": string(cardBody), "default_route": true},
+	}}
+	jobs := &feishuJobsStub{claimed: true, job: biz.Job{ID: uuid.New(), Payload: map[string]any{"event_id": "evt-card-1"}}}
+	worker, err := biz.NewFeishuEventWorker(biz.FeishuEventWorkerDependencies{
+		Jobs: jobs, Events: events, Identities: identities,
+		Conversations: &feishuConversationStub{}, Sessions: &feishuSessionsStub{}, Messages: &feishuMessagesStub{},
+		Runs: &feishuRunCreatorStub{}, Outbound: &feishuOutboundStub{}, Approvals: approvals,
+	}, biz.FeishuEventWorkerConfig{WorkerID: "w1", DefaultAppID: "app-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.ProcessOne(context.Background()); err != nil {
+		t.Fatalf("ProcessOne(unregistered) error = %v", err)
+	}
+	if events.statuses["evt-card-1"] != biz.FeishuEventIgnored {
+		t.Fatalf("unregistered card status = %q, want ignored", events.statuses["evt-card-1"])
+	}
+	if identities.resolveCalls != 0 || identities.findCalls != 1 || approvals.calls != 0 {
+		t.Fatalf("expected Find=1, Resolve=0, Decide=0; got Find=%d Resolve=%d Decide=%d",
+			identities.findCalls, identities.resolveCalls, approvals.calls)
+	}
+
+	// 2. 已注册所有者点击批准按钮：成功调用 DecideApproval 并标记 processed。
+	identities.findNotFound = false
+	events.statuses = nil
+	if _, err := worker.ProcessOne(context.Background()); err != nil {
+		t.Fatalf("ProcessOne(owner) error = %v", err)
+	}
+	if events.statuses["evt-card-1"] != biz.FeishuEventProcessed {
+		t.Fatalf("owner card status = %q, want processed", events.statuses["evt-card-1"])
+	}
+	if identities.resolveCalls != 0 || approvals.calls != 1 || approvals.principal.UserID != ownerID || approvals.decision != "approve" {
+		t.Fatalf("unexpected approval call: resolve=%d calls=%d principal=%+v decision=%q",
+			identities.resolveCalls, approvals.calls, approvals.principal, approvals.decision)
+	}
+
+	// 3. 已禁用用户点击：忽略且不重试。
+	identities.findErr = biz.ErrForbidden
+	events.statuses = nil
+	if _, err := worker.ProcessOne(context.Background()); err != nil {
+		t.Fatalf("ProcessOne(disabled) error = %v", err)
+	}
+	if events.statuses["evt-card-1"] != biz.FeishuEventIgnored || approvals.calls != 1 {
+		t.Fatalf("disabled operator status = %q calls=%d", events.statuses["evt-card-1"], approvals.calls)
+	}
+}
+
+// TestFeishuEventWorkerPreservesOtherMentionNames 验证群聊消息保留非机器人 @ 成员名。
+func TestFeishuEventWorkerPreservesOtherMentionNames(t *testing.T) {
+	body := feishuTypedMessageBody(t, feishu.ChatTypeGroup, "oc_g1", "om_mention_1", "omt_1", []map[string]string{
+		{"key": "@_user_1", "open_id": "ou_bot", "name": "助手机器人"},
+		{"key": "@_user_2", "open_id": "ou_alice", "name": "Alice"},
+	}, "text", `{"text":"@_user_1 请通知 @_user_2 评审"}`)
+	fixture := newFeishuWorkerFixture(t, biz.FeishuEventRecord{
+		EventID: "evt-mention-1", EventType: feishu.EventTypeMessageReceive, TenantKey: "tenant", AppID: "app-1",
+		Payload: map[string]any{"body": body, "default_route": true},
+	}, biz.Job{ID: uuid.New(), Payload: map[string]any{"event_id": "evt-mention-1"}}, biz.FeishuEventWorkerConfig{
+		WorkerID: "w1", DefaultAppID: "app-1", BotOpenID: "ou_bot", BotName: "助手机器人",
+	})
+	if _, err := fixture.worker.ProcessOne(context.Background()); err != nil {
+		t.Fatalf("ProcessOne() error = %v", err)
+	}
+	if fixture.messages.message.Content != "请通知 @Alice 评审" {
+		t.Fatalf("inbound content = %q, want %q", fixture.messages.message.Content, "请通知 @Alice 评审")
 	}
 }

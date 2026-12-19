@@ -260,7 +260,7 @@ func (p *SummaryPlanner) MaybeEnqueue(ctx context.Context, userID, sessionID uui
 	if err != nil {
 		return err
 	}
-	if len(recent) <= p.config.TriggerMessages || len(recent) <= p.config.KeepRecent {
+	if len(recent) < p.config.TriggerMessages || len(recent) <= p.config.KeepRecent {
 		return nil
 	}
 	boundary := recent[p.config.KeepRecent]
@@ -617,6 +617,8 @@ func (w *SummaryWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 解析任务载荷并生成摘要；可重试错误退避重试，来源/版本失效直接完成。
 func (w *SummaryWorker) handle(ctx context.Context, job Job) {
+	ctx, endSpan := startJobSpan(ctx, "job.summary", job)
+	defer endSpan()
 	finishJob := beginJob()
 	failureClass := ""
 	defer func() {

@@ -213,6 +213,21 @@ func NewFeishuIdentityRepository(authDB *gorm.DB) *FeishuIdentityRepository {
 	return &FeishuIdentityRepository{authDB: authDB}
 }
 
+// Find 按 provider + tenant + open_id 只读查找已绑定用户，不会为未知 open_id 自动创建内部账号。
+func (r *FeishuIdentityRepository) Find(ctx context.Context, tenantKey, openID string) (biz.FeishuIdentity, bool, error) {
+	if tenantKey == "" || openID == "" {
+		return biz.FeishuIdentity{}, false, fmt.Errorf("%w: feishu tenant and open id are required", biz.ErrInvalidConfig)
+	}
+	identity, found, err := r.find(ctx, tenantKey, openID)
+	if err != nil {
+		return biz.FeishuIdentity{}, false, err
+	}
+	if !found {
+		return biz.FeishuIdentity{}, false, nil
+	}
+	return biz.FeishuIdentity{UserID: identity.UserID}, true, nil
+}
+
 // Resolve 按 provider + tenant + open_id 精确查找身份；不存在时创建专用用户。
 // 关键约束：绝不按昵称、邮箱或 union_id 合并已有账户，避免可伪造字段导致账户劫持。
 func (r *FeishuIdentityRepository) Resolve(ctx context.Context, tenantKey, openID string) (biz.FeishuIdentity, error) {
@@ -593,7 +608,7 @@ func (r *FeishuMessageRepository) AppendInbound(ctx context.Context, message biz
 		}
 		created = result.RowsAffected == 1
 		if !created {
-			return tx.First(&existing, "session_id = ? AND external_message_id = ?", message.SessionID, message.ExternalMessageID).Error
+			return tx.First(&existing, "user_id = ? AND session_id = ? AND external_message_id = ?", message.UserID, message.SessionID, message.ExternalMessageID).Error
 		}
 		// 会话最近消息时间必须单调不减：旧事件晚到时不得把 last_message_at 回退到更早时间，
 		// 否则会话列表与后续上下文裁剪会误判最新消息。
@@ -929,6 +944,7 @@ func (r *FeishuOutboundRepository) LatestAssistantMessage(ctx context.Context, u
 var (
 	_ biz.FeishuEventStore             = (*FeishuEventRepository)(nil)
 	_ biz.FeishuIdentityStore          = (*FeishuIdentityRepository)(nil)
+	_ biz.FeishuIdentityFinder         = (*FeishuIdentityRepository)(nil)
 	_ biz.FeishuConversationRepository = (*FeishuConversationRepositoryImpl)(nil)
 	_ biz.FeishuInboundMessageStore    = (*FeishuMessageRepository)(nil)
 	_ biz.FeishuOutboundStore          = (*FeishuOutboundRepository)(nil)

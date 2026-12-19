@@ -370,7 +370,8 @@ func sanitizeMetadata(input map[string]any) (datatypes.JSON, error) {
 	allowedKeys := map[string]bool{
 		"error_code": true, "provider": true, "model": true, "tool": true, "result": true,
 		"policy_version": true, "family_id": true, "session_id": true, "agent_id": true,
-		"builtin_tools": true,
+		"builtin_tools": true, "approval_mode": true, "field": true, "role": true,
+		"actor_id": true, "source": true,
 	}
 	output := make(map[string]any)
 	for key, value := range input {
@@ -460,7 +461,7 @@ func hashEvent(model auditLogModel) []byte {
 		ActorRef: model.ActorRef, OnBehalfUserRef: model.OnBehalfUserRef, Action: model.Action,
 		ResourceType: model.ResourceType, ResourceID: model.ResourceID, Outcome: model.Outcome,
 		Reason: model.Reason, RequestID: model.RequestID, TraceID: model.TraceID, RunID: model.RunID,
-		Source: model.Source, Metadata: model.Metadata, PrevEventHash: model.PrevEventHash,
+		Source: model.Source, Metadata: metadata, PrevEventHash: model.PrevEventHash,
 		SignatureVersion: model.SignatureVersion,
 	}
 	value, _ := json.Marshal(canonical)

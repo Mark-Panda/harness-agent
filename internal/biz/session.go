@@ -201,6 +201,18 @@ func WithSharedSessionDetector(detector SharedSessionDetector) SessionServiceOpt
 	}
 }
 
+// SessionSandboxReleaser 在会话归档后释放该会话绑定的有状态沙箱实例。
+type SessionSandboxReleaser interface {
+	ReleaseSession(ctx context.Context, userID, sessionID uuid.UUID) error
+}
+
+// WithSessionSandboxReleaser 注入会话级沙箱释放器，归档会话时回收远端沙箱资源。
+func WithSessionSandboxReleaser(releaser SessionSandboxReleaser) SessionServiceOption {
+	return func(s *SessionService) {
+		s.sandbox = releaser
+	}
+}
+
 // SessionService 实现会话与消息用例，保证用户隔离与状态机约束。
 type SessionService struct {
 	repo    SessionRepository
@@ -210,6 +222,7 @@ type SessionService struct {
 	memory  MemoryTrigger
 	facts   FactTrigger
 	shared  SharedSessionDetector
+	sandbox SessionSandboxReleaser
 }
 
 // NewSessionService 构造会话服务，并应用用户级配额。
@@ -304,9 +317,14 @@ func (s *SessionService) Archive(ctx context.Context, principal Principal, sessi
 	if err != nil {
 		return Session{}, err
 	}
-	// 归档后不再有活跃对话，清理热缓存避免继续占用 Redis 内存。
+	// 归档后不再有活跃对话，清理热缓存与关联的会话沙箱实例，避免继续占用资源。
 	if s.hot != nil {
 		_ = s.hot.Invalidate(ctx, principal.UserID, session.ID)
+	}
+	if s.sandbox != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.sandbox.ReleaseSession(releaseCtx, principal.UserID, session.ID)
+		cancel()
 	}
 	return archived, nil
 }

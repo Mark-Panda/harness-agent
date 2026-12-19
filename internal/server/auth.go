@@ -18,6 +18,7 @@ import (
 
 	"github.com/Mark-Panda/harness-agent/internal/biz"
 	"github.com/Mark-Panda/harness-agent/internal/platform/auth"
+	"github.com/Mark-Panda/harness-agent/internal/platform/observability"
 	"github.com/Mark-Panda/harness-agent/internal/platform/ratelimit"
 	"github.com/Mark-Panda/harness-agent/internal/service"
 	"github.com/google/uuid"
@@ -669,6 +670,7 @@ func (h *authHTTPHandler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		if !h.allowRequest(w, r, "api_user:"+principal.UserID.String()) {
 			return
 		}
+		observability.AnnotateSpanUser(r.Context(), principal.UserID.String())
 		next(w, r.WithContext(biz.WithPrincipal(r.Context(), principal)))
 	}
 }
@@ -707,17 +709,25 @@ func newCSRFToken() (string, error) {
 	return hex.EncodeToString(buffer), nil
 }
 
-// sameOriginRequest 拒绝明显的跨站写请求；无 Origin 的非浏览器客户端不受影响。
+// sameOriginRequest 拒绝明显的跨站写请求（同时校验 Scheme 与 Host）；无 Origin 的非浏览器客户端不受影响。
 func sameOriginRequest(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
 	}
 	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
 	}
-	return strings.EqualFold(parsed.Host, r.Host)
+	if !strings.EqualFold(parsed.Host, r.Host) {
+		return false
+	}
+	// 直连 TLS 请求仅允许 https Origin；若在反代后由 X-Forwarded-Proto 标明 https 同样拒绝 http 降级 Origin。
+	expectedScheme := "http"
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		expectedScheme = "https"
+	}
+	return strings.EqualFold(parsed.Scheme, expectedScheme)
 }
 
 func clientIP(r *http.Request) string {

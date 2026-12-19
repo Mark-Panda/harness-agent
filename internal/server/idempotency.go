@@ -45,7 +45,7 @@ func withIdempotency(service *biz.IdempotencyService, resourceType string, next 
 		}
 		_ = r.Body.Close()
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		hash := sha256.Sum256([]byte(r.Method + "\n" + r.URL.Path + "\n" + string(body)))
+		hash := sha256.Sum256([]byte(r.Method + "\n" + r.URL.Path + "\n" + r.URL.RawQuery + "\n" + string(body)))
 		outcome, err := service.Begin(r.Context(), principal.UserID, key, resourceType, hash[:])
 		if err != nil {
 			writeIdempotencyError(w, err)
@@ -64,6 +64,14 @@ func withIdempotency(service *biz.IdempotencyService, resourceType string, next 
 		}
 
 		recorder := &idempotentResponseWriter{header: make(http.Header), status: http.StatusOK}
+		settled := false
+		defer func() {
+			if !settled {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), idempotencyStoreTimeout)
+				defer cancel()
+				_ = service.Fail(cleanupCtx, principal.UserID, key)
+			}
+		}()
 		next(recorder, r)
 		resourceID := responseResourceID(recorder.body.Bytes())
 		// 业务已执行完毕，结束标记必须落库：使用不随客户端断开取消的上下文，
@@ -75,11 +83,14 @@ func withIdempotency(service *biz.IdempotencyService, resourceType string, next 
 			if err := service.Complete(storeCtx, principal.UserID, key, recorder.status, recorder.body.Bytes(), resourceID); err != nil {
 				// 释放占位，避免键永久停留在 in_progress 导致同键重试一直被拒绝。
 				_ = service.Fail(storeCtx, principal.UserID, key)
+				settled = true
 				writeErrorCode(w, http.StatusInternalServerError, "idempotency_store_failed")
 				return
 			}
+			settled = true
 		} else {
 			_ = service.Fail(storeCtx, principal.UserID, key)
+			settled = true
 		}
 		for name, values := range recorder.header {
 			for _, value := range values {

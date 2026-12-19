@@ -233,7 +233,16 @@ func spaHandler(assets fs.FS) http.Handler {
 			}
 			name = "index.html"
 		} else {
+			info, statErr := file.Stat()
 			_ = file.Close()
+			if statErr != nil || info.IsDir() {
+				// 禁止对静态资源目录（如 /assets/）输出目录列表。
+				if name == "assets" || strings.HasPrefix(name, "assets/") {
+					http.NotFound(w, r)
+					return
+				}
+				name = "index.html"
+			}
 		}
 		if name == "index.html" {
 			content, err := fs.ReadFile(assets, "index.html")

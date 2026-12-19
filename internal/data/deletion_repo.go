@@ -301,13 +301,20 @@ func toBizDeletionRequest(record deletionRequestModel) biz.DeletionRequest {
 
 // DeletionExecutor 执行会话与记忆的实际清理。
 type DeletionExecutor struct {
-	db  *gorm.DB
-	hot biz.HotMessageStore
+	db        *gorm.DB
+	hot       biz.HotMessageStore
+	loopGuard *RedisLoopGuardFactory
 }
 
 // NewDeletionExecutor 构造删除执行器；hot 可为空，表示无热缓存需要清理。
 func NewDeletionExecutor(db *gorm.DB, hot biz.HotMessageStore) *DeletionExecutor {
 	return &DeletionExecutor{db: db, hot: hot}
+}
+
+// WithLoopGuard 注入 Redis 工具循环守卫工厂，删除会话或注销账号时同步清理关联 loop_guard 键。
+func (e *DeletionExecutor) WithLoopGuard(factory *RedisLoopGuardFactory) *DeletionExecutor {
+	e.loopGuard = factory
+	return e
 }
 
 // DeleteSession 清理会话及其消息、Run、摘要、事实、向量、外部绑定、关联任务与缓存。
@@ -375,6 +382,13 @@ DELETE FROM jobs WHERE user_id = ? AND (
 			return fmt.Errorf("invalidate %d session caches: %s", len(failures), strings.Join(failures, ","))
 		}
 	}
+	if e.loopGuard != nil {
+		for _, targetID := range sessionIDs {
+			if err := e.loopGuard.DeleteSession(ctx, userID, targetID); err != nil {
+				return fmt.Errorf("delete session loop_guard cache %s: %w", targetID, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -403,6 +417,15 @@ SET memory_cleared_at = EXCLUDED.memory_cleared_at, updated_at = EXCLUDED.update
 			userID, []string{biz.MemoryEmbedJobType, biz.SummaryJobType, biz.FactExtractJobType}).Error; err != nil {
 			return err
 		}
+		// 飞书群聊话题的发言人事实提取任务挂在会话所有者 user_id 下，必须切系统作用域按 payload.fact_owner_id 一并清理，
+		// 防止在途/待执行任务在用户清空个人记忆后把已删事实重新写回。
+		if err := tx.Exec("SELECT set_config('app.system', 'on', true)").Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`DELETE FROM jobs WHERE job_type = ? AND payload->>'fact_owner_id' = ?`,
+			biz.FactExtractJobType, userID.String()).Error; err != nil {
+			return err
+		}
 		for _, statement := range []string{
 			"DELETE FROM memory_vectors WHERE user_id = ?",
 			"DELETE FROM memory_facts WHERE user_id = ?",
@@ -426,6 +449,13 @@ SET memory_cleared_at = EXCLUDED.memory_cleared_at, updated_at = EXCLUDED.update
 		}
 		if len(failures) > 0 {
 			return fmt.Errorf("invalidate %d session caches: %s", len(failures), strings.Join(failures, ","))
+		}
+	}
+	if e.loopGuard != nil {
+		for _, targetID := range sessionIDs {
+			if err := e.loopGuard.DeleteSession(ctx, userID, targetID); err != nil {
+				return fmt.Errorf("delete session loop_guard cache %s: %w", targetID, err)
+			}
 		}
 	}
 	return nil
@@ -499,6 +529,10 @@ func (e *DeletionExecutor) DeleteAccount(ctx context.Context, userID uuid.UUID) 
 				return err
 			}
 		}
+		if err := tx.Exec(`DELETE FROM jobs WHERE job_type = ? AND payload->>'fact_owner_id' = ?`,
+			biz.FactExtractJobType, userID.String()).Error; err != nil {
+			return err
+		}
 		// 匿名化保留 users 行；状态 deleted 阻止登录，credential_version 使所有令牌失效。
 		anonymized := "deleted_" + strings.ReplaceAll(userID.String(), "-", "")
 		return tx.Exec(`
@@ -518,6 +552,11 @@ UPDATE users SET username = ?, username_normalized = ?, password_hash = '', stat
 		}
 		if len(failures) > 0 {
 			return fmt.Errorf("invalidate %d account session caches: %s", len(failures), strings.Join(failures, ","))
+		}
+	}
+	if e.loopGuard != nil {
+		if err := e.loopGuard.DeleteUser(ctx, userID); err != nil {
+			return fmt.Errorf("delete account loop_guard caches: %w", err)
 		}
 	}
 	return nil

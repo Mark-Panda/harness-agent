@@ -106,7 +106,7 @@ func TestRouterDecideRules(t *testing.T) {
 	config := testConfig()
 	router := &Router{candidates: []Candidate{candidate}, config: config, current: 0, attempts: 1, excluded: map[int]string{}}
 	decision := func(err error) (routeAction, time.Duration, string) {
-		return router.decide(err, candidate, 0, false)
+		return router.decide(context.Background(), err, candidate, 0, false)
 	}
 	if action, _, _ := decision(fmt.Errorf("%w", ErrContextExceeded)); action != routeFail {
 		t.Fatalf("context without larger candidate must fail, got %v", action)

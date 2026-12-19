@@ -233,6 +233,40 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
   const streamCursor = useRef({ runID: "", seq: 0 });
   const [approvals, setApprovals] = useState<ToolApproval[]>([]);
   const [deciding, setDeciding] = useState<string | null>(null);
+  const [sessionSettingBusy, setSessionSettingBusy] = useState(false);
+
+  const updateMemoryPolicy = async (policy: "private" | "group" | "disabled") => {
+    if (!sessionId || sessionSettingBusy) return;
+    setSessionSettingBusy(true);
+    setActionError(null);
+    try {
+      await mutate<Session>(`/api/v1/sessions/${sessionId}/memory-policy`, "PUT", { memory_policy: policy }, crypto.randomUUID());
+      session.reload();
+      toast.show("已更新会话记忆策略", "success");
+    } catch (failure) {
+      setActionError(describeError(failure));
+    } finally {
+      setSessionSettingBusy(false);
+    }
+  };
+
+  const runFeishuBindingAction = async (
+    action: "feishu-unbind" | "feishu-close" | "feishu-archive" | "feishu-restore",
+    label: string,
+  ) => {
+    if (!sessionId || sessionSettingBusy) return;
+    setSessionSettingBusy(true);
+    setActionError(null);
+    try {
+      await mutate<Record<string, number>>(`/api/v1/sessions/${sessionId}/${action}`, "POST", {}, crypto.randomUUID());
+      session.reload();
+      toast.show(`已完成：${label}`, "success");
+    } catch (failure) {
+      setActionError(describeError(failure));
+    } finally {
+      setSessionSettingBusy(false);
+    }
+  };
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showJump, setShowJump] = useState(false);
@@ -1256,6 +1290,44 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
                   </div>
                 ) : <p className="text-sm text-muted">本轮没有工具调用记录。</p>}
               </section>
+              <section aria-label="会话记忆策略">
+                <h3 className="mb-2 text-sm font-semibold">会话记忆策略</h3>
+                <p className="mb-2 text-xs text-muted">控制本会话是否读写长期记忆、摘要与个人画像。</p>
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      ["private", "个人记忆"],
+                      ["group", "群聊隔离"],
+                      ["disabled", "禁用记忆"],
+                    ] as const
+                  ).map(([value, label]) => {
+                    const current = (session.data?.memory_policy ?? "private") === value;
+                    return (
+                      <Button
+                        key={value}
+                        size="sm"
+                        variant={current ? "primary" : "secondary"}
+                        disabled={sessionSettingBusy || current}
+                        onClick={() => void updateMemoryPolicy(value)}
+                      >
+                        {label}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </section>
+              {session.data?.source === "feishu" ? (
+                <section aria-label="飞书话题绑定">
+                  <h3 className="mb-2 text-sm font-semibold">飞书话题绑定</h3>
+                  <p className="mb-2 text-xs text-muted">管理该会话与飞书话题的自动回复绑定状态。</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" variant="secondary" disabled={sessionSettingBusy} onClick={() => void runFeishuBindingAction("feishu-close", "暂停飞书回复")}>暂停回复</Button>
+                    <Button size="sm" variant="secondary" disabled={sessionSettingBusy} onClick={() => void runFeishuBindingAction("feishu-archive", "归档飞书绑定")}>归档绑定</Button>
+                    <Button size="sm" variant="secondary" disabled={sessionSettingBusy} onClick={() => void runFeishuBindingAction("feishu-restore", "恢复飞书绑定")}>恢复绑定</Button>
+                    <Button size="sm" variant="danger" disabled={sessionSettingBusy} onClick={() => void runFeishuBindingAction("feishu-unbind", "解绑飞书话题")}>解绑话题</Button>
+                  </div>
+                </section>
+              ) : null}
               <section aria-label="历史处理记录">
                 <h3 className="mb-2 text-sm font-semibold">历史处理记录</h3>
                 {runs.error ? <ErrorBanner message={runs.error} onRetry={runs.reload} /> : runs.loading && !runs.data ? <LoadingState /> : runs.data?.items.length ? (

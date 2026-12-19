@@ -1,7 +1,76 @@
 # Sandbox Runner 部署基线
 
-高风险工具（`high` / `critical`）在生产环境禁止在应用进程内执行。应用通过
-`pkg/sandbox` 客户端调用独立 Sandbox Runner，契约如下：
+高风险工具（`high` / `critical`）与全部内置工具在生产环境禁止在应用进程内执行。应用通过
+`pkg/sandbox` 支持两种 Provider：
+
+1. **`opensandbox`（推荐）**：原生集成 [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) Go SDK，本地可用 Docker 后端（支持 macOS / Linux），生产可无缝切换 Kubernetes（gVisor / Kata / Firecracker），并支持按 `(user_id, session_id)` 复用与回收会话级隔离环境，同时原生支持 `skill_run_script` 技能包脚本上传执行。
+2. **`http`（兼容默认）**：调用自托管 HTTP Sandbox Runner。
+
+---
+
+## 一、OpenSandbox 集成（推荐）
+
+### 本地开发一键启用（macOS / Linux）
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.opensandbox.yml up --build
+```
+
+本地组合配置同时启动：
+- `opensandbox`：Docker 后端 OpenSandbox Server（沙箱容器运行在默认 `bridge` 网络，与 `postgres` / `redis` / `app` 所在的 Compose `default` 网络隔离，并通过 egress sidecar 执行网络策略）。
+- `sandbox-runner`：仓库内置独立 Runner 与高风险 MCP 代理服务（`cmd/sandbox-runner`，监听 `:8081`），自动作为 `app` 的 `mcp_proxy_endpoint`。
+
+本地网络与安全说明：
+- **本地默认允许公网出站**：`docker-compose.opensandbox.yml` 将 `OPENSANDBOX_NETWORK_DEFAULT` 设为 `allow`，沙箱容器运行在默认 `bridge` 网络，方便本地测试 `http_request`、`pip install` 等公网访问；同时默认通过 `OPENSANDBOX_EGRESS_DENY` 屏蔽私网与云元数据地址（`169.254.0.0/16`、`100.100.100.200/32`、RFC1918 等），按需可通过环境变量调整。
+- **生产强制出网限制**：`APP_ENV=production` 下配置校验强制要求 `agent.sandbox.opensandbox.default_network_action=deny`（留空或 `allow` 均会拒绝启动），仅允许通过 `egress_allow` 白名单放行必要域名/IP。
+- **`docker.sock` 仅限本地开发**：`opensandbox` 挂载 `/var/run/docker.sock` 仅用于本地 Docker Desktop/Linux 开发调试，生产环境严禁挂载宿主 `docker.sock`，请切换 Kubernetes 后端（gVisor / Kata / Firecracker）。
+
+### 生产配置示例
+
+```yaml
+agent:
+  sandbox:
+    provider: opensandbox
+    require_for_high_risk: true
+    endpoint: https://opensandbox.internal:8443
+    token: ${SANDBOX_TOKEN}
+    allow_insecure: false
+    timeout: 60s
+    max_response_bytes: 1048576
+    opensandbox:
+      image: opensandbox/code-interpreter:v1.0.1
+      workspace_dir: /workspace
+      ttl: 15m
+      ready_timeout: 30s
+      cpu_limit: "1"
+      memory_limit: "512Mi"
+      use_server_proxy: false
+      default_network_action: deny
+      egress_allow: []
+      # 可选：高风险 MCP 独立代理端点（与代码沙箱职责分离）
+      mcp_proxy_endpoint: https://mcp-proxy.internal:8443
+      mcp_proxy_token: ${OPENSANDBOX_MCP_PROXY_TOKEN}
+```
+
+关键特性：
+- **多用户会话隔离**：按 `(user_id, session_id)` 分配独立沙箱实例，通过 Redis 映射与分布式创建锁确保多副本下同一会话只创建一个实例；会话归档、删除会话与注销账号时均主动销毁关联沙箱，空闲后按 TTL 自动回收。
+- **内置工具全覆盖**：`shell_exec`、`http_request`、`fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_glob`、`fs_grep` 全部路由到沙箱内 `/workspace` 执行。
+- **技能脚本沙箱执行**：`skill_run_script` 每次执行前先清空 `/workspace/.skills/<skill_id>/` 再上传完整技能包，以 `Argv` 方式隔离执行（无 Shell 拼接注入），同时继续受助手的 `approval_mode`（需要审批 / 全自动）约束。
+- **高风险 MCP 职责分离**：高风险 MCP 走独立 `opensandbox.mcp_proxy_endpoint`（仓库内置 `cmd/sandbox-runner` 实现 `/execute/mcp` 契约）；未配置时失败关闭，绝不回退到应用进程内执行。
+
+---
+
+## 二、仓库内置 HTTP Sandbox Runner / MCP 代理（`cmd/sandbox-runner`）
+
+仓库内置 `cmd/sandbox-runner`（镜像内路径 `/app/harness-sandbox-runner`），既可作为 `provider: opensandbox` 的高风险 MCP 代理（`mcp_proxy_endpoint`），也可直接作为 `provider: http` 的完整 HTTP Runner（需配置 `agent.sandbox.skill_scripts: true` 以启用技能脚本与 `/release` 生命周期管理）。
+
+支持接口：
+- `GET /health`：存活检查，返回 `{"status":"ok"}`。
+- `POST /execute`：执行内置工具与技能包脚本（后端连接 OpenSandbox）。
+- `POST /execute/mcp`：按 `server_id` 读取实时 MCP 记录与加密凭据，核验 `status=enabled` 与端点 SHA-256 指纹后通过安全 MCP 客户端执行 `original_name`。
+- `POST /release`：按 `{user_id, session_id}` 销毁会话沙箱，或省略 `session_id` 销毁该用户全部沙箱。
+
+应用通过 `pkg/sandbox` 客户端调用独立 Sandbox Runner，契约如下：
 
 ```http
 POST /execute

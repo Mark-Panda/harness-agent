@@ -441,11 +441,16 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 		}
 		record.EstimatedCost = estimateCost(candidate, record.InputTokens, record.OutputTokens)
 		// 429/503/401/能力或上下文前置拒绝在未吐出任何增量且无供应商用量时属于未计费拒绝，
-		// 结算时退还单 Run 预算预留，避免连续限流/故障切换耗尽正常回退候选的预算。
+		// 结算时退还单 Run 预算预留并清零本轮记账，避免连续限流/故障切换误耗尽预算或虚增用量指标。
 		unbilledRejection := !streamed && response.InputTokens == 0 && response.OutputTokens == 0 &&
 			(errors.Is(callErr, ErrRateLimited) || errors.Is(callErr, ErrAuthentication) ||
 				errors.Is(callErr, ErrRetryable) || errors.Is(callErr, ErrCapability) ||
 				errors.Is(callErr, ErrContextExceeded))
+		if unbilledRejection {
+			record.InputTokens = 0
+			record.OutputTokens = 0
+			record.EstimatedCost = 0
+		}
 		settleAttempt := func() {
 			if unbilledRejection {
 				_ = settle(nil)
@@ -453,8 +458,7 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			}
 			_ = settle(&record)
 		}
-		// 与 Attempt/settle 共用同一份最终明细；Provider 未给 usage 的失败也沿用
-		// record 中已有的请求侧估算与预算预留口径，不在返回层另造一套估算。
+		// 与 Attempt/settle 共用同一份最终明细；未计费拒绝已清零，Provider 未给 usage 的其他失败沿用估算口径。
 		totalUsage.InputTokens += record.InputTokens
 		totalUsage.OutputTokens += record.OutputTokens
 		totalCost += record.EstimatedCost
@@ -489,7 +493,7 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			}
 			return react.Completion{}, callErr
 		}
-		action, wait, reason := r.decide(callErr, candidate, inputTokens, requiresTools)
+		action, wait, reason := r.decide(ctx, callErr, candidate, inputTokens, requiresTools)
 		// 切换原因随 Attempt 事实一并落库，执行树无需从后续事件反推。
 		if action == routeSwitch {
 			record.SwitchReason = reason
@@ -544,12 +548,12 @@ const (
 )
 
 // decide 根据错误分类、尝试次数与上下文适配返回确定性路由动作。
-func (r *Router) decide(err error, candidate Candidate, inputTokens int64, requiresTools bool) (routeAction, time.Duration, string) {
+func (r *Router) decide(ctx context.Context, err error, candidate Candidate, inputTokens int64, requiresTools bool) (routeAction, time.Duration, string) {
 	var responseErr *ResponseError
 	_ = errors.As(err, &responseErr)
 	switch {
 	case errors.Is(err, ErrContextExceeded):
-		if r.hasLargerCandidate(inputTokens, requiresTools) {
+		if r.hasSwitchableLargerCandidate(ctx, inputTokens, requiresTools) {
 			return routeSwitch, 0, "context_window"
 		}
 		return routeFail, 0, ""

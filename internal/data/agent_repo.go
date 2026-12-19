@@ -27,6 +27,8 @@ type agentModel struct {
 	Description string
 	// Mode 编排模式：目前仅支持 react。
 	Mode string
+	// ApprovalMode 工具审批模式：require_approval（默认）或 auto（全自动，无需审批）。
+	ApprovalMode string
 	// ModelPolicyID 引用的模型策略 ID。
 	ModelPolicyID *uuid.UUID `gorm:"type:uuid"`
 	// ModelPolicyVersion 引用的策略版本，与 ID 一起构成外键。
@@ -223,10 +225,10 @@ func (r *AgentRepository) UpdateAgent(ctx context.Context, agent biz.Agent, even
 			query = query.Where("updated_at = ?", agent.UpdatedAt)
 		}
 		result := query.Updates(map[string]any{
-			"description": record.Description, "mode": record.Mode, "model_policy_id": record.ModelPolicyID,
-			"model_policy_version": record.ModelPolicyVersion, "config_snapshot": record.ConfigSnapshot,
-			"builtin_tools": record.BuiltinTools,
-			"status":        record.Status, "updated_at": time.Now().UTC(),
+			"description": record.Description, "mode": record.Mode, "approval_mode": record.ApprovalMode,
+			"model_policy_id": record.ModelPolicyID, "model_policy_version": record.ModelPolicyVersion,
+			"config_snapshot": record.ConfigSnapshot, "builtin_tools": record.BuiltinTools,
+			"status": record.Status, "updated_at": time.Now().UTC(),
 		})
 		if result.Error != nil {
 			return result.Error
@@ -701,6 +703,9 @@ func (r *AgentRepository) ListAgents(ctx context.Context, userID uuid.UUID, incl
 	}
 	limit = NormalizeLimit(limit)
 	var records []agentModel
+	skillsByAgent := map[uuid.UUID][]uuid.UUID{}
+	userSkillsByAgent := map[uuid.UUID][]uuid.UUID{}
+	mcpsByAgent := map[uuid.UUID][]uuid.UUID{}
 	err = WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
 		query := tx.Where("user_id = ?", userID)
 		if !includeArchived {
@@ -709,7 +714,43 @@ func (r *AgentRepository) ListAgents(ctx context.Context, userID uuid.UUID, incl
 		if decoded.ID != uuid.Nil {
 			query = query.Where("(created_at < ? OR (created_at = ? AND id < ?))", decoded.CreatedAt, decoded.CreatedAt, decoded.ID)
 		}
-		return query.Order("created_at DESC, id DESC").Limit(limit + 1).Find(&records).Error
+		if err := query.Order("created_at DESC, id DESC").Limit(limit + 1).Find(&records).Error; err != nil {
+			return err
+		}
+		if len(records) == 0 {
+			return nil
+		}
+		pageRecords := records
+		if len(pageRecords) > limit {
+			pageRecords = pageRecords[:limit]
+		}
+		agentIDs := make([]uuid.UUID, 0, len(pageRecords))
+		for _, rec := range pageRecords {
+			agentIDs = append(agentIDs, rec.ID)
+		}
+		// 单事务批量加载全部绑定，避免每条 Agent 再开独立事务造成 N+1 查询放大。
+		var skills []agentSkillModel
+		if err := tx.Where("user_id = ? AND agent_id IN ?", userID, agentIDs).Order("agent_id, skill_id").Find(&skills).Error; err != nil {
+			return err
+		}
+		for _, item := range skills {
+			skillsByAgent[item.AgentID] = append(skillsByAgent[item.AgentID], item.SkillID)
+		}
+		var userSkills []agentUserSkillModel
+		if err := tx.Where("user_id = ? AND agent_id IN ?", userID, agentIDs).Order("agent_id, user_skill_id").Find(&userSkills).Error; err != nil {
+			return err
+		}
+		for _, item := range userSkills {
+			userSkillsByAgent[item.AgentID] = append(userSkillsByAgent[item.AgentID], item.UserSkillID)
+		}
+		var mcps []agentMCPModel
+		if err := tx.Where("user_id = ? AND agent_id IN ?", userID, agentIDs).Order("agent_id, mcp_id").Find(&mcps).Error; err != nil {
+			return err
+		}
+		for _, item := range mcps {
+			mcpsByAgent[item.AgentID] = append(mcpsByAgent[item.AgentID], item.MCPID)
+		}
+		return nil
 	})
 	if err != nil {
 		return biz.Page[biz.Agent]{}, catalogError("list agents", err)
@@ -724,7 +765,7 @@ func (r *AgentRepository) ListAgents(ctx context.Context, userID uuid.UUID, incl
 		}
 	}
 	for _, record := range records {
-		agent, err := r.GetAgent(ctx, userID, record.ID)
+		agent, err := toBizAgent(record, skillsByAgent[record.ID], userSkillsByAgent[record.ID], mcpsByAgent[record.ID])
 		if err != nil {
 			return biz.Page[biz.Agent]{}, err
 		}
@@ -925,10 +966,14 @@ func fromBizAgent(agent biz.Agent) (agentModel, []agentSkillModel, []agentUserSk
 	for _, mcpID := range agent.MCPIDs {
 		mcps = append(mcps, agentMCPModel{AgentID: agent.ID, MCPID: mcpID, UserID: agent.UserID, Config: datatypes.JSON([]byte("{}"))})
 	}
+	approvalMode := string(agent.ApprovalMode)
+	if approvalMode == "" {
+		approvalMode = string(biz.AgentApprovalRequired)
+	}
 	return agentModel{
 		ID: agent.ID, UserID: agent.UserID, Name: agent.Name, Description: agent.Description, Mode: string(agent.Mode),
-		ModelPolicyID: agent.ModelPolicyID, ModelPolicyVersion: agent.ModelPolicyVersion, Version: agent.Version,
-		ConfigSnapshot: datatypes.JSON(snapshot), BuiltinTools: builtinTools, Status: string(agent.Status),
+		ApprovalMode: approvalMode, ModelPolicyID: agent.ModelPolicyID, ModelPolicyVersion: agent.ModelPolicyVersion,
+		Version: agent.Version, ConfigSnapshot: datatypes.JSON(snapshot), BuiltinTools: builtinTools, Status: string(agent.Status),
 	}, skills, userSkills, mcps, nil
 }
 
@@ -1086,11 +1131,16 @@ func toBizAgent(record agentModel, skillIDs, userSkillIDs, mcpIDs []uuid.UUID) (
 			return biz.Agent{}, err
 		}
 	}
+	approvalMode := biz.AgentApprovalMode(record.ApprovalMode)
+	if approvalMode == "" {
+		approvalMode = biz.AgentApprovalRequired
+	}
 	return biz.Agent{
 		ID: record.ID, UserID: record.UserID, Name: record.Name, Description: record.Description, Mode: biz.AgentMode(record.Mode),
-		ModelPolicyID: record.ModelPolicyID, ModelPolicyVersion: record.ModelPolicyVersion, Version: record.Version,
-		ConfigSnapshot: snapshot, SkillIDs: skillIDs, UserSkillIDs: userSkillIDs, MCPIDs: mcpIDs, BuiltinTools: builtinTools,
-		Status: biz.AgentStatus(record.Status), CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
+		ApprovalMode: approvalMode, ModelPolicyID: record.ModelPolicyID, ModelPolicyVersion: record.ModelPolicyVersion,
+		Version: record.Version, ConfigSnapshot: snapshot, SkillIDs: skillIDs, UserSkillIDs: userSkillIDs,
+		MCPIDs: mcpIDs, BuiltinTools: builtinTools, Status: biz.AgentStatus(record.Status),
+		CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
 	}, nil
 }
 

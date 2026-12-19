@@ -86,6 +86,12 @@ type FeishuIdentityStore interface {
 	Resolve(ctx context.Context, tenantKey, openID string) (FeishuIdentity, error)
 }
 
+// FeishuIdentityFinder 提供只读身份查询，供卡片审批回调等只验权不建号的场景使用。
+type FeishuIdentityFinder interface {
+	// Find 按 provider + tenant + open_id 只读查找已绑定用户，绝不自动创建账号。
+	Find(ctx context.Context, tenantKey, openID string) (FeishuIdentity, bool, error)
+}
+
 // FeishuConversationBinding 是 tenant/chat/thread 到内部 Session 的绑定。
 type FeishuConversationBinding struct {
 	// ID 绑定唯一标识。
@@ -348,6 +354,10 @@ type FeishuIngestResult struct {
 	Challenge string
 	// Accepted 事件已持久化或已忽略，可返回 200 快速 ACK。
 	Accepted bool
+	// EventType 已接入的事件类型，便于回调层按协议返回差异化响应（如卡片 toast）。
+	EventType string
+	// Toast 飞书交互卡片回调（card.action.trigger）返回的即时提示。
+	Toast *feishu.CardToast
 }
 
 // NewFeishuIngestService 构造事件接入服务。
@@ -479,11 +489,19 @@ func (s *FeishuIngestService) persistEnvelope(ctx context.Context, envelope feis
 	if err != nil {
 		return FeishuIngestResult{}, err
 	}
+	var toast *feishu.CardToast
+	if envelope.Header.EventType == feishu.EventTypeCardAction {
+		var actionValue map[string]any
+		if cardEvent, parseErr := feishu.ParseCardActionEvent(envelope.Event); parseErr == nil {
+			actionValue = cardEvent.ActionValue
+		}
+		toast = feishu.CardActionAckToast(actionValue)
+	}
 	if !inserted {
 		if existing, getErr := s.events.GetEvent(ctx, envelope.Header.EventID); getErr == nil {
 			switch existing.Status {
 			case FeishuEventProcessed, FeishuEventIgnored, FeishuEventDead:
-				return FeishuIngestResult{Accepted: true}, nil
+				return FeishuIngestResult{Accepted: true, EventType: envelope.Header.EventType, Toast: toast}, nil
 			}
 		}
 	}
@@ -493,7 +511,7 @@ func (s *FeishuIngestService) persistEnvelope(ctx context.Context, envelope feis
 		_ = s.events.MarkEventStatus(ctx, envelope.Header.EventID, FeishuEventFailed, "enqueue feishu event failed", s.now())
 		return FeishuIngestResult{}, err
 	}
-	return FeishuIngestResult{Accepted: true}, nil
+	return FeishuIngestResult{Accepted: true, EventType: envelope.Header.EventType, Toast: toast}, nil
 }
 
 // handleWithVerifier 在验签器就绪后进入统一处理流程，并携带期望的应用 ID。

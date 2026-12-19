@@ -18,7 +18,11 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -234,6 +238,91 @@ func TraceIDFrom(ctx context.Context) string {
 var defaultTracePropagator = propagation.NewCompositeTextMapPropagator(
 	propagation.TraceContext{}, propagation.Baggage{},
 )
+
+// TracingOptions 配置 OpenTelemetry SDK TracerProvider 与 OTLP HTTP 导出器。
+type TracingOptions struct {
+	// ServiceName 服务名，空值默认 harness-agent。
+	ServiceName string
+	// Environment 部署环境（development/staging/production）。
+	Environment string
+	// OTLPEndpoint OTLP HTTP 接收端地址（如 http://jaeger:4318 或 jaeger:4318）；为空时仍启用本地 SDK 生成合法 Span。
+	OTLPEndpoint string
+	// Insecure 是否允许非 TLS 连接 OTLP 端点。
+	Insecure bool
+	// SampleRatio 采样率 (0, 1]；<=0 或 >=1 时默认全量采样。
+	SampleRatio float64
+}
+
+// InitTracing 初始化并注册全局 OpenTelemetry SDK TracerProvider 及 W3C 传播器。
+// 返回的 shutdown 必须在服务退出时调用以刷出缓冲 Span。
+func InitTracing(ctx context.Context, opts TracingOptions) (func(context.Context) error, error) {
+	serviceName := strings.TrimSpace(opts.ServiceName)
+	if serviceName == "" {
+		serviceName = "harness-agent"
+	}
+	resAttrs := []attribute.KeyValue{
+		semconv.ServiceName(serviceName),
+	}
+	if env := strings.TrimSpace(opts.Environment); env != "" {
+		resAttrs = append(resAttrs, semconv.DeploymentEnvironmentName(env))
+	}
+	res := resource.NewSchemaless(resAttrs...)
+
+	sampler := sdktrace.AlwaysSample()
+	if opts.SampleRatio > 0 && opts.SampleRatio < 1 {
+		sampler = sdktrace.ParentBased(sdktrace.TraceIDRatioBased(opts.SampleRatio))
+	}
+	providerOpts := []sdktrace.TracerProviderOption{
+		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sampler),
+	}
+	if endpoint := strings.TrimSpace(opts.OTLPEndpoint); endpoint != "" {
+		exporterOpts := make([]otlptracehttp.Option, 0, 2)
+		if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
+			exporterOpts = append(exporterOpts, otlptracehttp.WithEndpointURL(endpoint))
+		} else {
+			exporterOpts = append(exporterOpts, otlptracehttp.WithEndpoint(endpoint))
+			if opts.Insecure {
+				exporterOpts = append(exporterOpts, otlptracehttp.WithInsecure())
+			}
+		}
+		exporter, err := otlptracehttp.New(ctx, exporterOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("init otlp trace exporter: %w", err)
+		}
+		providerOpts = append(providerOpts, sdktrace.WithBatcher(exporter))
+	}
+	provider := sdktrace.NewTracerProvider(providerOpts...)
+	SetupTracing(provider)
+	return provider.Shutdown, nil
+}
+
+// AnnotateSpanUser 将鉴权后的 user_id 写入当前活动 Span，便于按 user_id 聚合全链路追踪。
+func AnnotateSpanUser(ctx context.Context, userID string) {
+	if ctx == nil || strings.TrimSpace(userID) == "" {
+		return
+	}
+	span := trace.SpanFromContext(ctx)
+	if span != nil && span.IsRecording() {
+		span.SetAttributes(attribute.String("user.id", userID))
+	}
+}
+
+// NormalizeToolMetricLabel 归一化工具指标标签，防止动态 MCP 工具名导致 Prometheus 基数爆炸。
+func NormalizeToolMetricLabel(toolName string) string {
+	name := strings.TrimSpace(toolName)
+	switch {
+	case name == "":
+		return "unknown"
+	case strings.HasPrefix(name, "mcp__"):
+		return "mcp_tool"
+	case name == "shell_exec", name == "http_request",
+		strings.HasPrefix(name, "fs_"), strings.HasPrefix(name, "skill_"):
+		return name
+	default:
+		return "custom_tool"
+	}
+}
 
 // SetupTracing 安装 W3C Trace Context/Baggage 传播器；provider 为空时仅做 TraceID 传播。
 func SetupTracing(provider trace.TracerProvider) {

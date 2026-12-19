@@ -8,7 +8,7 @@ import { useRemote } from "../lib/hooks";
 import { MultiSelect } from "../components/MultiSelect";
 import { Icon } from "../components/Icon";
 import { useToast } from "../components/Toast";
-import type { Agent, AgentInput, AgentMode, BuiltinTool, MCP, ModelPolicy, Page, Skill, UserSkill } from "../lib/types";
+import type { Agent, AgentApprovalMode, AgentInput, AgentMode, BuiltinTool, MCP, ModelPolicy, Page, Skill, UserSkill } from "../lib/types";
 import { Badge, Button, Callout, Card, ChoiceCard, ConfirmDialog, ErrorBanner, Field, Input, LoadingState, PageHeader, Select, Textarea, cn } from "../components/ui";
 
 const modes: Array<{ value: AgentMode; title: string; description: string; badge?: string }> = [
@@ -20,22 +20,50 @@ const modes: Array<{ value: AgentMode; title: string; description: string; badge
   },
 ];
 
+const approvalModes: Array<{
+  value: AgentApprovalMode;
+  title: string;
+  description: string;
+  badge: string;
+  badgeTone: "info" | "warning";
+}> = [
+  {
+    value: "require_approval",
+    title: "需要审批",
+    description: "中高风险工具（如命令执行、HTTP 请求、文件写入、技能脚本、高风险 MCP）执行前暂停等待你审批；低风险工具自动执行。",
+    badge: "默认",
+    badgeTone: "info",
+  },
+  {
+    value: "auto",
+    title: "全自动（无需任何审批）",
+    description: "所有工具（内置命令/文件/HTTP、MCP、技能脚本）全部自动执行，不需要人工审批确认。",
+    badge: "谨慎开启",
+    badgeTone: "warning",
+  },
+];
+
 const stepTitles = ["基本信息", "工作方式", "模型与能力", "检查与发布"];
 
 // 平台内置工具的兜底清单；正常以 /api/v1/builtin-tools 返回的目录为准。
-const fallbackBuiltinTools = [
-  { id: "shell_exec", label: "命令执行", detail: "shell_exec · 高风险，需人工审批" },
-  { id: "http_request", label: "HTTP 请求", detail: "http_request · 高风险，需人工审批" },
-  { id: "fs_read_file", label: "读取文件", detail: "fs_read_file · 低风险" },
-  { id: "fs_write_file", label: "写入文件", detail: "fs_write_file · 中风险，需人工审批" },
-  { id: "fs_edit_file", label: "编辑文件", detail: "fs_edit_file · 中风险，需人工审批" },
-  { id: "fs_list_dir", label: "列举目录", detail: "fs_list_dir · 低风险" },
-  { id: "fs_glob", label: "文件查找", detail: "fs_glob · 低风险" },
-  { id: "fs_grep", label: "内容检索", detail: "fs_grep · 低风险" },
+const fallbackBuiltinTools: Array<{ id: string; label: string; risk: string }> = [
+  { id: "shell_exec", label: "命令执行", risk: "high" },
+  { id: "http_request", label: "HTTP 请求", risk: "high" },
+  { id: "fs_read_file", label: "读取文件", risk: "low" },
+  { id: "fs_write_file", label: "写入文件", risk: "medium" },
+  { id: "fs_edit_file", label: "编辑文件", risk: "medium" },
+  { id: "fs_list_dir", label: "列举目录", risk: "low" },
+  { id: "fs_glob", label: "文件查找", risk: "low" },
+  { id: "fs_grep", label: "内容检索", risk: "low" },
 ];
 const fallbackBuiltinToolIDs = fallbackBuiltinTools.map((tool) => tool.id);
 
-function builtinRiskLabel(risk: string): string {
+function builtinRiskLabel(risk: string, approvalMode: AgentApprovalMode): string {
+  if (approvalMode === "auto") {
+    if (risk === "high") return "高风险 · 自动执行";
+    if (risk === "medium") return "中风险 · 自动执行";
+    return "低风险";
+  }
   if (risk === "high") return "高风险，需人工审批";
   if (risk === "medium") return "中风险，需人工审批";
   return "低风险";
@@ -65,6 +93,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [mode, setMode] = useState<AgentMode>("react");
+  const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>("require_approval");
   const [policyID, setPolicyID] = useState("");
   const [skillIDs, setSkillIDs] = useState<string[]>([]);
   const [userSkillIDs, setUserSkillIDs] = useState<string[]>([]);
@@ -104,13 +133,16 @@ function AgentWizard({ agentId }: { agentId?: string }) {
   const catalogTools = builtinCatalog.data?.items ?? [];
   const builtinToolOptions = catalogTools.length > 0
     ? catalogTools.filter((tool) => tool.enabled).map((tool) => ({
-      id: tool.name, label: tool.label, detail: `${tool.name} · ${builtinRiskLabel(tool.risk_level)}`,
+      id: tool.name, label: tool.label, detail: `${tool.name} · ${builtinRiskLabel(tool.risk_level, approvalMode)}`,
     }))
-    : fallbackBuiltinTools;
+    : fallbackBuiltinTools.map((tool) => ({
+      id: tool.id, label: tool.label, detail: `${tool.id} · ${builtinRiskLabel(tool.risk, approvalMode)}`,
+    }));
   const defaultBuiltinToolIDs = builtinToolOptions.map((tool) => tool.id);
   const defaultBuiltinKey = defaultBuiltinToolIDs.join(",");
   const selectedPolicy = publishedPolicies.find((policy) => policy.id === policyID) ?? null;
   const selectedMode = modes.find((item) => item.value === mode) ?? modes[0];
+  const selectedApprovalMode = approvalModes.find((item) => item.value === approvalMode) ?? approvalModes[0];
 
   // 编辑草稿时只在首次加载后回填，避免用户输入被轮询覆盖。
   useEffect(() => {
@@ -120,6 +152,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
     setName(editing.data.name);
     setDescription(editing.data.description);
     setMode(editing.data.mode);
+    setApprovalMode(editing.data.approval_mode ?? "require_approval");
     setPolicyID(editing.data.model_policy_id ?? "");
     setSkillIDs(editing.data.skill_ids ?? []);
     setUserSkillIDs(editing.data.user_skill_ids ?? []);
@@ -148,7 +181,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
   const canLeaveModel = selectedPolicy !== null;
   // 有未保存内容时，关闭浏览器和返回列表前都先确认，避免整页填写白费。
   const defaultPolicyID = publishedPolicies[0]?.id ?? "";
-  const draftSignature = JSON.stringify([name.trim(), description.trim(), mode, policyID, [...skillIDs].sort(), [...userSkillIDs].sort(), [...excludedInherited].sort(), [...mcpIDs].sort(), [...builtinTools].sort()]);
+  const draftSignature = JSON.stringify([name.trim(), description.trim(), mode, approvalMode, policyID, [...skillIDs].sort(), [...userSkillIDs].sort(), [...excludedInherited].sort(), [...mcpIDs].sort(), [...builtinTools].sort()]);
   const dirty = useMemo(() => {
     if (savedDraft?.signature === draftSignature) return false;
     if (isEditing && editing.data) {
@@ -156,6 +189,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
       return name.trim() !== editing.data.name
         || description !== editing.data.description
         || mode !== editing.data.mode
+        || approvalMode !== (editing.data.approval_mode ?? "require_approval")
         || policyID !== (editing.data.model_policy_id ?? "")
         || !sameIDs(skillIDs, editing.data.skill_ids ?? [])
         || !sameIDs(userSkillIDs, editing.data.user_skill_ids ?? [])
@@ -166,13 +200,14 @@ function AgentWizard({ agentId }: { agentId?: string }) {
     return name.trim().length > 0
       || description.trim().length > 0
       || mode !== "react"
+      || approvalMode !== "require_approval"
       || policyID !== defaultPolicyID
       || skillIDs.length > 0
       || userSkillIDs.length > 0
       || mcpIDs.length > 0
       || excludedInherited.length > 0
       || [...builtinTools].sort().join() !== [...defaultBuiltinToolIDs].sort().join();
-  }, [isEditing, editing.data, name, description, mode, policyID, defaultPolicyID, skillIDs, userSkillIDs, excludedInherited, mcpIDs, builtinTools, defaultBuiltinKey, draftSignature, savedDraft]);
+  }, [isEditing, editing.data, name, description, mode, approvalMode, policyID, defaultPolicyID, skillIDs, userSkillIDs, excludedInherited, mcpIDs, builtinTools, defaultBuiltinKey, draftSignature, savedDraft]);
 
   const blocker = useBlocker(({ currentLocation, nextLocation }) =>
     !allowNavigation.current && dirty && currentLocation.pathname !== nextLocation.pathname,
@@ -221,6 +256,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
         name: name.trim(),
         description: description.trim(),
         mode,
+        approval_mode: approvalMode,
         model_policy_id: selectedPolicy.id,
         model_policy_version: selectedPolicy.version,
         skill_ids: skillIDs,
@@ -335,21 +371,39 @@ function AgentWizard({ agentId }: { agentId?: string }) {
       ) : null}
 
       {step === 1 ? (
-        <Card title="工作方式">
-          <div role="radiogroup" aria-label="工作方式" className="flex flex-col gap-3">
-            {modes.map((item) => (
-              <ChoiceCard
-                key={item.value}
-                name="agent-mode"
-                selected={mode === item.value}
-                title={item.title}
-                description={item.description}
-                badge={item.badge ? <Badge tone="warning">{item.badge}</Badge> : undefined}
-                onSelect={() => setMode(item.value)}
-              />
-            ))}
-          </div>
-        </Card>
+        <div className="flex flex-col gap-4">
+          <Card title="工作方式">
+            <div role="radiogroup" aria-label="工作方式" className="flex flex-col gap-3">
+              {modes.map((item) => (
+                <ChoiceCard
+                  key={item.value}
+                  name="agent-mode"
+                  selected={mode === item.value}
+                  title={item.title}
+                  description={item.description}
+                  badge={item.badge ? <Badge tone="warning">{item.badge}</Badge> : undefined}
+                  onSelect={() => setMode(item.value)}
+                />
+              ))}
+            </div>
+          </Card>
+
+          <Card title="工具审批模式" description="决定助手调用内置工具、MCP 与技能脚本时是否需要人工审批。">
+            <div role="radiogroup" aria-label="工具审批模式" className="flex flex-col gap-3">
+              {approvalModes.map((item) => (
+                <ChoiceCard
+                  key={item.value}
+                  name="agent-approval-mode"
+                  selected={approvalMode === item.value}
+                  title={item.title}
+                  description={item.description}
+                  badge={<Badge tone={item.badgeTone}>{item.badge}</Badge>}
+                  onSelect={() => setApprovalMode(item.value)}
+                />
+              ))}
+            </div>
+          </Card>
+        </div>
       ) : null}
 
       {step === 2 ? (
@@ -469,7 +523,9 @@ function AgentWizard({ agentId }: { agentId?: string }) {
               empty="平台未配置内置工具"
             />
             <p className="mt-2 text-xs leading-5 text-muted">
-              默认全部启用；取消勾选可让该助手不暴露对应能力。高风险工具每次调用仍需人工审批。
+              {approvalMode === "auto"
+                ? "默认全部启用；取消勾选可让该助手不暴露对应能力。当前已选择全自动模式，所选工具均会直接自动执行，无需人工审批。"
+                : "默认全部启用；取消勾选可让该助手不暴露对应能力。中高风险工具每次调用仍需人工审批。"}
             </p>
           </div>
         </div>
@@ -489,6 +545,14 @@ function AgentWizard({ agentId }: { agentId?: string }) {
               <dd className="mt-1 text-xs leading-5 text-muted">{selectedMode.description}</dd>
             </div>
             <div className="rounded-lg border border-line bg-paper-raised p-4">
+              <dt className="text-[11px] tracking-wide text-muted">工具审批模式</dt>
+              <dd className="mt-1 flex flex-wrap items-center gap-2 text-lg text-ink">
+                <span>{selectedApprovalMode.title}</span>
+                <Badge tone={selectedApprovalMode.badgeTone}>{selectedApprovalMode.badge}</Badge>
+              </dd>
+              <dd className="mt-1 text-xs leading-5 text-muted">{selectedApprovalMode.description}</dd>
+            </div>
+            <div className="rounded-lg border border-line bg-paper-raised p-4">
               <dt className="text-[11px] tracking-wide text-muted">选模规则</dt>
               <dd className="mt-1 text-lg text-ink">{selectedPolicy?.name ?? "未选择"}</dd>
               <dd className="mt-1 text-xs leading-5 text-muted">{selectedPolicy ? `v${selectedPolicy.version} · ${selectedPolicy.candidates.length} 个候选模型` : "发布前必须选择"}</dd>
@@ -505,7 +569,11 @@ function AgentWizard({ agentId }: { agentId?: string }) {
           <ol className="mt-5 flex flex-col gap-2 text-xs leading-5 text-muted">
             <li>· 发布后，助手会出现在“对话”页的助手列表里。</li>
             <li>· 如果之后想改配置，从助手卡片点“创建新版本”，旧版本仍可用于已有会话。</li>
-            <li>· 高风险外部工具在第一次执行前会请求你审批。</li>
+            <li>
+              {approvalMode === "auto"
+                ? "· 当前助手已开启全自动模式，所有内置工具、MCP 与技能脚本都将自动执行，无需人工审批。"
+                : "· 中高风险工具在执行前会请求你审批。"}
+            </li>
           </ol>
         </Card>
       ) : null}

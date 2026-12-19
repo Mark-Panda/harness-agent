@@ -126,6 +126,7 @@ func TestSanitizeMetadataDropsSecretsAndNestedContent(t *testing.T) {
 func TestSanitizeMetadataPreservesBuiltinTools(t *testing.T) {
 	metadata, err := sanitizeMetadata(map[string]any{
 		"builtin_tools": []any{"shell_exec", "fs_read_file", 42, strings.Repeat("x", 65)},
+		"approval_mode": "auto",
 		"nested":        []any{"drop"},
 	})
 	if err != nil {
@@ -138,6 +139,9 @@ func TestSanitizeMetadataPreservesBuiltinTools(t *testing.T) {
 	tools, ok := values["builtin_tools"].([]any)
 	if !ok || len(tools) != 2 || tools[0] != "shell_exec" || tools[1] != "fs_read_file" {
 		t.Fatalf("builtin tools = %#v", values["builtin_tools"])
+	}
+	if values["approval_mode"] != "auto" {
+		t.Fatalf("approval_mode = %#v", values["approval_mode"])
 	}
 	if _, exists := values["nested"]; exists {
 		t.Fatal("nested array was retained")

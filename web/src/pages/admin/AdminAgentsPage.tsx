@@ -12,6 +12,11 @@ function modeLabel(mode: string): string {
   return mode === "react" ? "边做边想" : mode;
 }
 
+// approvalModeLabel 把审批模式翻译成中文标签。
+function approvalModeLabel(mode?: string): string {
+  return mode === "auto" ? "全自动" : "需审批";
+}
+
 export default function AdminAgentsPage() {
   const paging = useCursorStack();
   const [userID, setUserID] = useState("");
@@ -129,7 +134,14 @@ export default function AdminAgentsPage() {
                         <p className="mt-0.5 max-w-[320px] truncate text-[11px] text-muted">{agent.description || "—"}</p>
                       </td>
                       <td role="cell" data-column="用户" className="py-3 pr-4 font-mono text-xs text-ink-soft">{agent.username || "—"}</td>
-                      <td role="cell" data-column="工作方式" className="py-3 pr-4 text-xs text-ink-soft">{modeLabel(agent.mode)}</td>
+                      <td role="cell" data-column="工作方式" className="py-3 pr-4 text-xs text-ink-soft">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{modeLabel(agent.mode)}</span>
+                          <Badge tone={agent.approval_mode === "auto" ? "warning" : "neutral"}>
+                            {approvalModeLabel(agent.approval_mode)}
+                          </Badge>
+                        </div>
+                      </td>
                       <td role="cell" data-column="状态" className="py-3 pr-4"><Badge tone={statusTone(agent.status)}>{statusLabel(agent.status)}</Badge></td>
                       <td role="cell" data-column="选模规则" className="py-3 pr-4 text-xs text-ink-soft">
                         {agent.model_policy_id

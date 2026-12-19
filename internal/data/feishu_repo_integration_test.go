@@ -218,12 +218,19 @@ func TestFeishuIdentityRepositoryResolve(t *testing.T) {
 	// 认证连接池提高并发上限，确保多个 goroutine 能同时发起首次身份创建。
 	concurrentAuth := openFeishuPool(t, integrationDSN("TEST_AUTH_DATABASE_URL", "postgres://harness_auth:harness@localhost:5432/harness?sslmode=disable"), 8)
 	repository := NewFeishuIdentityRepository(concurrentAuth)
+	// 只读 Find 对未绑定 open_id 返回 found=false，且不会自动建号。
+	if _, found, err := repository.Find(ctx, tenantKey, openID); err != nil || found {
+		t.Fatalf("Find(unknown) = (found=%t, err=%v), want (false, nil)", found, err)
+	}
 	first, err := repository.Resolve(ctx, tenantKey, openID)
 	if err != nil {
 		t.Fatalf("resolve identity: %v", err)
 	}
 	if first.UserID == uuid.Nil || !first.Created {
 		t.Fatalf("first resolve = %#v", first)
+	}
+	if foundIdentity, found, err := repository.Find(ctx, tenantKey, openID); err != nil || !found || foundIdentity.UserID != first.UserID {
+		t.Fatalf("Find(existing) = (%+v, %t, %v), want user %s", foundIdentity, found, err, first.UserID)
 	}
 	t.Cleanup(func() {
 		_ = adminDB.Exec("DELETE FROM users WHERE id = ?", first.UserID).Error

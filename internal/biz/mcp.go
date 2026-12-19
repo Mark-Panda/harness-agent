@@ -88,12 +88,19 @@ type MCPInspection struct {
 
 // MCPService 实现 MCP 管理，强制 HTTPS、阻止内网与元数据地址，并加密凭证。
 type MCPService struct {
-	repo        MCPRepository
-	cipher      CredentialCipher
-	credentials MCPCredentialRepository
-	opener      CredentialOpener
-	prober      MCPProber
-	revealAudit OutboxAppender
+	repo            MCPRepository
+	cipher          CredentialCipher
+	credentials     MCPCredentialRepository
+	opener          CredentialOpener
+	prober          MCPProber
+	revealAudit     OutboxAppender
+	invalidateCache func()
+}
+
+// WithCacheInvalidator 注入 MCP 客户端缓存失效回调，更新或删除 MCP 时立即清理旧连接与工具清单。
+func (s *MCPService) WithCacheInvalidator(invalidate func()) *MCPService {
+	s.invalidateCache = invalidate
+	return s
 }
 
 // NewMCPService 构造 MCP 服务。
@@ -200,7 +207,11 @@ func (s *MCPService) Update(ctx context.Context, principal Principal, mcpID uuid
 		}
 		mcp.KeyVersion = current.KeyVersion
 	}
-	return s.repo.UpdateMCP(ctx, principal.UserID, mcp, credential, mutationEvent(principal.UserID, "mcp.updated", "mcp", mcp.ID))
+	updated, err := s.repo.UpdateMCP(ctx, principal.UserID, mcp, credential, mutationEvent(principal.UserID, "mcp.updated", "mcp", mcp.ID))
+	if err == nil && s.invalidateCache != nil {
+		s.invalidateCache()
+	}
+	return updated, err
 }
 
 // Delete 删除 MCP。
@@ -208,7 +219,11 @@ func (s *MCPService) Delete(ctx context.Context, principal Principal, mcpID uuid
 	if err := RequireAdmin(principal); err != nil {
 		return err
 	}
-	return s.repo.DeleteMCP(ctx, principal.UserID, mcpID, mutationEvent(principal.UserID, "mcp.deleted", "mcp", mcpID))
+	err := s.repo.DeleteMCP(ctx, principal.UserID, mcpID, mutationEvent(principal.UserID, "mcp.deleted", "mcp", mcpID))
+	if err == nil && s.invalidateCache != nil {
+		s.invalidateCache()
+	}
+	return err
 }
 
 // Get 读取 MCP 元数据，不返回凭证。
@@ -264,6 +279,9 @@ func (s *MCPService) Inspect(ctx context.Context, principal Principal, mcpID uui
 			return MCPInspection{OK: false, Message: "凭证无法解密，请重新填写鉴权信息。"}, nil
 		}
 		secret = string(plaintext)
+		for index := range plaintext {
+			plaintext[index] = 0
+		}
 	}
 	tools, err := s.prober.ListTools(ctx, live.Endpoint, live.AuthType, secret)
 	if err != nil {
@@ -347,10 +365,42 @@ func validateMCPSsrf(raw string) (string, error) {
 		return "", invalid("MCP endpoint host is not a public domain")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		if isBlockedPublicSSRFIP(ip) {
 			return "", invalid("MCP endpoint must not target private or metadata addresses")
 		}
-		// 云元数据地址 169.254.169.254 属于链路本地网段，已被上面的检查覆盖。
 	}
 	return endpoint.String(), nil
+}
+
+var extraBlockedSSRFNets = func() []*net.IPNet {
+	cidrs := []string{
+		"0.0.0.0/8",     // RFC 1122 current network
+		"100.64.0.0/10", // RFC 6598 CGNAT（含阿里云元数据 100.100.100.200）
+		"192.0.0.0/24",  // RFC 6890 IETF protocol assignments
+		"198.18.0.0/15", // RFC 2544 benchmarking
+		"fd00:ec2::/32", // AWS IPv6 IMDS
+	}
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, raw := range cidrs {
+		_, parsed, err := net.ParseCIDR(raw)
+		if err == nil {
+			nets = append(nets, parsed)
+		}
+	}
+	return nets
+}()
+
+func isBlockedPublicSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+		return true
+	}
+	for _, network := range extraBlockedSSRFNets {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

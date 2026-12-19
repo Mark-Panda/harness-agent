@@ -12,6 +12,7 @@ import (
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	larkdispatcher "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 )
 
@@ -52,15 +53,32 @@ type longConnectionBotState struct {
 	lastErr error
 }
 
+// longConnectionClient 抽象单条飞书 WebSocket 客户端，便于测试并在退出时显式关闭连接。
+type longConnectionClient interface {
+	Start(ctx context.Context) error
+	Close()
+}
+
+// longConnectionClientHooks 将底层 WebSocket 生命周期回调透传给 runBot。
+type longConnectionClientHooks struct {
+	onReady        func()
+	onDisconnected func()
+	onError        func(error)
+}
+
+type longConnectionClientFactory func(bot LongConnectionBot, dispatcher *larkdispatcher.EventDispatcher, hooks longConnectionClientHooks) longConnectionClient
+
 // LongConnection 为每个机器人维持一条飞书 WebSocket 长连接，并支持运行期协调。
 type LongConnection struct {
 	initialBots     []LongConnectionBot
 	loadBots        LongConnectionLoader
 	refreshInterval time.Duration
+	initialBackoff  time.Duration
 	handler         LongConnectionHandler
 	logger          *slog.Logger
-	// worker 可在包内测试中替换，避免建立真实飞书连接。
-	worker func(context.Context, LongConnectionBot)
+	// worker 与 clientFactory 可在包内测试中替换，避免建立真实飞书连接。
+	worker        func(context.Context, LongConnectionBot)
+	clientFactory longConnectionClientFactory
 
 	mu          sync.Mutex
 	bots        map[string]*longConnectionBotState
@@ -218,33 +236,139 @@ func (l *LongConnection) Health() error {
 	return nil
 }
 
-// runBot 建立单条连接；连接异常退出后按退避重试，直到上下文取消。
+func defaultLongConnectionClientFactory(bot LongConnectionBot, dispatcher *larkdispatcher.EventDispatcher, hooks longConnectionClientHooks) longConnectionClient {
+	return larkws.NewClient(bot.AppID, bot.AppSecret,
+		larkws.WithEventHandler(dispatcher),
+		// 禁用 SDK 内部无限重连，改由 runBot 结合 ctx.Done() 与退避策略统一托管，
+		// 避免机器人删除、停用或服务停机时连接无法退出。
+		larkws.WithAutoReconnect(false),
+		larkws.WithOnReady(hooks.onReady),
+		larkws.WithOnDisconnected(hooks.onDisconnected),
+		larkws.WithOnError(hooks.onError),
+		larkws.WithLogLevel(larkcore.LogLevelInfo),
+	)
+}
+
+// buildEventDispatcher 构造单个机器人的事件与交互卡片回调分发器。
+func (l *LongConnection) buildEventDispatcher(ctx context.Context, bot LongConnectionBot) *larkdispatcher.EventDispatcher {
+	eventDispatcher := larkdispatcher.NewEventDispatcher("", "")
+	// 订阅对话消息事件，其余事件由入库后的 Worker 统一忽略。
+	for _, eventType := range []string{EventTypeMessageReceive, EventTypeMessageRecalled, EventTypeMessageUpdated} {
+		eventType := eventType
+		eventDispatcher.OnCustomizedEvent(eventType, func(handlerCtx context.Context, request *larkevent.EventReq) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			l.setBotError(bot, nil)
+			return l.handler(handlerCtx, bot.ID, bot.AppID, request.Body)
+		})
+	}
+	// 交互卡片回调（card.action.trigger）必须通过 OnP2CardActionTrigger 注册，
+	// 才能向飞书客户端立即返回 toast 提示并保持协议兼容。
+	eventDispatcher.OnP2CardActionTrigger(func(handlerCtx context.Context, event *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		l.setBotError(bot, nil)
+		var body []byte
+		if event != nil && event.EventReq != nil {
+			body = event.EventReq.Body
+		}
+		if err := l.handler(handlerCtx, bot.ID, bot.AppID, body); err != nil {
+			return nil, err
+		}
+		var actionValue map[string]any
+		if event != nil && event.Event != nil && event.Event.Action != nil {
+			actionValue = event.Event.Action.Value
+		}
+		toast := CardActionAckToast(actionValue)
+		return &larkcallback.CardActionTriggerResponse{
+			Toast: &larkcallback.Toast{Type: toast.Type, Content: toast.Content},
+		}, nil
+	})
+	return eventDispatcher
+}
+
+// runBot 建立单条连接；连接异常退出或断开后按退避重试，上下文取消时主动关闭底层连接并立即返回。
 func (l *LongConnection) runBot(ctx context.Context, bot LongConnectionBot) {
-	backoff := 5 * time.Second
+	initialBackoff := l.initialBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = 5 * time.Second
+	}
+	const healthyResetWindow = 30 * time.Second
+	const closeWaitLimit = 2 * time.Second
+	factory := l.clientFactory
+	if factory == nil {
+		factory = defaultLongConnectionClientFactory
+	}
+	backoff := initialBackoff
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		l.logger.Info("feishu long connection starting", "bot_id", bot.ID, "app_id", bot.AppID)
-		eventDispatcher := larkdispatcher.NewEventDispatcher("", "")
-		// 只订阅对话相关事件，其余事件由入库后的 Worker 统一忽略。
-		for _, eventType := range []string{EventTypeMessageReceive, EventTypeMessageRecalled, EventTypeMessageUpdated} {
-			eventType := eventType
-			eventDispatcher.OnCustomizedEvent(eventType, func(ctx context.Context, request *larkevent.EventReq) error {
-				return l.handler(ctx, bot.ID, bot.AppID, request.Body)
-			})
+		eventDispatcher := l.buildEventDispatcher(ctx, bot)
+		ready := make(chan struct{})
+		var readyOnce sync.Once
+		disconnected := make(chan struct{}, 1)
+		client := factory(bot, eventDispatcher, longConnectionClientHooks{
+			onReady: func() {
+				readyOnce.Do(func() { close(ready) })
+				if ctx.Err() == nil {
+					l.setBotError(bot, nil)
+				}
+			},
+			onDisconnected: func() {
+				select {
+				case disconnected <- struct{}{}:
+				default:
+				}
+			},
+			onError: func(err error) {
+				if err != nil && ctx.Err() == nil {
+					l.setBotError(bot, err)
+				}
+			},
+		})
+		started := time.Now()
+		// oapi-sdk-go v3 的 ws.Client.Start 在建连成功后以无条件 select{} 阻塞且不监听 ctx.Done()；
+		// 放在独立协程中运行，由外层 select 统一响应 ctx 取消与断线回调并显式 Close() 释放连接。
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- client.Start(ctx)
+		}()
+
+		var err error
+		select {
+		case <-ctx.Done():
+			select {
+			case <-ready:
+				client.Close()
+			case <-errCh:
+			case <-time.After(closeWaitLimit):
+				go func() {
+					select {
+					case <-ready:
+						client.Close()
+					case <-errCh:
+					}
+				}()
+			}
+			return
+		case <-disconnected:
+			client.Close()
+			err = fmt.Errorf("feishu long connection disconnected")
+		case err = <-errCh:
+			if err == nil {
+				err = fmt.Errorf("connection stopped unexpectedly")
+			}
 		}
-		client := larkws.NewClient(bot.AppID, bot.AppSecret,
-			larkws.WithEventHandler(eventDispatcher),
-			larkws.WithLogLevel(larkcore.LogLevelInfo),
-		)
-		l.setBotError(bot, nil)
-		err := client.Start(ctx)
+
 		if ctx.Err() != nil {
 			return
 		}
-		if err == nil {
-			err = fmt.Errorf("connection stopped unexpectedly")
+		if time.Since(started) >= healthyResetWindow {
+			backoff = initialBackoff
 		}
 		l.setBotError(bot, err)
 		l.logger.Warn("feishu long connection stopped, retrying", "bot_id", bot.ID, "error", err)

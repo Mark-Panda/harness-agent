@@ -4,6 +4,9 @@ agent:
   sandbox:
     # 预发布验证生产等效安全策略，高风险工具必须走 Sandbox Runner。
     require_for_high_risk: true
+    opensandbox:
+      # 预发布与生产等效，默认拒绝沙箱出网，按需通过 egress_allow 放行。
+      default_network_action: deny
 
 server:
   http:

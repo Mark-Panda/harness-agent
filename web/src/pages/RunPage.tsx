@@ -92,6 +92,29 @@ export default function RunPage() {
   const [reconcileBusy, setReconcileBusy] = useState(false);
   const [replayBusy, setReplayBusy] = useState(false);
   const [replayError, setReplayError] = useState<string | null>(null);
+  const [approvalBusyID, setApprovalBusyID] = useState<string | null>(null);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
+
+  const decideRunApproval = async (approval: ToolApproval, decision: "approve" | "deny") => {
+    if (!runId || approvalBusyID) return;
+    setApprovalBusyID(approval.id);
+    setApprovalError(null);
+    try {
+      await mutate<ToolApproval>(
+        `/api/v1/runs/${runId}/approvals/${approval.id}`,
+        "POST",
+        { decision },
+        crypto.randomUUID(),
+      );
+      approvals.reload();
+      run.reload();
+      steps.reload();
+    } catch (failure) {
+      setApprovalError(describeError(failure));
+    } finally {
+      setApprovalBusyID(null);
+    }
+  };
 
   const activePayloads = isBreakGlass ? breakGlassData?.payloads ?? [] : payloads;
 
@@ -522,7 +545,13 @@ export default function RunPage() {
       </Card>
 
       {!isBreakGlass ? (
-        <Card id="approvals" collapsible defaultOpen={false} title="工具审批">
+        <Card
+          id="approvals"
+          collapsible
+          defaultOpen={Boolean(approvals.data?.items.some((item) => item.status === "pending"))}
+          title="工具审批"
+        >
+          {approvalError ? <div className="mb-3"><ErrorBanner message={approvalError} /></div> : null}
           {approvals.data && approvals.data.items.length > 0 ? (
             <div className="flex flex-col gap-3">
               {approvals.data.items.map((approval) => (
@@ -533,7 +562,29 @@ export default function RunPage() {
                       <Badge tone={approval.risk_level === "high" ? "danger" : approval.risk_level === "medium" ? "warning" : "neutral"}>{approval.risk_level === "high" ? "高风险" : approval.risk_level === "medium" ? "需留意" : "低风险"}</Badge>
                       <Badge tone={statusTone(approval.status)}>{statusLabel(approval.status)}</Badge>
                     </div>
-                    <span className="text-muted">{formatDateTime(approval.created_at)}</span>
+                    <div className="flex items-center gap-2">
+                      {approval.status === "pending" ? (
+                        <>
+                          <Button
+                            size="sm"
+                            loading={approvalBusyID === approval.id}
+                            disabled={approvalBusyID !== null}
+                            onClick={() => void decideRunApproval(approval, "approve")}
+                          >
+                            批准执行
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={approvalBusyID !== null}
+                            onClick={() => void decideRunApproval(approval, "deny")}
+                          >
+                            拒绝
+                          </Button>
+                        </>
+                      ) : null}
+                      <span className="text-muted">{formatDateTime(approval.created_at)}</span>
+                    </div>
                   </div>
                   {approval.arguments ? (
                     <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded bg-paper-raised p-2 font-mono text-[11px] text-muted">{JSON.stringify(approval.arguments, null, 2)}</pre>

@@ -86,11 +86,8 @@ FOR UPDATE`, fence.JobID, fence.Owner, fence.Token).Scan(&locked)
 	return nil
 }
 
-// EnqueueRun 幂等写入 Run 执行任务；去重键为 run:<run_id>，重复入队直接视为成功。
-func (r *JobRepository) EnqueueRun(ctx context.Context, userID, runID uuid.UUID, availableAt time.Time) error {
-	if userID == uuid.Nil || runID == uuid.Nil {
-		return fmt.Errorf("%w: run job requires user and run ids", biz.ErrInvalidConfig)
-	}
+// enqueueRunTx 在既有用户作用域事务内幂等写入或前移 Run 执行任务，供 EnqueueRun 与 ResumeRun 复用。
+func enqueueRunTx(tx *gorm.DB, ctx context.Context, userID, runID uuid.UUID, availableAt time.Time) error {
 	if availableAt.IsZero() {
 		availableAt = time.Now().UTC()
 	}
@@ -108,20 +105,25 @@ func (r *JobRepository) EnqueueRun(ctx context.Context, userID, runID uuid.UUID,
 		Payload: datatypes.JSON(payload), Status: "pending", MaxAttempts: 8,
 		AvailableAt: availableAt, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	}
-	err = WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
-		// dedupe_key 上是部分唯一索引，ON CONFLICT 不指定列才能匹配到该索引。
-		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected > 0 {
-			return nil
-		}
-		// 已有同 Run 的 pending 任务：重复入队通常发生在“审批决策/恢复需要立即唤醒”场景。
-		// 若旧任务被退避到了更晚的 available_at，直接返回会推迟唤醒；这里只在提前时前移。
-		return tx.Model(&jobModel{}).
-			Where("user_id = ? AND dedupe_key = ? AND status = ? AND available_at > ?", userID, dedupe, "pending", availableAt).
-			Updates(map[string]any{"available_at": availableAt, "updated_at": time.Now().UTC()}).Error
+	result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+	return tx.Model(&jobModel{}).
+		Where("user_id = ? AND dedupe_key = ? AND status = ? AND available_at > ?", userID, dedupe, "pending", availableAt).
+		Updates(map[string]any{"available_at": availableAt, "updated_at": time.Now().UTC()}).Error
+}
+
+// EnqueueRun 幂等写入 Run 执行任务；去重键为 run:<run_id>，重复入队直接视为成功。
+func (r *JobRepository) EnqueueRun(ctx context.Context, userID, runID uuid.UUID, availableAt time.Time) error {
+	if userID == uuid.Nil || runID == uuid.Nil {
+		return fmt.Errorf("%w: run job requires user and run ids", biz.ErrInvalidConfig)
+	}
+	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
+		return enqueueRunTx(tx, ctx, userID, runID, availableAt)
 	})
 	if errors.Is(err, gorm.ErrDuplicatedKey) {
 		// Worker 重启或客户端重试可能重复入队，幂等键保证只有一个任务。
@@ -183,12 +185,16 @@ func (r *JobRepository) EnqueueSummary(ctx context.Context, task biz.SummaryTask
 	for _, id := range task.SourceMessageIDs {
 		ids = append(ids, id.String())
 	}
-	payload, err := json.Marshal(map[string]any{
+	summaryPayload := map[string]any{
 		"user_id": task.UserID.String(), "session_id": task.SessionID.String(),
 		"base_version": task.BaseVersion, "source_message_ids": ids,
 		"fingerprint": task.Fingerprint, "end_message_id": task.EndMessageID.String(),
 		"end_at": task.EndAt.UTC().Format(time.RFC3339Nano), "covered_message_count": task.CoveredMessageCount,
-	})
+	}
+	if carrier := observability.InjectTraceCarrier(ctx); len(carrier) > 0 {
+		summaryPayload["trace"] = carrier
+	}
+	payload, err := json.Marshal(summaryPayload)
 	if err != nil {
 		return err
 	}
@@ -250,10 +256,14 @@ func (r *JobRepository) EnqueueMemory(ctx context.Context, task biz.MemoryTask, 
 	for _, id := range task.MessageIDs {
 		ids = append(ids, id.String())
 	}
-	payload, err := json.Marshal(map[string]any{
+	memPayload := map[string]any{
 		"user_id": task.UserID.String(), "session_id": task.SessionID.String(),
 		"message_ids": ids, "versions": task.Versions,
-	})
+	}
+	if carrier := observability.InjectTraceCarrier(ctx); len(carrier) > 0 {
+		memPayload["trace"] = carrier
+	}
+	payload, err := json.Marshal(memPayload)
 	if err != nil {
 		return err
 	}
@@ -263,12 +273,48 @@ func (r *JobRepository) EnqueueMemory(ctx context.Context, task biz.MemoryTask, 
 		Payload: datatypes.JSON(payload), Status: "pending", MaxAttempts: 8,
 		AvailableAt: availableAt, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	}
+	duplicated := false
 	err = WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
 		// 同一批消息与版本的重复触发命中唯一索引时直接跳过，
 		// 避免把唯一冲突异常当作幂等控制流。
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record).Error
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
+		if result.Error != nil {
+			return result.Error
+		}
+		duplicated = result.RowsAffected == 0
+		return nil
 	})
-	return catalogError("enqueue memory job", err)
+	if err != nil {
+		return catalogError("enqueue memory job", err)
+	}
+	if duplicated {
+		// 若旧任务因模型临时不可用或预算耗尽进入终态，恢复后回填重入队必须重新激活，
+		// 否则相同 dedupe_key 会永久吞并导致未向量化消息与 staging 索引永久死锁。
+		return r.rearmTerminalBackfillJob(ctx, dedupe, payload, availableAt, "rearm memory job")
+	}
+	return nil
+}
+
+// rearmTerminalBackfillJob 重新激活已终止的向量化/事实提取去重任务（含因熔断/预算提前 completed 或 dead 的任务）。
+func (r *JobRepository) rearmTerminalBackfillJob(ctx context.Context, dedupe string, payload []byte, availableAt time.Time, op string) error {
+	now := time.Now().UTC()
+	if availableAt.Before(now) {
+		availableAt = now
+	}
+	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		return tx.Exec(`
+UPDATE jobs SET status = 'pending',
+  payload = ?::jsonb,
+  attempts = CASE WHEN status IN ('completed', 'dead') THEN 0 ELSE attempts END,
+  available_at = GREATEST(?::timestamptz, ?::timestamptz + (LEAST(attempts, 10) * interval '1 minute')),
+  lease_owner = '', lease_expires_at = NULL, last_error = '', completed_at = NULL, updated_at = ?
+WHERE dedupe_key = ? AND (
+  (status = 'failed' AND attempts < max_attempts)
+  OR (status IN ('completed', 'dead') AND updated_at <= ?::timestamptz - interval '1 minute')
+)`,
+			string(payload), availableAt, now, now, dedupe, now).Error
+	})
+	return catalogError(op, err)
 }
 
 // versionHash 生成索引版本组合的稳定短哈希。
@@ -300,6 +346,9 @@ func (r *JobRepository) EnqueueFacts(ctx context.Context, task biz.FactTask, ava
 	if task.SpeakerOpenID != "" {
 		payload["speaker_open_id"] = task.SpeakerOpenID
 	}
+	if carrier := observability.InjectTraceCarrier(ctx); len(carrier) > 0 {
+		payload["trace"] = carrier
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -311,11 +360,23 @@ func (r *JobRepository) EnqueueFacts(ctx context.Context, task biz.FactTask, ava
 		Payload: datatypes.JSON(encoded), Status: "pending", MaxAttempts: 8,
 		AvailableAt: availableAt, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	}
+	duplicated := false
 	err = WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
 		// 重复触发命中去重索引时直接跳过，保持幂等且不产生唯一冲突异常。
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record).Error
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
+		if result.Error != nil {
+			return result.Error
+		}
+		duplicated = result.RowsAffected == 0
+		return nil
 	})
-	return catalogError("enqueue fact job", err)
+	if err != nil {
+		return catalogError("enqueue fact job", err)
+	}
+	if duplicated {
+		return r.rearmTerminalBackfillJob(ctx, dedupe, encoded, availableAt, "rearm fact job")
+	}
+	return nil
 }
 
 // EnqueueFeishuEvent 幂等写入飞书事件消费任务；去重键绑定 event_id，重复入队直接视为成功。
@@ -326,7 +387,11 @@ func (r *JobRepository) EnqueueFeishuEvent(ctx context.Context, eventID string, 
 	if availableAt.IsZero() {
 		availableAt = time.Now().UTC()
 	}
-	payload, err := json.Marshal(map[string]any{"event_id": eventID})
+	eventPayload := map[string]any{"event_id": eventID}
+	if carrier := observability.InjectTraceCarrier(ctx); len(carrier) > 0 {
+		eventPayload["trace"] = carrier
+	}
+	payload, err := json.Marshal(eventPayload)
 	if err != nil {
 		return err
 	}

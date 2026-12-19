@@ -82,3 +82,18 @@ func TestFeishuEventCallbackRejectsOversizedBody(t *testing.T) {
 		t.Fatalf("oversized body returned %d %s", recorder.Code, recorder.Body.String())
 	}
 }
+
+// TestFeishuCardActionCallbackReturnsToast 验证 Webhook 卡片审批回调返回飞书协议要求的 toast 响应。
+func TestFeishuCardActionCallbackReturnsToast(t *testing.T) {
+	handler := newFeishuTestHandler(t)
+	body := `{"schema":"2.0","header":{"event_id":"evt-card-1","event_type":"card.action.trigger","tenant_key":"tenant","token":"verify-token"},"event":{"operator":{"open_id":"ou_1"},"action":{"tag":"button","value":{"action":"tool_approval","decision":"approve"}}}}`
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/feishu/events", bytes.NewBufferString(body))
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("card callback returned %d %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"toast"`) || !strings.Contains(recorder.Body.String(), "已提交批准请求，正在处理") {
+		t.Fatalf("expected card toast response, got %s", recorder.Body.String())
+	}
+}

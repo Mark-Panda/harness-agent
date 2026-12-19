@@ -391,10 +391,14 @@ func (s *AuthService) ListUsers(ctx context.Context, actor biz.Principal, filter
 	return result, nil
 }
 
+// dummyPasswordHash 是合法格式的 Argon2id 占位哈希，用于在用户不存在时执行等时校验，消除用户名枚举时序侧信道。
+const dummyPasswordHash = "$argon2id$v=19$m=65536,t=3,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 // Login 校验用户名密码并签发令牌。
 func (s *AuthService) Login(ctx context.Context, username, password string) (AuthResult, error) {
 	user, err := s.users.GetUserByNormalizedUsername(ctx, biz.NormalizeUsername(username))
 	if errors.Is(err, biz.ErrUserNotFound) {
+		_, _ = auth.VerifyPassword(dummyPasswordHash, password)
 		return AuthResult{}, ErrInvalidCredentials
 	}
 	if err != nil {
@@ -688,6 +692,11 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 	if s.resets == nil {
 		return biz.ErrPasswordResetUnavailable
 	}
+	// 先校验并计算新密码哈希，再消费一次性令牌，避免密码不合规范直接烧毁令牌。
+	passwordHash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
 	hash, err := auth.HashOpaqueToken(token, s.pepper)
 	if err != nil {
 		return biz.ErrPasswordResetInvalid
@@ -700,10 +709,6 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 	user, err := s.users.GetUserByID(ctx, userID)
 	if err != nil || user.Status == biz.UserStatusDeleted {
 		return biz.ErrPasswordResetInvalid
-	}
-	passwordHash, err := auth.HashPassword(newPassword)
-	if err != nil {
-		return err
 	}
 	user.PasswordHash = passwordHash
 	user.CredentialVersion++

@@ -291,6 +291,8 @@ type agentRequest struct {
 	Description string `json:"description"`
 	// Mode 编排模式。
 	Mode biz.AgentMode `json:"mode"`
+	// ApprovalMode 工具审批模式：require_approval（默认）或 auto（全自动，无需审批）。
+	ApprovalMode biz.AgentApprovalMode `json:"approval_mode"`
 	// ModelPolicyID 策略 ID，与版本成对出现。
 	ModelPolicyID *uuid.UUID `json:"model_policy_id"`
 	// ModelPolicyVersion 策略版本。
@@ -1513,7 +1515,7 @@ func policyInput(request policyRequest) biz.ModelPolicy {
 
 // agentInput 将 HTTP 请求体转换为 Agent 领域实体（user_id 不来自客户端）。
 func agentInput(request agentRequest) biz.Agent {
-	agent := biz.Agent{Name: request.Name, Description: request.Description, Mode: request.Mode, ModelPolicyID: request.ModelPolicyID, ModelPolicyVersion: request.ModelPolicyVersion, SkillIDs: request.SkillIDs, UserSkillIDs: request.UserSkillIDs, UserSkillOptOuts: request.UserSkillOptOuts, MCPIDs: request.MCPIDs, BuiltinTools: request.BuiltinTools}
+	agent := biz.Agent{Name: request.Name, Description: request.Description, Mode: request.Mode, ApprovalMode: request.ApprovalMode, ModelPolicyID: request.ModelPolicyID, ModelPolicyVersion: request.ModelPolicyVersion, SkillIDs: request.SkillIDs, UserSkillIDs: request.UserSkillIDs, UserSkillOptOuts: request.UserSkillOptOuts, MCPIDs: request.MCPIDs, BuiltinTools: request.BuiltinTools}
 	if request.UpdatedAt != nil {
 		agent.UpdatedAt = *request.UpdatedAt
 	}
@@ -1628,10 +1630,14 @@ func policyResponse(policy biz.ModelPolicy) map[string]any {
 
 // agentResponse 构造 Agent 出参，包含发布后的配置快照。
 func agentResponse(agent biz.Agent) map[string]any {
+	approvalMode := agent.ApprovalMode
+	if approvalMode == "" {
+		approvalMode = biz.AgentApprovalRequired
+	}
 	return map[string]any{
 		"id": agent.ID, "user_id": agent.UserID, "name": agent.Name, "description": agent.Description, "mode": agent.Mode,
-		"model_policy_id": agent.ModelPolicyID, "model_policy_version": agent.ModelPolicyVersion, "version": agent.Version,
-		"config_snapshot": agent.ConfigSnapshot, "skill_ids": agent.SkillIDs, "user_skill_ids": agent.UserSkillIDs,
+		"approval_mode": approvalMode, "model_policy_id": agent.ModelPolicyID, "model_policy_version": agent.ModelPolicyVersion,
+		"version": agent.Version, "config_snapshot": agent.ConfigSnapshot, "skill_ids": agent.SkillIDs, "user_skill_ids": agent.UserSkillIDs,
 		"mcp_ids": agent.MCPIDs, "builtin_tools": agent.BuiltinTools, "status": agent.Status,
 		"created_at": agent.CreatedAt, "updated_at": agent.UpdatedAt,
 	}
@@ -1640,9 +1646,13 @@ func agentResponse(agent biz.Agent) map[string]any {
 // adminAgentResponse 构造管理员全局助手出参；只返回审计摘要，不暴露配置快照与绑定明细。
 func adminAgentResponse(summary biz.AdminAgent) map[string]any {
 	agent := summary.Agent
+	approvalMode := agent.ApprovalMode
+	if approvalMode == "" {
+		approvalMode = biz.AgentApprovalRequired
+	}
 	return map[string]any{
 		"id": agent.ID, "user_id": agent.UserID, "username": summary.Username,
-		"name": agent.Name, "description": agent.Description, "mode": agent.Mode, "status": agent.Status,
+		"name": agent.Name, "description": agent.Description, "mode": agent.Mode, "approval_mode": approvalMode, "status": agent.Status,
 		"version": agent.Version, "model_policy_id": agent.ModelPolicyID, "model_policy_version": agent.ModelPolicyVersion,
 		"builtin_tools": agent.BuiltinTools,
 		"created_at":    agent.CreatedAt, "updated_at": agent.UpdatedAt,
@@ -1775,7 +1785,7 @@ func (h *platformHTTPHandler) restoreUserSkillRevision(w http.ResponseWriter, r 
 		writePlatformResult(w, http.StatusOK, userSkillResponse(skill), err)
 		return
 	}
-	if h.service.Agents != nil {
+	if h.service.Agents != nil && skill.Status == biz.UserSkillPublished {
 		if refreshErr := h.service.Agents.RefreshBoundAgentsForUserSkill(r.Context(), principal, skill); refreshErr != nil {
 			writePlatformResult(w, http.StatusOK, userSkillResponse(skill), refreshErr)
 			return

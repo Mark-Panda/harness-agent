@@ -217,6 +217,16 @@ func (s *FactService) apply(ctx context.Context, userID, sessionID uuid.UUID, ca
 	if len(candidates) > 20 {
 		candidates = candidates[:20]
 	}
+	// 批次开始前一次性读取用户当前生效事实，避免在候选循环内反复打开事务（N+1 查询）。
+	existingFacts, err := s.repo.ListActiveFacts(ctx, userID, s.policy.MaxFactsPerUser)
+	if err != nil {
+		return result, err
+	}
+	activeByKey := make(map[string]MemoryFact, len(existingFacts))
+	for _, fact := range existingFacts {
+		activeByKey[fact.Key] = fact
+	}
+	activeCount := len(existingFacts)
 	for _, candidate := range candidates {
 		if err := validateFactCorrectionCandidate(candidate, correctionScope); err != nil {
 			// 单个非法纠正候选不能拖垮整批提取结果：跳过该候选，
@@ -234,17 +244,10 @@ func (s *FactService) apply(ctx context.Context, userID, sessionID uuid.UUID, ca
 			result.Skipped++
 			continue
 		}
-		active, found, err := s.repo.GetActiveFact(ctx, userID, candidate.Key)
-		if err != nil {
-			return result, err
-		}
+		active, found := activeByKey[candidate.Key]
 		if !found {
 			// 新事实键受单用户上限约束，避免事实表无界增长。
-			facts, err := s.repo.ListActiveFacts(ctx, userID, s.policy.MaxFactsPerUser)
-			if err != nil {
-				return result, err
-			}
-			if len(facts) >= s.policy.MaxFactsPerUser {
+			if activeCount >= s.policy.MaxFactsPerUser {
 				result.Skipped++
 				continue
 			}
@@ -282,7 +285,7 @@ func (s *FactService) apply(ctx context.Context, userID, sessionID uuid.UUID, ca
 			SourceMessageID: candidate.SourceMessageID, Metadata: map[string]any{"extracted_at": now.Format(time.RFC3339Nano)},
 			ValidFrom: now, Version: expected + 1, CreatedAt: now, UpdatedAt: now,
 		}
-		_, applied, err := save(ctx, fact, expected)
+		saved, applied, err := save(ctx, fact, expected)
 		if err != nil {
 			return result, err
 		}
@@ -290,6 +293,13 @@ func (s *FactService) apply(ctx context.Context, userID, sessionID uuid.UUID, ca
 			result.Conflicts++
 			continue
 		}
+		if saved.ID == uuid.Nil {
+			saved = fact
+		}
+		if !found {
+			activeCount++
+		}
+		activeByKey[candidate.Key] = saved
 		result.Applied++
 	}
 	return result, nil
@@ -618,6 +628,8 @@ func (w *FactExtractionWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 加载来源消息、提取事实并按策略写入，全程续约并在关键写入前检查 fencing 租约。
 func (w *FactExtractionWorker) handle(ctx context.Context, job Job) {
+	ctx, endSpan := startJobSpan(ctx, "job.fact_extract", job)
+	defer endSpan()
 	finishJob := beginJob()
 	defer finishJob("done")
 	runCtx, lease := beginJobLease(ctx, w.jobs, job, w.config.WorkerID, w.config.Lease, w.config.Heartbeat, w.clock)
@@ -682,9 +694,12 @@ func (w *FactExtractionWorker) handle(ctx context.Context, job Job) {
 		logLeaseLost(err)
 		return
 	}
-	candidates, err := w.extractor.Extract(runCtx, task.UserID, task.SessionID, messages)
+	// 群聊话题发言人事实提取的预算与用量必须归属发言人本人，而非会话所有者。
+	extractCtx := WithFactBillingUser(runCtx, task.Owner())
+	candidates, err := w.extractor.Extract(extractCtx, task.UserID, task.SessionID, messages)
 	if err != nil {
-		if errors.Is(err, ErrFactExtractionUnavailable) || errors.Is(err, ErrFactPermanent) || errors.Is(err, ErrSummaryModelUnavailable) {
+		if errors.Is(err, ErrFactExtractionUnavailable) || errors.Is(err, ErrFactPermanent) ||
+			errors.Is(err, ErrSummaryModelUnavailable) || errors.Is(err, ErrBudgetExceeded) {
 			w.logger.Warn("fact extraction is not retryable; completing job", "job_id", job.ID, "error", err)
 			complete()
 			return
@@ -781,10 +796,13 @@ func ParseFactModelOutput(text string, messages []Message) ([]FactCandidate, err
 		return nil, err
 	}
 	candidates := make([]FactCandidate, 0, len(parsed))
+	invalidCorrections := 0
 	for _, candidate := range parsed {
 		if candidate.Correction && (candidate.SourceIndex <= 0 || candidate.SourceIndex > len(messages) ||
 			messages[candidate.SourceIndex-1].Role != MessageUser || messages[candidate.SourceIndex-1].ID == uuid.Nil) {
-			return nil, ErrFactSourceInvalid
+			// 单条非法纠正候选逐条跳过，避免拖垮同批中其他合法事实；若整批无合法事实则显式报错。
+			invalidCorrections++
+			continue
 		}
 		sourceKind := FactSourceAssistant
 		var sourceID *uuid.UUID
@@ -803,6 +821,9 @@ func ParseFactModelOutput(text string, messages []Message) ([]FactCandidate, err
 			Key: candidate.Key, Value: candidate.Value, Confidence: candidate.Confidence,
 			Correction: candidate.Correction, SourceMessageID: sourceID, SourceKind: sourceKind,
 		})
+	}
+	if len(candidates) == 0 && invalidCorrections > 0 {
+		return nil, ErrFactSourceInvalid
 	}
 	return candidates, nil
 }

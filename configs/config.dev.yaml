@@ -29,11 +29,8 @@ agent:
       # 本地联调开启结果重排：向量召回后调用已启用的 rerank 模型重新打分；模型不可用时自动降级为向量分数。
       rerank_enabled: true
     skill_synthesis:
-      # 联调验收开启每日技能提炼；生产默认关闭，需显式开启并指定模型策略。
-      enabled: true
-      # 平台默认提炼策略：必须引用本环境已发布的策略版本。
-      # 旧值 cc7565ca-.../v1 在当前库中不存在，导致提炼任务静默跳过；改用已发布的“个人”策略 v2。
-      default_model_policy_id: "bba3e21f-437d-4ed4-9dd9-c92d5231471b"
-      default_model_policy_version: 2
-      # 缩短维护扫描周期，便于在验收窗口内触发提炼任务。
+      # 如需在本地联调每日技能提炼，请开启 enabled 并填入当前本地库中已发布的模型策略 ID 与版本。
+      enabled: false
+      default_model_policy_id: ""
+      default_model_policy_version: 0
       interval: 1m

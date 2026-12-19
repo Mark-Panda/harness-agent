@@ -140,9 +140,22 @@ func (r *Registry) Prepare(ctx context.Context) error {
 		r.preparedServers++
 		endpointDigest := sha256.Sum256([]byte(server.Client.endpoint))
 		endpointFingerprint := hex.EncodeToString(endpointDigest[:])
+		// 限制单个 MCP 服务暴露的工具总数与累计 Schema 字节数，防止恶意或误配远端服务耗尽内存与上下文预算。
+		const (
+			maxToolsPerMCPServer = 128
+			maxTotalSchemaBytes  = 2 << 20
+		)
+		serverTools := 0
+		totalSchemaBytes := 0
 		for _, tool := range tools {
 			if tool.Name == "" {
 				continue
+			}
+			if serverTools >= maxToolsPerMCPServer {
+				break
+			}
+			if totalSchemaBytes+len(tool.InputSchema) > maxTotalSchemaBytes {
+				break
 			}
 			canonical := canonicalToolName(server.Name, tool.Name)
 			if _, exists := seen[canonical]; exists {
@@ -154,6 +167,8 @@ func (r *Registry) Prepare(ctx context.Context) error {
 				continue
 			}
 			seen[canonical] = struct{}{}
+			serverTools++
+			totalSchemaBytes += len(tool.InputSchema)
 			spec := react.ToolSpec{Name: canonical, Description: tool.Description}
 			if len(tool.InputSchema) > 0 {
 				spec.Parameters = tool.InputSchema

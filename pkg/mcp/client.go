@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // 客户端错误分类。
@@ -549,12 +552,16 @@ func (c *Client) notifyLocked(ctx context.Context, method string, params any) er
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
 	c.applyAuth(request)
+	if c.sessionID != "" {
+		request.Header.Set("Mcp-Session-Id", c.sessionID)
+	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(request.Header))
 	response, err := c.http.Do(request)
 	if err != nil {
 		if errors.Is(err, ErrInvalidEndpoint) {
 			return fmt.Errorf("%w: blocked endpoint", ErrInvalidEndpoint)
 		}
-		return fmt.Errorf("%w: transport failure", ErrTransport)
+		return fmt.Errorf("%w: transport failure: %w", ErrTransport, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode >= 300 {
@@ -613,13 +620,14 @@ func (c *Client) roundTrip(ctx context.Context, id int64, sessionID, method stri
 	if sessionID != "" {
 		request.Header.Set("Mcp-Session-Id", sessionID)
 	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(request.Header))
 	response, err := c.http.Do(request)
 	if err != nil {
 		// 拨号前被 SSRF 拦截时从未建立 TCP 连接，不得归类为 ErrTransport（否则上层误判为副作用未知并进入人工对账）。
 		if errors.Is(err, ErrInvalidEndpoint) {
 			return rpcResponse{}, "", fmt.Errorf("%w: blocked endpoint", ErrInvalidEndpoint)
 		}
-		return rpcResponse{}, "", fmt.Errorf("%w: transport failure", ErrTransport)
+		return rpcResponse{}, "", fmt.Errorf("%w: transport failure: %w", ErrTransport, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusAccepted && method == "notifications/initialized" {

@@ -78,9 +78,22 @@ type ToolCall struct {
 	Arguments string
 }
 
+// LoopGuardSnapshot 是可持久化到 Redis 的工具循环守卫快照。
+type LoopGuardSnapshot struct {
+	Window      []string       `json:"window"`
+	WarnedRound map[string]int `json:"warned_round,omitempty"`
+	Round       int            `json:"round"`
+}
+
+// LoopGuardStore 定义按 (user_id, session_id, run_id) 持久化的工具调用去重存储端口（Redis）。
+type LoopGuardStore interface {
+	Load(ctx context.Context) (LoopGuardSnapshot, bool, error)
+	Save(ctx context.Context, snapshot LoopGuardSnapshot) error
+}
+
 // LoopGuard 记录本次 Run 滑动窗口内相同工具调用的累计次数，防止模型跨轮或同批次原地循环。
 // 采用跨轮滑动窗口 + 规范化参数哈希：连续重复与 A/B 交替重复都会被识别；
-// 当旧调用滑出窗口后，经过有效进展的合法再次查询不会被误判。
+// 配置 LoopGuardStore（Redis）后，审批暂停恢复与崩溃接管均保留历史计数，不会归零。
 type LoopGuard struct {
 	mu          sync.Mutex
 	window      []string
@@ -89,6 +102,8 @@ type LoopGuard struct {
 	warnedRound map[string]int
 	round       int
 	threshold   int
+	store       LoopGuardStore
+	loaded      bool
 }
 
 // repeatedToolCallContent 是首次达到重复阈值时回填模型的纠偏提示。
@@ -96,6 +111,11 @@ const repeatedToolCallContent = `{"error":"repeated_tool_call","hint":"相同工
 
 // NewLoopGuard 构造工具循环守卫；窗口大小按阈值自适应，兼顾 A/B 交替检测与正常多步复用。
 func NewLoopGuard(threshold int) *LoopGuard {
+	return NewLoopGuardWithStore(threshold, nil)
+}
+
+// NewLoopGuardWithStore 构造支持持久化存储（如 Redis）的工具循环守卫。
+func NewLoopGuardWithStore(threshold int, store LoopGuardStore) *LoopGuard {
 	if threshold <= 0 {
 		threshold = 3
 	}
@@ -109,7 +129,52 @@ func NewLoopGuard(threshold int) *LoopGuard {
 		counts:      make(map[string]int),
 		warnedRound: make(map[string]int),
 		threshold:   threshold,
+		store:       store,
 	}
+}
+
+func (g *LoopGuard) hydrateLocked(ctx context.Context) {
+	if g.loaded || g.store == nil {
+		return
+	}
+	g.loaded = true
+	snapshot, found, err := g.store.Load(ctx)
+	if err != nil || !found {
+		return
+	}
+	if len(snapshot.Window) > g.windowLimit {
+		snapshot.Window = snapshot.Window[len(snapshot.Window)-g.windowLimit:]
+	}
+	g.window = append(g.window[:0], snapshot.Window...)
+	g.counts = make(map[string]int, len(g.window))
+	for _, h := range g.window {
+		g.counts[h]++
+	}
+	g.warnedRound = make(map[string]int, len(snapshot.WarnedRound))
+	for k, v := range snapshot.WarnedRound {
+		if g.counts[k] > 0 {
+			g.warnedRound[k] = v
+		}
+	}
+	if snapshot.Round > g.round {
+		g.round = snapshot.Round
+	}
+}
+
+func (g *LoopGuard) persistLocked(ctx context.Context) {
+	if g.store == nil {
+		return
+	}
+	warned := make(map[string]int, len(g.warnedRound))
+	for k, v := range g.warnedRound {
+		warned[k] = v
+	}
+	windowCopy := append([]string(nil), g.window...)
+	_ = g.store.Save(ctx, LoopGuardSnapshot{
+		Window:      windowCopy,
+		WarnedRound: warned,
+		Round:       g.round,
+	})
 }
 
 // canonicalToolArguments 对合法 JSON 参数做规范序列化，避免空白或键顺序差异绕过重复检测。
@@ -131,7 +196,7 @@ func canonicalToolArguments(arguments string) string {
 
 // checkToolCall 统计滑动窗口内的工具调用指纹并决定是否放行。
 // 首次达到阈值返回纠偏提示，给模型至少一轮自我修正机会；下一轮仍重复则返回 ErrToolLoop 终止 Run。
-func (g *LoopGuard) checkToolCall(_ context.Context, name, arguments string) (string, error) {
+func (g *LoopGuard) checkToolCall(ctx context.Context, name, arguments string) (string, error) {
 	if g == nil {
 		return "", nil
 	}
@@ -148,6 +213,7 @@ func (g *LoopGuard) checkToolCall(_ context.Context, name, arguments string) (st
 	if g.windowLimit <= 0 {
 		g.windowLimit = max(g.threshold*4, 12)
 	}
+	g.hydrateLocked(ctx)
 	// 先淘汰滑出窗口的最旧记录，再把当前调用压入窗口。
 	if len(g.window) >= g.windowLimit {
 		evicted := g.window[0]
@@ -164,17 +230,21 @@ func (g *LoopGuard) checkToolCall(_ context.Context, name, arguments string) (st
 	g.counts[hash]++
 	count := g.counts[hash]
 	if count < g.threshold {
+		g.persistLocked(ctx)
 		return "", nil
 	}
 	warnedAt, alreadyWarned := g.warnedRound[hash]
 	if count == g.threshold && !alreadyWarned {
 		g.warnedRound[hash] = g.round
+		g.persistLocked(ctx)
 		return repeatedToolCallContent, nil
 	}
 	// 同一模型轮次内并行发出多条相同重复调用时，仍先返回纠偏提示，确保模型有机会在下一轮修正。
 	if alreadyWarned && g.round > 0 && warnedAt == g.round {
+		g.persistLocked(ctx)
 		return repeatedToolCallContent, nil
 	}
+	g.persistLocked(ctx)
 	return "", fmt.Errorf("%w: %s repeated %d times", react.ErrToolLoop, name, count)
 }
 
@@ -190,7 +260,9 @@ func (g *LoopGuard) AdvanceRound() {
 		return
 	}
 	g.mu.Lock()
+	g.hydrateLocked(context.Background())
 	g.round++
+	g.persistLocked(context.Background())
 	g.mu.Unlock()
 }
 

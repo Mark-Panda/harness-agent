@@ -327,7 +327,7 @@ export default function MemoryGraphPage() {
     };
     element.addEventListener("wheel", handler, { passive: false });
     return () => element.removeEventListener("wheel", handler);
-  }, []);
+  }, [data]);
 
   // 绘制 3D 图谱：按深度排序，远小近大、远淡近实，形成纵深感。
   useEffect(() => {

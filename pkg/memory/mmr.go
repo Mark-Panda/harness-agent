@@ -79,10 +79,13 @@ func SelectMMR(candidates []VectorCandidate, limit int, lambda float64) []Vector
 		bestScore := math.Inf(-1)
 		for index, candidate := range remaining {
 			maxSimilarity := 0.0
-			for _, chosen := range selected {
-				similarity := CosineSimilarity(candidate.Vector, chosen.Vector)
-				if similarity > maxSimilarity {
-					maxSimilarity = similarity
+			if len(selected) > 0 {
+				maxSimilarity = math.Inf(-1)
+				for _, chosen := range selected {
+					similarity := CosineSimilarity(candidate.Vector, chosen.Vector)
+					if similarity > maxSimilarity {
+						maxSimilarity = similarity
+					}
 				}
 			}
 			score := lambda*candidate.Relevance - (1-lambda)*maxSimilarity

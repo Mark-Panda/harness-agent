@@ -150,7 +150,7 @@ func (r *SummaryRepository) GetActiveSummary(ctx context.Context, userID, sessio
 		found = true
 		if record.SourceEndMessageID == nil || record.SourceEndAt == nil {
 			invalid = true
-			return tx.Model(&sessionSummaryModel{}).Where("id = ?", record.ID).
+			return tx.Model(&sessionSummaryModel{}).Where("id = ? AND user_id = ?", record.ID, userID).
 				Updates(map[string]any{"status": biz.SummaryInvalidated, "updated_at": time.Now().UTC()}).Error
 		}
 		// 边界之前的消息被删除会使摘要失真；计数不一致时立即失效，禁止把陈旧摘要冒充最新状态。
@@ -165,7 +165,7 @@ func (r *SummaryRepository) GetActiveSummary(ctx context.Context, userID, sessio
 		}
 		if count != int64(record.CoveredMessageCount) {
 			invalid = true
-			return tx.Model(&sessionSummaryModel{}).Where("id = ?", record.ID).
+			return tx.Model(&sessionSummaryModel{}).Where("id = ? AND user_id = ?", record.ID, userID).
 				Updates(map[string]any{"status": biz.SummaryInvalidated, "updated_at": time.Now().UTC()}).Error
 		}
 		return nil
@@ -293,7 +293,7 @@ func (r *SummaryRepository) SaveSummary(ctx context.Context, summary biz.Session
 		}
 		// 先替换旧 active 再插入新版本，避免触发“单会话仅一个 active”的唯一索引。
 		if lockErr == nil {
-			if err := tx.Model(&sessionSummaryModel{}).Where("id = ?", active.ID).
+			if err := tx.Model(&sessionSummaryModel{}).Where("id = ? AND user_id = ?", active.ID, summary.UserID).
 				Updates(map[string]any{"status": biz.SummarySuperseded, "updated_at": now}).Error; err != nil {
 				return err
 			}
@@ -413,7 +413,11 @@ func (r *SessionRepository) ListRecentMessages(ctx context.Context, userID, sess
 	if userID == uuid.Nil || sessionID == uuid.Nil {
 		return nil, fmt.Errorf("%w: user and session ids are required", biz.ErrInvalidConfig)
 	}
-	limit = NormalizeLimit(limit)
+	if limit <= 0 {
+		limit = DefaultPageLimit
+	} else if limit > 500 {
+		limit = 500
+	}
 	var records []messageModel
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
 		return tx.Where("user_id = ? AND session_id = ? AND deleted_at IS NULL", userID, sessionID).
@@ -431,7 +435,11 @@ func (r *SessionRepository) ListMessagesAfter(ctx context.Context, userID, sessi
 	if userID == uuid.Nil || sessionID == uuid.Nil {
 		return nil, fmt.Errorf("%w: user and session ids are required", biz.ErrInvalidConfig)
 	}
-	limit = NormalizeLimit(limit)
+	if limit <= 0 {
+		limit = DefaultPageLimit
+	} else if limit > 10000 {
+		limit = 10000
+	}
 	var records []messageModel
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
 		query := tx.Where("user_id = ? AND session_id = ? AND deleted_at IS NULL", userID, sessionID).

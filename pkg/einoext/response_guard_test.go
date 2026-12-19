@@ -363,3 +363,92 @@ func TestReactAgentRunsToolCallsInParallel(t *testing.T) {
 		t.Fatalf("parallel calls = %d/%d", first.calls.Load(), second.calls.Load())
 	}
 }
+
+// TestReactAgentRecoversFromReasoningOnlyLengthTruncation 复现长思考耗尽 8192 输出上限场景：
+// 首次返回 reasoning_content + finish_reason=length 后，自动关闭思考模式并重试一次，成功输出最终答案且累计真实用量。
+func TestReactAgentRecoversFromReasoningOnlyLengthTruncation(t *testing.T) {
+	var calls atomic.Int64
+	var sawDisabledThinking atomic.Bool
+	var sawRetryInstruction atomic.Bool
+	agent := newGuardTestAgent(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"","reasoning_content":"very long chain of thought..."},"finish_reason":"length"}],"usage":{"prompt_tokens":69943,"completion_tokens":8192}}`)
+			return
+		}
+		if thinking, ok := body["thinking"].(map[string]any); ok && thinking["type"] == "disabled" {
+			sawDisabledThinking.Store(true)
+		}
+		raw, _ := json.Marshal(body["messages"])
+		if strings.Contains(string(raw), "上一次输出只包含思考过程") {
+			sawRetryInstruction.Store(true)
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"已生成 tenant_data 表结构文档"},"finish_reason":"stop"}],"usage":{"prompt_tokens":70000,"completion_tokens":500}}`)
+	}, testRegistry{})
+
+	result, err := agent.Run(context.Background(), []react.Message{{Role: react.RoleUser, Content: "生成表结构文档"}})
+	if err != nil {
+		t.Fatalf("expected recovery from reasoning-only truncation, got error = %v", err)
+	}
+	if result.Content != "已生成 tenant_data 表结构文档" {
+		t.Fatalf("content = %q", result.Content)
+	}
+	if calls.Load() != 2 || !sawDisabledThinking.Load() || !sawRetryInstruction.Load() {
+		t.Fatalf("calls=%d disabledThinking=%t retryInstruction=%t", calls.Load(), sawDisabledThinking.Load(), sawRetryInstruction.Load())
+	}
+	if result.OutputTokens != 8192+500 || result.InputTokens != 69943+70000 {
+		t.Fatalf("expected combined token usage, got in=%d out=%d", result.InputTokens, result.OutputTokens)
+	}
+}
+
+// TestChatModelGenerateAndSummarizeRecoverFromReasoningOnly 验证非流式 Generate 与步数耗尽收尾 summarize 均支持关思考恢复重试。
+func TestChatModelGenerateAndSummarizeRecoverFromReasoningOnly(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n%2 == 1 {
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"","reasoning_content":"thinking only"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":100}}`)
+			return
+		}
+		if thinking, ok := body["thinking"].(map[string]any); !ok || thinking["type"] != "disabled" {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"message":"expected thinking disabled on retry"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"recovered answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":20}}`)
+	}))
+	defer server.Close()
+	router, err := model.NewRouter([]model.Candidate{{
+		Ref: model.ModelRef{
+			ProviderID: "p", ModelID: "m", RemoteModelName: "deepseek",
+			ContextWindowTokens: 1_000_000, MaxOutputTokens: 4096, Tools: true,
+		},
+		BaseURL: server.URL, APIKey: "k",
+	}}, nil, model.RouterConfig{
+		MinContextTokens: 1_000_000, MaxAttemptsPerModel: 1, MaxAttemptsPerRun: 8,
+		MaxSwitchesPerRun: 1, RequestTimeout: 5 * time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := NewChatModel(router, &testEmitter{}, 2, 0, 0)
+	msg, err := cm.Generate(context.Background(), ToSchemaMessages([]react.Message{{Role: react.RoleUser, Content: "hello"}}))
+	if err != nil || msg.Content != "recovered answer" {
+		t.Fatalf("Generate recovery = (%+v, %v)", msg, err)
+	}
+	// 步数耗尽进入 summarize，同样支持 reasoning-only 自动恢复。
+	cm.SeedUsage(2, 0, 0, 0)
+	summaryMsg, err := cm.Generate(context.Background(), ToSchemaMessages([]react.Message{{Role: react.RoleUser, Content: "hello"}}))
+	if err != nil || summaryMsg.Content != "recovered answer" {
+		t.Fatalf("summarize recovery = (%+v, %v)", summaryMsg, err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("total calls = %d, want 4", calls.Load())
+	}
+}

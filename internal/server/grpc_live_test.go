@@ -42,12 +42,13 @@ func TestLiveGRPCContract(t *testing.T) {
 		User struct {
 			ID string `json:"id"`
 		} `json:"user"`
-		Tokens struct {
-			AccessToken string `json:"access_token"`
-		} `json:"tokens"`
+		AccessToken string `json:"access_token"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&registered); err != nil {
 		t.Fatal(err)
+	}
+	if registered.AccessToken == "" {
+		t.Fatal("register response missing access_token")
 	}
 
 	connection, err := grpc.NewClient(grpcAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -64,7 +65,7 @@ func TestLiveGRPCContract(t *testing.T) {
 		t.Fatalf("unauthenticated gRPC call error = %v", err)
 	}
 
-	authContext := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+registered.Tokens.AccessToken)
+	authContext := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+registered.AccessToken)
 	created, err := client.CreateSession(authContext, &harnessv1.CreateSessionRequest{Title: "grpc-e2e"})
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +76,7 @@ func TestLiveGRPCContract(t *testing.T) {
 
 	// 通过 HTTP 读取同一会话，证明 gRPC 与 HTTP 共享同一用户隔离域。
 	request, _ := http.NewRequest(http.MethodGet, httpBase+"/api/v1/sessions/"+created.GetSession().GetId(), nil)
-	request.Header.Set("Authorization", "Bearer "+registered.Tokens.AccessToken)
+	request.Header.Set("Authorization", "Bearer "+registered.AccessToken)
 	sessionResponse, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)

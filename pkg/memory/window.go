@@ -33,13 +33,22 @@ func EstimateTokens(text string) int {
 	return tokens
 }
 
-// EstimateMessagesTokens 估算消息序列的 Token 总量，包含协议开销与工具调用参数。
+// EstimateMessagesTokens 估算消息序列的 Token 总量，包含协议开销、角色字段与工具调用参数。
 func EstimateMessagesTokens(messages []react.Message) int {
 	total := 0
 	for _, message := range messages {
 		total += messageOverheadTokens + EstimateTokens(message.Content)
+		if message.Name != "" {
+			total += EstimateTokens(message.Name)
+		}
+		if message.ToolCallID != "" {
+			total += EstimateTokens(message.ToolCallID)
+		}
 		for _, call := range message.ToolCalls {
 			total += messageOverheadTokens + EstimateTokens(call.Name) + EstimateTokens(string(call.Arguments))
+			if call.ID != "" {
+				total += EstimateTokens(call.ID)
+			}
 		}
 	}
 	return total

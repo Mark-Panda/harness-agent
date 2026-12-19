@@ -684,6 +684,10 @@ func (r *RunRepository) ResumeRun(ctx context.Context, userID, runID uuid.UUID, 
 		}); err != nil {
 			return err
 		}
+		// 恢复状态与重新入队必须在同一事务提交，避免恢复成功后进程崩溃导致 Run 停留在无租约 running 状态。
+		if err := enqueueRunTx(tx, ctx, userID, runID, now); err != nil {
+			return err
+		}
 		return tx.First(&record, "id = ? AND user_id = ?", runID, userID).Error
 	})
 	if err != nil {

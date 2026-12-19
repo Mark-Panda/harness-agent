@@ -233,6 +233,9 @@ export default function AgentsPage() {
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <Badge tone="info">边做边想</Badge>
+                  <Badge tone={agent.approval_mode === "auto" ? "warning" : "neutral"}>
+                    {agent.approval_mode === "auto" ? "全自动" : "需审批"}
+                  </Badge>
                   <RowMenu name={agent.name}>
                     {agent.status === "draft" ? (
                       <MenuItem danger disabled={busy} onClick={() => setDeleting(agent)}>删除草稿</MenuItem>

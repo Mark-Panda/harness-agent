@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"time"
 
 	"github.com/Mark-Panda/harness-agent/internal/biz"
 	"github.com/google/uuid"
@@ -46,8 +47,11 @@ func loadFactSourceMessages(tx *gorm.DB, task biz.FactTask) ([]biz.Message, erro
 	var records []messageModel
 	query := tx.Where(`user_id = ? AND session_id = ? AND id IN ? AND deleted_at IS NULL
 		AND feishu_group_message_id IS NULL AND content ~ '[^[:space:]]'`, task.UserID, task.SessionID, task.MessageIDs)
-	// 用户清理记忆后，清理前的消息不得再次参与事实提取或重建画像。
-	query = query.Where(memoryClearedFilter, task.UserID)
+	// 非群聊发言人任务按会话所有者清理水位过滤；群聊发言人任务在切换至发言人 RLS 后按发言人水位校验，
+	// 避免用会话所有者水位误伤发言人或放过发言人已清理的历史消息。
+	if !speaker {
+		query = query.Where(memoryClearedFilter, task.UserID)
+	}
 	if speaker {
 		query = query.Where("role = 'user' AND speaker_open_id = ?", task.SpeakerOpenID)
 	} else {
@@ -68,14 +72,14 @@ func loadFactSourceMessages(tx *gorm.DB, task biz.FactTask) ([]biz.Message, erro
 		return nil, biz.ErrFactSourceInvalid
 	}
 	if speaker {
-		if err := authorizeFactSpeaker(tx, task); err != nil {
+		if err := authorizeFactSpeaker(tx, task, messages); err != nil {
 			return nil, err
 		}
 	}
 	return messages, nil
 }
 
-func authorizeFactSpeaker(tx *gorm.DB, task biz.FactTask) error {
+func authorizeFactSpeaker(tx *gorm.DB, task biz.FactTask, messages []biz.Message) error {
 	var tenants []string
 	if err := tx.Model(&externalBindingModel{}).Clauses(clause.Locking{Strength: "SHARE"}).
 		Where("user_id = ? AND session_id = ? AND provider = 'feishu' AND thread_id <> 'p2p' AND status = ?",
@@ -101,6 +105,19 @@ func authorizeFactSpeaker(tx *gorm.DB, task biz.FactTask) error {
 	}
 	if !eligible {
 		return biz.ErrFactSourceInvalid
+	}
+	// 按发言人自己的 memory_cleared_at 校验：发言人清空个人记忆后，清理前的群聊发言不得重建其私有事实。
+	var clearedAt *time.Time
+	if err := tx.Raw(`SELECT memory_cleared_at FROM user_memory_state WHERE user_id = ?`, task.FactOwnerID).
+		Scan(&clearedAt).Error; err != nil {
+		return err
+	}
+	if clearedAt != nil && !clearedAt.IsZero() {
+		for _, msg := range messages {
+			if !msg.CreatedAt.After(*clearedAt) {
+				return biz.ErrFactSourceInvalid
+			}
+		}
 	}
 	return nil
 }

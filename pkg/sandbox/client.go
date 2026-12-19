@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // 错误分类，供上层决定失败回填或人工对账。
@@ -41,15 +43,45 @@ type MCPTarget struct {
 	EndpointFingerprint string    `json:"endpoint_fingerprint"`
 }
 
-// Request 是一次 Sandbox 工具执行请求，通过工具名或 MCP 目标定位。
+// SkillFile 是上传到沙箱执行的单个技能包文件。
+type SkillFile struct {
+	// Path 相对技能包根目录的路径。
+	Path string `json:"path"`
+	// Content 文件字节内容。
+	Content []byte `json:"content"`
+	// Mode 可选 POSIX 权限位（例如 0700 或 0644）。
+	Mode int `json:"mode,omitempty"`
+}
+
+// SkillScriptTarget 描述一次在独立沙箱内执行的技能包脚本任务。
+type SkillScriptTarget struct {
+	// SkillID 技能包唯一标识，用于在沙箱内隔离技能目录。
+	SkillID uuid.UUID `json:"skill_id"`
+	// SkillName 技能展示名称。
+	SkillName string `json:"skill_name"`
+	// ScriptPath 待执行的脚本相对路径。
+	ScriptPath string `json:"script_path"`
+	// Interpreter 服务端白名单映射后的解释器（如 sh/bash/python3/node）。
+	Interpreter string `json:"interpreter"`
+	// Args 透传给脚本的参数列表。
+	Args []string `json:"args,omitempty"`
+	// Files 技能包完整文件集合，执行前上传至沙箱隔离目录。
+	Files []SkillFile `json:"files,omitempty"`
+}
+
+// Request 是一次 Sandbox 工具执行请求，通过工具名、技能脚本或 MCP 目标定位。
 type Request struct {
 	// Tool 工具名称。
 	Tool string `json:"tool,omitempty"`
 	// MCP requests use the identity-aware endpoint.
 	MCP *MCPTarget `json:"mcp,omitempty"`
-	// UserID 内置工具所属用户；Runner 必须据此隔离工作区与文件。
+	// SkillScript 描述在沙箱内执行的技能包脚本；仅支持技能脚本的沙箱 Provider 可承接。
+	SkillScript *SkillScriptTarget `json:"skill_script,omitempty"`
+	// UserID 内置工具与技能脚本所属用户；Runner 必须据此隔离工作区与文件。
 	// MCP 请求使用 MCPTarget.UserID，此字段为 nil。
 	UserID *uuid.UUID `json:"user_id,omitempty"`
+	// SessionID 所属会话 ID；有状态沙箱（如 OpenSandbox）按 (user_id, session_id) 复用隔离实例。
+	SessionID *uuid.UUID `json:"session_id,omitempty"`
 	// RunID 内置工具所属 Run，便于 Runner 审计与单次执行隔离。
 	RunID *uuid.UUID `json:"run_id,omitempty"`
 	// Arguments 工具参数 JSON。
@@ -58,6 +90,8 @@ type Request struct {
 	RiskLevel string `json:"risk_level"`
 	// TimeoutMS 单次执行超时毫秒。
 	TimeoutMS int64 `json:"timeout_ms,omitempty"`
+	// IdempotencyKey 可选调用幂等键（经 HTTP Idempotency-Key 头透传至 /execute/mcp，不序列化到 JSON 体以兼容严格解码）。
+	IdempotencyKey string `json:"-"`
 }
 
 // Response 是 Sandbox Runner 的执行结果。
@@ -76,6 +110,28 @@ type Runner interface {
 	Execute(ctx context.Context, request Request) (Response, error)
 }
 
+// LifecycleRunner 是支持有状态会话沙箱生命周期与技能脚本执行的可选扩展端口。
+// OpenSandbox 与仓库内置的 sandbox-runner（HTTP Provider）均实现此接口。
+type LifecycleRunner interface {
+	Runner
+	// SupportsSkillScripts 返回当前沙箱是否支持直接上传技能包并执行脚本。
+	SupportsSkillScripts() bool
+	// ReleaseSession 主动销毁指定用户与会话关联的沙箱实例。
+	ReleaseSession(ctx context.Context, userID, sessionID uuid.UUID) error
+	// ReleaseUser 主动销毁指定用户的全部沙箱实例（账号注销）。
+	ReleaseUser(ctx context.Context, userID uuid.UUID) error
+	// Close 优雅释放沙箱客户端连接与本地缓存。
+	Close(ctx context.Context) error
+}
+
+// ReleaseRequest 是 Runner `/release` 接口请求体：省略 session_id 表示释放该用户的全部沙箱。
+type ReleaseRequest struct {
+	// UserID 待释放沙箱所属用户。
+	UserID uuid.UUID `json:"user_id"`
+	// SessionID 可选会话；为空时释放用户全部沙箱。
+	SessionID *uuid.UUID `json:"session_id,omitempty"`
+}
+
 // Config 是 Sandbox 客户端配置。
 type Config struct {
 	// Endpoint Sandbox Runner HTTP 端点。
@@ -88,6 +144,10 @@ type Config struct {
 	Timeout time.Duration
 	// MaxResponseBytes 响应最大字节数。
 	MaxResponseBytes int64
+	// SkillScripts Runner 是否支持 skill_script 请求与 `/release` 生命周期接口（仓库内置 sandbox-runner 支持）。
+	SkillScripts bool
+	// AcquireGrace 工具超时之外为 Runner 侧沙箱冷启动预留的时间；小于等于 0 时使用 AcquireGrace 默认值。
+	AcquireGrace time.Duration
 }
 
 // Client 是 Sandbox Runner 的 HTTP 客户端。
@@ -95,7 +155,9 @@ type Client struct {
 	endpoint         string
 	token            string
 	timeout          time.Duration
+	acquireGrace     time.Duration
 	maxResponseBytes int64
+	skillScripts     bool
 	httpClient       *http.Client
 }
 
@@ -118,6 +180,9 @@ func NewClient(config Config) (*Client, error) {
 	if config.MaxResponseBytes <= 0 {
 		config.MaxResponseBytes = 1024 * 1024
 	}
+	if config.AcquireGrace <= 0 {
+		config.AcquireGrace = AcquireGrace
+	}
 	// 复用默认 Transport 的连接池参数，但显式禁用环境代理与重定向：
 	// 环境代理会把携带 Bearer 的内部请求转发到不可信出口，重定向则可能把令牌带到其他主机。
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -125,8 +190,8 @@ func NewClient(config Config) (*Client, error) {
 	// 拨号期解析并校验目标地址，防止域名被解析到云元数据或链路本地地址后泄露令牌。
 	transport.DialContext = safeDialContext
 	return &Client{
-		endpoint: endpoint, token: config.Token, timeout: config.Timeout,
-		maxResponseBytes: config.MaxResponseBytes,
+		endpoint: endpoint, token: config.Token, timeout: config.Timeout, acquireGrace: config.AcquireGrace,
+		maxResponseBytes: config.MaxResponseBytes, skillScripts: config.SkillScripts,
 		httpClient: &http.Client{
 			Timeout:   config.Timeout,
 			Transport: transport,
@@ -189,20 +254,24 @@ func (c *Client) Execute(ctx context.Context, request Request) (Response, error)
 	if !json.Valid(request.Arguments) {
 		return Response{}, fmt.Errorf("%w: valid arguments are required", ErrInvalidConfig)
 	}
+	if request.SkillScript != nil && !c.skillScripts {
+		return Response{}, fmt.Errorf("%w: skill script execution is unsupported by http sandbox client", ErrInvalidConfig)
+	}
 	path := "/execute"
 	if target := request.MCP; target != nil {
 		fingerprint, err := hex.DecodeString(target.EndpointFingerprint)
-		if request.Tool != "" || target.UserID == uuid.Nil || target.ServerID == uuid.Nil ||
+		if request.Tool != "" || request.SkillScript != nil || target.UserID == uuid.Nil || target.ServerID == uuid.Nil ||
 			strings.TrimSpace(target.OriginalName) == "" || err != nil || len(fingerprint) != sha256.Size {
 			return Response{}, fmt.Errorf("%w: a complete MCP target is required", ErrInvalidConfig)
 		}
 		path = "/execute/mcp"
-	} else if strings.TrimSpace(request.Tool) == "" {
+	} else if strings.TrimSpace(request.Tool) == "" && request.SkillScript == nil {
 		return Response{}, fmt.Errorf("%w: tool is required", ErrInvalidConfig)
 	}
 	timeout := c.timeout
 	if request.TimeoutMS > 0 {
-		requested := time.Duration(request.TimeoutMS) * time.Millisecond
+		// Runner 侧工具超时从沙箱就绪后计时，客户端需额外预留冷启动时间，整体仍受 c.timeout 约束。
+		requested := time.Duration(request.TimeoutMS)*time.Millisecond + c.acquireGrace
 		if requested > 0 && requested < timeout {
 			timeout = requested
 		}
@@ -223,6 +292,10 @@ func (c *Client) Execute(ctx context.Context, request Request) (Response, error)
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+c.token)
+	if key := strings.TrimSpace(request.IdempotencyKey); key != "" {
+		httpRequest.Header.Set("Idempotency-Key", key)
+	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
 	response, err := c.httpClient.Do(httpRequest)
 	if err != nil {
 		if connected.Load() {
@@ -253,3 +326,62 @@ func (c *Client) Execute(ctx context.Context, request Request) (Response, error)
 	}
 	return decoded, nil
 }
+
+// SupportsSkillScripts 返回 Runner 是否声明支持技能脚本与生命周期接口。
+func (c *Client) SupportsSkillScripts() bool { return c != nil && c.skillScripts }
+
+// ReleaseSession 请求 Runner 销毁指定用户与会话的沙箱；Runner 未声明生命周期能力时为空操作。
+func (c *Client) ReleaseSession(ctx context.Context, userID, sessionID uuid.UUID) error {
+	if userID == uuid.Nil || sessionID == uuid.Nil {
+		return nil
+	}
+	session := sessionID
+	return c.release(ctx, ReleaseRequest{UserID: userID, SessionID: &session})
+}
+
+// ReleaseUser 请求 Runner 销毁指定用户的全部沙箱；Runner 未声明生命周期能力时为空操作。
+func (c *Client) ReleaseUser(ctx context.Context, userID uuid.UUID) error {
+	if userID == uuid.Nil {
+		return nil
+	}
+	return c.release(ctx, ReleaseRequest{UserID: userID})
+}
+
+// Close 释放空闲连接。
+func (c *Client) Close(context.Context) error {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	return nil
+}
+
+func (c *Client) release(ctx context.Context, request ReleaseRequest) error {
+	if c == nil || !c.skillScripts {
+		return nil
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return fmt.Errorf("%w: encode release request", ErrInvalidConfig)
+	}
+	callContext, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	httpRequest, err := http.NewRequestWithContext(callContext, http.MethodPost, c.endpoint+"/release", bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("%w: build release request", ErrInvalidConfig)
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Authorization", "Bearer "+c.token)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
+	response, err := c.httpClient.Do(httpRequest)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSandboxUnavailable, err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, c.maxResponseBytes))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: release status %d", ErrSandboxUnavailable, response.StatusCode)
+	}
+	return nil
+}
+
+var _ LifecycleRunner = (*Client)(nil)

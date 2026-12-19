@@ -125,6 +125,8 @@ type FeishuReplyWorkerDependencies struct {
 	Sender FeishuReplySender
 	// Senders 校验注册机器人的身份及凭据并解析客户端。
 	Senders FeishuReplySenderResolver
+	// Approvals 可选工具审批读取端口；配置后在 waiting_approval 状态渲染带交互按钮的审批卡片。
+	Approvals ToolApprovalRepository
 	// Logger 结构化日志。
 	Logger *slog.Logger
 	// Clock 当前时间函数。
@@ -137,6 +139,7 @@ type FeishuReplyWorker struct {
 	runs        RunRepository
 	sender      FeishuReplySender
 	senders     FeishuReplySenderResolver
+	approvals   ToolApprovalRepository
 	config      FeishuReplyWorkerConfig
 	clock       func() time.Time
 	logger      *slog.Logger
@@ -162,7 +165,8 @@ func NewFeishuReplyWorker(dependencies FeishuReplyWorkerDependencies, config Fei
 	}
 	return &FeishuReplyWorker{
 		outbound: dependencies.Outbound, runs: dependencies.Runs, sender: dependencies.Sender, senders: dependencies.Senders,
-		config: config.normalize(), clock: clock, logger: logger,
+		approvals: dependencies.Approvals,
+		config:    config.normalize(), clock: clock, logger: logger,
 		chatLimiter: newKeyedLimiter(), userLimiter: newKeyedLimiter(),
 	}, nil
 }
@@ -341,13 +345,17 @@ func (w *FeishuReplyWorker) deliverPost(ctx context.Context, outbound *FeishuOut
 	return nil
 }
 
-func (w *FeishuReplyWorker) postCard(ctx context.Context, outbound *FeishuOutbound, title, text string) (bool, error) {
-	card, err := json.Marshal(buildFeishuCard(title, text, w.config.MaxTextBytes))
+func (w *FeishuReplyWorker) postCardPayload(ctx context.Context, outbound *FeishuOutbound, card map[string]any, fingerprint string) (bool, error) {
+	encoded, err := json.Marshal(card)
 	if err != nil {
 		return false, err
 	}
-	request := feishu.ReplyRequest{Type: "interactive", Content: string(card), InThread: shouldReplyInThread(*outbound)}
-	return w.postReply(ctx, outbound, request, cardFingerprint(title, text, w.config.MaxTextBytes), nil)
+	request := feishu.ReplyRequest{Type: "interactive", Content: string(encoded), InThread: shouldReplyInThread(*outbound)}
+	return w.postReply(ctx, outbound, request, fingerprint, nil)
+}
+
+func (w *FeishuReplyWorker) postCard(ctx context.Context, outbound *FeishuOutbound, title, text string) (bool, error) {
+	return w.postCardPayload(ctx, outbound, buildFeishuCard(title, text, w.config.MaxTextBytes), cardFingerprint(title, text, w.config.MaxTextBytes))
 }
 
 // promoteThread 把根消息过渡别名升级为飞书真实话题 ID，失败只记录日志不影响回复送达。
@@ -491,9 +499,19 @@ func (w *FeishuReplyWorker) waitRun(ctx context.Context, outbound FeishuOutbound
 		// 审批恢复会顺延执行截止时间，首次领取也会补回排队时长。
 		deadline = *run.DeadlineAt
 	}
-	if run.Status != RunWaitingApproval && !w.clock().Before(deadline) {
+	approvalWaitCap := 24 * time.Hour
+	if w.config.RunWaitTimeout > approvalWaitCap {
+		approvalWaitCap = w.config.RunWaitTimeout
+	}
+	approvalExpired := run.Status == RunWaitingApproval && !w.clock().Before(outbound.CreatedAt.Add(approvalWaitCap))
+	if (run.Status != RunWaitingApproval && !w.clock().Before(deadline)) || approvalExpired {
 		final := "任务执行超时，请稍后在 Web 端查看结果。"
-		if err := w.sendOrUpdate(ctx, &outbound, "执行超时", final, nil); err != nil {
+		cardTitle := "执行超时"
+		if approvalExpired {
+			final = "审批等待已超时，请到 Web 端查看或重新发起任务。"
+			cardTitle = "审批超时"
+		}
+		if err := w.sendOrUpdate(ctx, &outbound, cardTitle, final, nil); err != nil {
 			w.failOutbound(ctx, outbound, err)
 			return
 		}
@@ -504,8 +522,22 @@ func (w *FeishuReplyWorker) waitRun(ctx context.Context, outbound FeishuOutbound
 	}
 	card := buildFeishuCard(title, text, w.config.MaxTextBytes)
 	fingerprint := cardFingerprint(title, text, w.config.MaxTextBytes)
+	if run.Status == RunWaitingApproval && w.approvals != nil {
+		if items, err := w.approvals.ListApprovals(ctx, run.UserID, run.ID); err == nil {
+			var pending []ToolApproval
+			for _, item := range items {
+				if item.Status == ApprovalPending {
+					pending = append(pending, item)
+				}
+			}
+			if len(pending) > 0 {
+				card = buildFeishuApprovalCard(title, run.ID, pending, w.config.MaxTextBytes)
+				fingerprint = approvalCardFingerprint(title, run.ID, pending)
+			}
+		}
+	}
 	if outbound.MessageID == "" {
-		if _, err := w.postCard(ctx, &outbound, title, text); err != nil {
+		if _, err := w.postCardPayload(ctx, &outbound, card, fingerprint); err != nil {
 			w.logger.Warn("send feishu placeholder card failed", "outbound_id", outbound.ID, "error", err)
 		}
 		w.deferOutbound(ctx, outbound, w.clock().Add(w.config.PollRunInterval))
@@ -614,6 +646,95 @@ func truncateFeishuText(text string, maxTextBytes int) string {
 func cardFingerprint(title, text string, maxTextBytes int) string {
 	sum := sha256.Sum256([]byte(title + "\x00" + truncateFeishuText(text, maxTextBytes)))
 	return hex.EncodeToString(sum[:])
+}
+
+// approvalCardFingerprint 为待审批交互卡片生成稳定指纹，避免无变更时重复刷新。
+func approvalCardFingerprint(title string, runID uuid.UUID, pending []ToolApproval) string {
+	var builder strings.Builder
+	builder.WriteString(title)
+	builder.WriteByte('\x00')
+	builder.WriteString(runID.String())
+	for _, item := range pending {
+		builder.WriteByte('\x00')
+		builder.WriteString(item.ID.String())
+		builder.WriteByte(':')
+		builder.WriteString(string(item.Status))
+	}
+	sum := sha256.Sum256([]byte(builder.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// buildFeishuApprovalCard 生成带「批准执行 / 拒绝」回调按钮的飞书 JSON 2.0 交互卡片。
+func buildFeishuApprovalCard(title string, runID uuid.UUID, pending []ToolApproval, maxTextBytes int) map[string]any {
+	elements := []map[string]any{
+		{"tag": "markdown", "content": truncateFeishuText("以下工具调用需要人工审批，可直接点击下方按钮决策，或前往 Web 端查看详情：", maxTextBytes)},
+	}
+	limit := min(len(pending), 5)
+	for _, item := range pending[:limit] {
+		riskLabel := item.RiskLevel
+		switch strings.ToLower(riskLabel) {
+		case "high", "critical":
+			riskLabel = "高风险"
+		case "medium":
+			riskLabel = "中风险"
+		default:
+			riskLabel = "低风险"
+		}
+		summary := fmt.Sprintf("**工具**：`%s`（%s）", item.ToolName, riskLabel)
+		elements = append(elements,
+			map[string]any{"tag": "markdown", "content": summary},
+			map[string]any{
+				"tag":                "column_set",
+				"flex_mode":          "none",
+				"horizontal_spacing": "small",
+				"columns": []map[string]any{
+					{
+						"tag": "column", "width": "auto",
+						"elements": []map[string]any{{
+							"tag":  "button",
+							"type": "primary",
+							"text": map[string]any{"tag": "plain_text", "content": "批准执行"},
+							"behaviors": []map[string]any{{
+								"type": "callback",
+								"value": map[string]any{
+									"action":      "tool_approval",
+									"run_id":      runID.String(),
+									"approval_id": item.ID.String(),
+									"decision":    string(ApprovalDecisionApprove),
+								},
+							}},
+						}},
+					},
+					{
+						"tag": "column", "width": "auto",
+						"elements": []map[string]any{{
+							"tag":  "button",
+							"type": "danger",
+							"text": map[string]any{"tag": "plain_text", "content": "拒绝"},
+							"behaviors": []map[string]any{{
+								"type": "callback",
+								"value": map[string]any{
+									"action":      "tool_approval",
+									"run_id":      runID.String(),
+									"approval_id": item.ID.String(),
+									"decision":    string(ApprovalDecisionDeny),
+								},
+							}},
+						}},
+					},
+				},
+			},
+		)
+	}
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true, "width_mode": "fill"},
+		"header": map[string]any{
+			"template": "orange",
+			"title":    map[string]any{"tag": "plain_text", "content": title},
+		},
+		"body": map[string]any{"elements": elements},
+	}
 }
 
 // buildFeishuCard 生成可更新的飞书卡片。

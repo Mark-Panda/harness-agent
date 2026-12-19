@@ -21,6 +21,12 @@ type FeishuRunCreator interface {
 	Create(ctx context.Context, principal Principal, input CreateRunInput) (Run, error)
 }
 
+// FeishuApprovalDecider 是事件 Worker 处理交互卡片审批回调的端口，生产实现为 RunService。
+type FeishuApprovalDecider interface {
+	// DecideApproval 按操作人身份审批或拒绝指定 Run 的待审批工具调用（底层严格校验 user_id 归属）。
+	DecideApproval(ctx context.Context, principal Principal, runID, approvalID uuid.UUID, rawDecision string) (ToolApproval, error)
+}
+
 type feishuGroupRunCreator interface {
 	CreateFeishuGroup(ctx context.Context, principal Principal, policyID uuid.UUID, input CreateRunInput) (Run, error)
 }
@@ -126,6 +132,8 @@ type FeishuEventWorkerDependencies struct {
 	GroupMessages FeishuGroupMessageStore
 	// Runs Run 创建端口。
 	Runs FeishuRunCreator
+	// Approvals 可选交互式审批决策端口；为空时自动尝试从 Runs 断言获取。
+	Approvals FeishuApprovalDecider
 	// Outbound 外发回复仓储。
 	Outbound FeishuOutboundStore
 	// Notices 与 Run 无关的系统提示发送器；为空时只记录日志。
@@ -154,6 +162,7 @@ type FeishuEventWorker struct {
 	groupRuns     feishuGroupRunCreator
 	sharedChats   map[feishuChatScope]uuid.UUID
 	runs          FeishuRunCreator
+	approvals     FeishuApprovalDecider
 	outbound      FeishuOutboundStore
 	notices       FeishuNoticeSender
 	hotMessages   HotMessageStore
@@ -200,10 +209,14 @@ func NewFeishuEventWorker(dependencies FeishuEventWorkerDependencies, config Fei
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
+	approvals := dependencies.Approvals
+	if approvals == nil {
+		approvals, _ = dependencies.Runs.(FeishuApprovalDecider)
+	}
 	return &FeishuEventWorker{
 		jobs: dependencies.Jobs, events: dependencies.Events, identities: dependencies.Identities,
 		conversations: dependencies.Conversations, sessions: dependencies.Sessions,
-		messages: dependencies.Messages, runs: dependencies.Runs, outbound: dependencies.Outbound,
+		messages: dependencies.Messages, runs: dependencies.Runs, approvals: approvals, outbound: dependencies.Outbound,
 		notices:       dependencies.Notices,
 		groupMessages: dependencies.GroupMessages, groupRuns: groupRuns, sharedChats: sharedChats,
 		hotMessages: dependencies.HotMessages,
@@ -269,6 +282,8 @@ func (w *FeishuEventWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // handle 解析任务并处理事件；业务忽略直接完成，可重试错误进入退避或死信。
 func (w *FeishuEventWorker) handle(ctx context.Context, job Job) {
+	ctx, endSpan := startJobSpan(ctx, "job.feishu_event", job)
+	defer endSpan()
 	finishJob := beginJob()
 	jobOutcome := "success"
 	defer func() { finishJob(jobOutcome) }()
@@ -346,6 +361,8 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 	case feishu.EventTypeMessageRecalled, feishu.EventTypeMessageUpdated:
 		// 撤回与编辑不作为新的对话输入，避免重复触发 Run 或产生乱序上下文。
 		return FeishuEventIgnored, nil
+	case feishu.EventTypeCardAction:
+		return w.processCardAction(ctx, record, envelope)
 	case feishu.EventTypeMessageReceive:
 	default:
 		return FeishuEventIgnored, nil
@@ -402,7 +419,7 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 			return FeishuEventIgnored, nil
 		}
 	}
-	text := messageEvent.Text()
+	text := messageEvent.TextForBot(botOpenID, botName)
 	if len(text) > w.config.MaxMessageBytes {
 		text = truncateUTF8Bytes(text, w.config.MaxMessageBytes)
 	}
@@ -700,6 +717,80 @@ func (w *FeishuEventWorker) createConversation(ctx context.Context, userID uuid.
 }
 
 // failJob 记录回执失败并让 Job 退避重试或进入死信。
+// processCardAction 处理飞书交互卡片审批按钮回调（card.action.trigger）。
+// 仅当操作人映射的内部 user_id 与目标 Run 归属一致时审批才会生效，防止群内其他成员越权批准工具执行。
+func (w *FeishuEventWorker) processCardAction(ctx context.Context, record FeishuEventRecord, envelope feishu.Envelope) (string, error) {
+	if w.approvals == nil {
+		return FeishuEventIgnored, nil
+	}
+	if envelope.Header.AppID != "" && envelope.Header.AppID != record.AppID {
+		return FeishuEventIgnored, nil
+	}
+	cardEvent, err := feishu.ParseCardActionEvent(envelope.Event)
+	if err != nil {
+		w.logger.Warn("ignore invalid feishu card action", "event_id", record.EventID, "error", err)
+		return FeishuEventIgnored, nil
+	}
+	action, _ := cardEvent.ActionValue["action"].(string)
+	if action != "tool_approval" {
+		return FeishuEventIgnored, nil
+	}
+	runIDRaw, _ := cardEvent.ActionValue["run_id"].(string)
+	approvalIDRaw, _ := cardEvent.ActionValue["approval_id"].(string)
+	decision, _ := cardEvent.ActionValue["decision"].(string)
+	runID, err := uuid.Parse(strings.TrimSpace(runIDRaw))
+	if err != nil {
+		return FeishuEventIgnored, nil
+	}
+	approvalID, err := uuid.Parse(strings.TrimSpace(approvalIDRaw))
+	if err != nil {
+		return FeishuEventIgnored, nil
+	}
+	decision = strings.ToLower(strings.TrimSpace(decision))
+	if decision != string(ApprovalDecisionApprove) && decision != string(ApprovalDecisionDeny) {
+		return FeishuEventIgnored, nil
+	}
+	tenantKey := strings.TrimSpace(record.TenantKey)
+	if tenantKey == "" {
+		tenantKey = strings.TrimSpace(cardEvent.TenantKey)
+	}
+	if tenantKey == "" {
+		return FeishuEventIgnored, nil
+	}
+	// 审批回调只允许已绑定且启用的内部用户操作；使用只读查询，防止未注册群成员误点按钮静默创建垃圾用户。
+	finder, ok := w.identities.(FeishuIdentityFinder)
+	if !ok {
+		w.logger.Warn("feishu card approval ignored because identity store does not support read-only lookup", "event_id", record.EventID)
+		return FeishuEventIgnored, nil
+	}
+	identity, found, err := finder.Find(ctx, tenantKey, cardEvent.OperatorOpenID)
+	if err != nil {
+		if errors.Is(err, ErrForbidden) || errors.Is(err, ErrInvalidConfig) {
+			w.logger.Warn("feishu card approval ignored for disabled or invalid operator",
+				"event_id", record.EventID, "run_id", runID, "approval_id", approvalID, "error", err)
+			return FeishuEventIgnored, nil
+		}
+		return "", err
+	}
+	if !found || identity.UserID == uuid.Nil {
+		w.logger.Warn("feishu card approval ignored for unregistered operator",
+			"event_id", record.EventID, "run_id", runID, "approval_id", approvalID)
+		return FeishuEventIgnored, nil
+	}
+	principal := Principal{UserID: identity.UserID, Role: RoleUser}
+	if _, err := w.approvals.DecideApproval(ctx, principal, runID, approvalID, decision); err != nil {
+		if errors.Is(err, ErrResourceNotFound) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrResourceConflict) || errors.Is(err, ErrInvalidConfig) {
+			w.logger.Warn("feishu card approval rejected or already settled",
+				"event_id", record.EventID, "run_id", runID, "approval_id", approvalID, "user_id", identity.UserID, "error", err)
+			return FeishuEventIgnored, nil
+		}
+		return "", err
+	}
+	w.logger.Info("feishu card approval decided",
+		"event_id", record.EventID, "run_id", runID, "approval_id", approvalID, "user_id", identity.UserID, "decision", decision)
+	return FeishuEventProcessed, nil
+}
+
 func (w *FeishuEventWorker) failJob(ctx context.Context, job Job, eventID string, err error) {
 	reason := feishuErrorCode(err)
 	w.logger.Warn("feishu event processing failed", "job_id", job.ID, "event_id", eventID, "error", reason)

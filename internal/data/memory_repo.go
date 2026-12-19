@@ -161,7 +161,9 @@ func (r *MemoryRepository) CreateIndex(ctx context.Context, index biz.EmbeddingI
 		Dimension: index.Dimension, Version: index.Version, Status: string(index.Status),
 		DualWrite: index.DualWrite, Metadata: metadata, CreatedAt: now, UpdatedAt: now,
 	}
-	err = r.db.WithContext(ctx).Create(&record).Error
+	err = WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		return tx.Create(&record).Error
+	})
 	if err != nil {
 		return biz.EmbeddingIndex{}, catalogError("create embedding index", err)
 	}
@@ -171,7 +173,7 @@ func (r *MemoryRepository) CreateIndex(ctx context.Context, index biz.EmbeddingI
 // ActivateIndex 原子切换 active 索引，旧 active 变为 retired。
 func (r *MemoryRepository) ActivateIndex(ctx context.Context, version string) (biz.EmbeddingIndex, error) {
 	var target embeddingIndexModel
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
 		if err := tx.Where("version = ?", version).First(&target).Error; err != nil {
 			return err
 		}
@@ -201,12 +203,17 @@ func (r *MemoryRepository) ActivateIndex(ctx context.Context, version string) (b
 
 // SetDualWrite 设置索引双写开关。
 func (r *MemoryRepository) SetDualWrite(ctx context.Context, version string, enabled bool) error {
-	result := r.db.WithContext(ctx).Model(&embeddingIndexModel{}).Where("version = ?", version).
-		Updates(map[string]any{"dual_write": enabled, "updated_at": time.Now().UTC()})
-	if result.Error != nil {
-		return catalogError("set index dual write", result.Error)
+	var rowsAffected int64
+	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		result := tx.Model(&embeddingIndexModel{}).Where("version = ?", version).
+			Updates(map[string]any{"dual_write": enabled, "updated_at": time.Now().UTC()})
+		rowsAffected = result.RowsAffected
+		return result.Error
+	})
+	if err != nil {
+		return catalogError("set index dual write", err)
 	}
-	if result.RowsAffected == 0 {
+	if rowsAffected == 0 {
 		return fmt.Errorf("%w: embedding index not found", biz.ErrResourceNotFound)
 	}
 	return nil
@@ -458,6 +465,11 @@ AND NOT EXISTS (
 ORDER BY embedding <=> ?::vector
 LIMIT ?`
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
+		// pgvector 0.8+ 在多租户 WHERE user_id = ? 后置过滤下必须开启 iterative_scan，
+		// 避免全局 HNSW 仅检查默认 40 个近邻就被其他用户或已删除/旧版本向量占满导致召回塌陷。
+		if err := tx.Exec(`SET LOCAL hnsw.iterative_scan = relaxed_order`).Error; err != nil {
+			return err
+		}
 		return tx.Raw(sql, text, userID, version, text, limit).Scan(&rows).Error
 	})
 	if err != nil {

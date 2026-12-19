@@ -205,12 +205,24 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 	// 事件写入会经 Redis 通知立即唤醒；3 秒兜底轮询覆盖 Redis 故障与漏通知。
 	failover := time.NewTicker(3 * time.Second)
 	defer failover.Stop()
-	// 请求 Context 被全局 Timeout 取消，无法用来判断客户端断开；
-	// 逐层 Unwrap（穿透 RequestIDMiddleware 的 statusWriter）获取底层 CloseNotifier，及时释放连接槽位。
+	// 请求 Context 被全局 Timeout 取消（DeadlineExceeded）时不代表客户端断开，但客户端主动断开会以 context.Canceled 取消（兼容 HTTP/2 TLS）；
+	// 同时穿透 ResponseWriter 包装层获取底层 CloseNotifier 兜底 HTTP/1.1 场景。
 	var clientGone <-chan bool
 	if notifier, ok := unwrapCloseNotifier(w); ok {
 		clientGone = notifier.CloseNotify()
 	}
+	clientCanceled := make(chan struct{})
+	stopCancelWatch := make(chan struct{})
+	defer close(stopCancelWatch)
+	go func() {
+		select {
+		case <-r.Context().Done():
+			if errors.Is(r.Context().Err(), context.Canceled) {
+				close(clientCanceled)
+			}
+		case <-stopCancelWatch:
+		}
+	}()
 	shutdownCh := sseShutdownChannel()
 	flushOrFail := func() bool {
 		err := http.NewResponseController(w).Flush()
@@ -309,6 +321,8 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 			select {
 			case <-clientGone:
 				return
+			case <-clientCanceled:
+				return
 			case <-shutdownCh:
 				writeSSE(w, 0, "stream.truncated", map[string]any{"last_seq": after, "reason": "server_shutdown"})
 				_ = flushOrFail()
@@ -319,6 +333,8 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 		}
 		select {
 		case <-clientGone:
+			return
+		case <-clientCanceled:
 			return
 		case <-shutdownCh:
 			writeSSE(w, 0, "stream.truncated", map[string]any{"last_seq": after, "reason": "server_shutdown"})

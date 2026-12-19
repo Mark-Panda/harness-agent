@@ -146,6 +146,8 @@ type ExportAgent struct {
 	Description string `json:"description"`
 	// Mode 编排模式。
 	Mode string `json:"mode"`
+	// ApprovalMode 工具审批模式。
+	ApprovalMode string `json:"approval_mode,omitempty"`
 	// Version 版本。
 	Version int `json:"version"`
 	// Status 状态。
@@ -227,9 +229,14 @@ func (s *ExportService) ExportAccount(ctx context.Context, principal Principal) 
 				return AccountExport{}, err
 			}
 			for _, agent := range page.Items {
+				approvalMode := agent.ApprovalMode
+				if approvalMode == "" {
+					approvalMode = AgentApprovalRequired
+				}
 				export.Agents = append(export.Agents, ExportAgent{
 					ID: agent.ID, Name: agent.Name, Description: agent.Description, Mode: string(agent.Mode),
-					Version: agent.Version, Status: string(agent.Status), CreatedAt: agent.CreatedAt, UpdatedAt: agent.UpdatedAt,
+					ApprovalMode: string(approvalMode), Version: agent.Version, Status: string(agent.Status),
+					CreatedAt: agent.CreatedAt, UpdatedAt: agent.UpdatedAt,
 					ConfigSnapshot: redactExportMap(agent.ConfigSnapshot),
 				})
 			}

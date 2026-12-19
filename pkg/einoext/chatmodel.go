@@ -101,6 +101,12 @@ func (m *ChatModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingCh
 // 收尾调用不携带工具定义，避免模型继续请求无法执行的工具。
 const stepLimitInstruction = "已达到工具调用步数上限。请不要再调用任何工具，直接基于上面已获得的信息给出最终结论；若关键信息缺失，请明确说明缺少什么。"
 
+// reasoningOnlyRetryWithToolsInstruction 在 ReAct 轮次仅返回思考过程（如输出预算全被思考链耗尽）时引导模型直接行动或作答。
+const reasoningOnlyRetryWithToolsInstruction = "上一次输出只包含思考过程，没有给出工具调用或最终答案。请不要再输出冗长思考过程，直接输出下一步所需的工具调用，或基于已有信息直接给出最终答案。"
+
+// reasoningOnlyRetryFinalInstruction 在收尾轮次仅返回思考过程时引导模型直接给出最终结论。
+const reasoningOnlyRetryFinalInstruction = "上一次输出只包含思考过程，没有给出最终答案。请不要再输出思考过程，直接给出最终答案。"
+
 // streamSender 统一处理 StreamWriter 写入错误：
 // 一旦读取端关闭就停止后续发送，避免向已关闭的流重复写入并放大事件。
 type streamSender struct {
@@ -149,9 +155,23 @@ func (m *ChatModel) Generate(ctx context.Context, input []*schema.Message, _ ...
 		return nil, err
 	}
 	if reasonErr := completionResponseError(completion); reasonErr != nil {
-		finishLLMSpan(llmSpan, completion, reasonErr)
-		m.finishStep(ctx, step, completion, reasonErr)
-		return nil, reasonErr
+		if errors.Is(reasonErr, react.ErrReasoningOnly) && m.budgetExceededError() == nil {
+			retryMessages := m.reasoningOnlyMessages(ToReactMessages(input), len(m.specs) > 0)
+			retried, retryErr := m.router.Complete(model.WithDisableThinking(callCtx), retryMessages, m.specs)
+			m.recordUsage(retried)
+			completion = mergeReasoningRetry(completion, retried)
+			if retryErr != nil {
+				finishLLMSpan(llmSpan, completion, retryErr)
+				m.finishStep(ctx, step, completion, retryErr)
+				return nil, retryErr
+			}
+			reasonErr = completionResponseError(completion)
+		}
+		if reasonErr != nil {
+			finishLLMSpan(llmSpan, completion, reasonErr)
+			m.finishStep(ctx, step, completion, reasonErr)
+			return nil, reasonErr
+		}
 	}
 	// 输出被长度截断时先请求一次续写，避免把半截答案直接返回用户。
 	if isLengthFinish(completion) && len(completion.ToolCalls) == 0 {
@@ -194,20 +214,24 @@ func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, _ ...ei
 		defer writer.Close()
 		callCtx, llmSpan := startLLMSpan(ctx, step, false)
 		defer llmSpan.End()
+		streamCtx, cancelStream := context.WithCancel(callCtx)
+		defer cancelStream()
 		sender := &streamSender{writer: writer}
 		messages := ToReactMessages(input)
-		completion, err := m.router.CompleteStream(callCtx, messages, m.specs, func(delta string) {
+		emitDelta := func(delta string) {
 			if delta == "" {
 				return
 			}
-			// 客户端已断开或读取端关闭时停止写入，避免无效发送与事件放大。
+			// 客户端已断开或读取端关闭时立即取消上游流，避免继续消费并误写助手消息。
 			if !sender.send(&schema.Message{Role: schema.Assistant, Content: delta}, nil) {
+				cancelStream()
 				return
 			}
 			if m.emitter != nil {
 				m.emitter.Emit("message.delta", map[string]any{"step": step, "delta": delta})
 			}
-		})
+		}
+		completion, err := m.router.CompleteStream(streamCtx, messages, m.specs, emitDelta)
 		m.recordUsage(completion)
 		if err != nil {
 			finishLLMSpan(llmSpan, completion, err)
@@ -215,12 +239,38 @@ func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, _ ...ei
 			sender.send(nil, err)
 			return
 		}
-		// 内容审核、工具调用截断与空回答必须在执行工具前终止，避免产生非预期副作用。
-		if reasonErr := completionResponseError(completion); reasonErr != nil {
-			finishLLMSpan(llmSpan, completion, reasonErr)
-			m.finishStep(ctx, step, completion, reasonErr)
-			sender.send(nil, reasonErr)
+		if streamErr := sender.Err(); streamErr != nil {
+			finishLLMSpan(llmSpan, completion, streamErr)
+			m.finishStep(ctx, step, completion, streamErr)
 			return
+		}
+		// 内容审核、工具调用截断与空回答必须在执行工具前终止，避免产生非预期副作用；
+		// 仅当模型把全部输出预算耗在思考过程（ErrReasoningOnly）时，关闭思考模式并提示模型直接行动或作答重试一次。
+		if reasonErr := completionResponseError(completion); reasonErr != nil {
+			if errors.Is(reasonErr, react.ErrReasoningOnly) && m.budgetExceededError() == nil {
+				retryMessages := m.reasoningOnlyMessages(messages, len(m.specs) > 0)
+				retried, retryErr := m.router.CompleteStream(model.WithDisableThinking(streamCtx), retryMessages, m.specs, emitDelta)
+				m.recordUsage(retried)
+				completion = mergeReasoningRetry(completion, retried)
+				if retryErr != nil {
+					finishLLMSpan(llmSpan, completion, retryErr)
+					m.finishStep(ctx, step, completion, retryErr)
+					sender.send(nil, retryErr)
+					return
+				}
+				if streamErr := sender.Err(); streamErr != nil {
+					finishLLMSpan(llmSpan, completion, streamErr)
+					m.finishStep(ctx, step, completion, streamErr)
+					return
+				}
+				reasonErr = completionResponseError(completion)
+			}
+			if reasonErr != nil {
+				finishLLMSpan(llmSpan, completion, reasonErr)
+				m.finishStep(ctx, step, completion, reasonErr)
+				sender.send(nil, reasonErr)
+				return
+			}
 		}
 		// 输出被长度截断时续写一次，把两段文本合并成同一条助手消息。
 		if isLengthFinish(completion) && len(completion.ToolCalls) == 0 {
@@ -303,9 +353,17 @@ func (m *ChatModel) summarize(ctx context.Context, input []*schema.Message) (*sc
 	step := m.beginFinalStep(ctx)
 	callCtx, llmSpan := startLLMSpan(ctx, step, true)
 	defer llmSpan.End()
-	completion, err := m.router.Complete(callCtx, m.summaryMessages(input), nil)
+	summaryMsgs := m.summaryMessages(input)
+	completion, err := m.router.Complete(callCtx, summaryMsgs, nil)
 	m.recordUsage(completion)
 	finalErr := summaryValidationError(completion, err)
+	if errors.Is(finalErr, react.ErrReasoningOnly) && m.budgetExceededError() == nil {
+		retryMsgs := m.reasoningOnlyMessages(summaryMsgs, false)
+		retried, retryErr := m.router.Complete(model.WithDisableThinking(callCtx), retryMsgs, nil)
+		m.recordUsage(retried)
+		completion = mergeReasoningRetry(completion, retried)
+		finalErr = summaryValidationError(completion, retryErr)
+	}
 	finishLLMSpan(llmSpan, completion, finalErr)
 	m.finishStep(ctx, step, completion, finalErr)
 	if finalErr != nil {
@@ -327,7 +385,8 @@ func (m *ChatModel) summarizeStream(ctx context.Context, input []*schema.Message
 		step := m.beginFinalStep(ctx)
 		callCtx, llmSpan := startLLMSpan(ctx, step, true)
 		defer llmSpan.End()
-		completion, err := m.router.CompleteStream(callCtx, m.summaryMessages(input), nil, func(delta string) {
+		summaryMsgs := m.summaryMessages(input)
+		emitDelta := func(delta string) {
 			if delta == "" {
 				return
 			}
@@ -337,9 +396,17 @@ func (m *ChatModel) summarizeStream(ctx context.Context, input []*schema.Message
 			if m.emitter != nil {
 				m.emitter.Emit("message.delta", map[string]any{"step": step, "delta": delta, "final": true})
 			}
-		})
+		}
+		completion, err := m.router.CompleteStream(callCtx, summaryMsgs, nil, emitDelta)
 		m.recordUsage(completion)
 		finalErr := summaryValidationError(completion, err)
+		if errors.Is(finalErr, react.ErrReasoningOnly) && m.budgetExceededError() == nil {
+			retryMsgs := m.reasoningOnlyMessages(summaryMsgs, false)
+			retried, retryErr := m.router.CompleteStream(model.WithDisableThinking(callCtx), retryMsgs, nil, emitDelta)
+			m.recordUsage(retried)
+			completion = mergeReasoningRetry(completion, retried)
+			finalErr = summaryValidationError(completion, retryErr)
+		}
 		finishLLMSpan(llmSpan, completion, finalErr)
 		m.finishStep(ctx, step, completion, finalErr)
 		if finalErr != nil {
@@ -356,6 +423,25 @@ func (m *ChatModel) summarizeStream(ctx context.Context, input []*schema.Message
 		sender.send(final, nil)
 	}()
 	return reader
+}
+
+// reasoningOnlyMessages 裁剪历史并追加直接作答/调用工具的恢复指令。
+func (m *ChatModel) reasoningOnlyMessages(messages []react.Message, allowTools bool) []react.Message {
+	instruction := reasoningOnlyRetryFinalInstruction
+	if allowTools {
+		instruction = reasoningOnlyRetryWithToolsInstruction
+	}
+	suffix := react.Message{Role: react.RoleUser, Content: instruction}
+	base := m.trimWithReserve(messages, react.EstimateTextTokens(suffix.Content)+8)
+	return append(base, suffix)
+}
+
+// mergeReasoningRetry 以恢复重试后的响应为主体，同时保留两次真实调用的累计 Token 与费用。
+func mergeReasoningRetry(first, retried react.Completion) react.Completion {
+	retried.Usage.InputTokens += first.Usage.InputTokens
+	retried.Usage.OutputTokens += first.Usage.OutputTokens
+	retried.EstimatedCost += first.EstimatedCost
+	return retried
 }
 
 // summaryMessages 在原始上下文后追加禁止继续调用工具的收尾指令。
@@ -381,7 +467,7 @@ func (m *ChatModel) continueCompletion(ctx context.Context, messages []react.Mes
 	if err := m.continuationAllowed(partial); err != nil {
 		return partial, err
 	}
-	continued, err := m.router.Complete(ctx, m.continuationMessages(messages, partial), nil)
+	continued, err := m.router.Complete(model.WithDisableThinking(ctx), m.continuationMessages(messages, partial), nil)
 	m.recordUsage(continued)
 	if err != nil {
 		return partial, fmt.Errorf("%w: continuation failed: %w", react.ErrStepLimit, err)
@@ -398,7 +484,7 @@ func (m *ChatModel) continueStream(ctx context.Context, messages []react.Message
 		m.emitter.Emit("message.truncated", map[string]any{"step": step, "has_partial": true})
 	}
 	filter := react.NewContinuationDeltaFilter(partial.Content)
-	continued, err := m.router.CompleteStream(ctx, m.continuationMessages(messages, partial), nil, func(delta string) {
+	continued, err := m.router.CompleteStream(model.WithDisableThinking(ctx), m.continuationMessages(messages, partial), nil, func(delta string) {
 		if delta == "" {
 			return
 		}

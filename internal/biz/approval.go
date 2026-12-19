@@ -168,3 +168,60 @@ func ParseApprovalDecision(raw string) (ApprovalDecision, error) {
 func approvalRequired(riskLevel string) bool {
 	return riskLevel != "low"
 }
+
+// snapshotApprovalMode 读取 Run 快照中固化的助手工具审批模式。
+// 共享群聊、缺失字段或非法取值一律按需要审批处理，保证失败关闭。
+func snapshotApprovalMode(run Run) AgentApprovalMode {
+	if isFeishuSharedGroup(run) {
+		return AgentApprovalRequired
+	}
+	if snapshotApprovalModeValue(run.ConfigSnapshot) == string(AgentApprovalAuto) {
+		return AgentApprovalAuto
+	}
+	return AgentApprovalRequired
+}
+
+func snapshotApprovalModeValue(snapshot map[string]any) string {
+	if snapshot == nil {
+		return ""
+	}
+	if nested, ok := snapshot["published_snapshot"].(map[string]any); ok {
+		if mode := readApprovalModeFromMap(nested); mode != "" {
+			return mode
+		}
+	}
+	return readApprovalModeFromMap(snapshot)
+}
+
+func readApprovalModeFromMap(root map[string]any) string {
+	if root == nil {
+		return ""
+	}
+	if mode := approvalModeString(root["approval_mode"]); mode != "" {
+		return mode
+	}
+	if agent, ok := root["agent"].(map[string]any); ok {
+		return approvalModeString(agent["approval_mode"])
+	}
+	return ""
+}
+
+func approvalModeString(raw any) string {
+	switch value := raw.(type) {
+	case string:
+		return value
+	case AgentApprovalMode:
+		return string(value)
+	default:
+		return ""
+	}
+}
+
+// approvalRequiredForRun 结合助手的审批模式与工具风险等级判断是否必须人工审批。
+// 全自动模式（auto）下所有工具免审批自动执行；其余情况按风险等级失败关闭。
+func approvalRequiredForRun(run Run, riskLevel string) bool {
+	if snapshotApprovalMode(run) == AgentApprovalAuto {
+		return false
+	}
+	return approvalRequired(riskLevel)
+}

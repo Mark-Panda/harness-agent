@@ -63,6 +63,14 @@ func (h *feishuHTTPHandler) events(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"challenge": result.Challenge})
 		return
 	}
+	if result.EventType == feishu.EventTypeCardAction {
+		response := map[string]any{}
+		if result.Toast != nil {
+			response["toast"] = result.Toast
+		}
+		writeJSON(w, http.StatusOK, response)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "msg": "success"})
 }
 

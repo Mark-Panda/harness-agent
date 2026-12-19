@@ -78,11 +78,31 @@ func (e *FactLLMExtractor) WithLimiter(limiter model.ConcurrencyLimiter) *FactLL
 	return e
 }
 
+type factBillingUserContextKey struct{}
+
+// WithFactBillingUser 绑定事实提取预算校验与用量记账归属用户（群聊话题为发言人本人）。
+func WithFactBillingUser(ctx context.Context, userID uuid.UUID) context.Context {
+	if ctx == nil || userID == uuid.Nil {
+		return ctx
+	}
+	return context.WithValue(ctx, factBillingUserContextKey{}, userID)
+}
+
+func factBillingUser(ctx context.Context, fallback uuid.UUID) uuid.UUID {
+	if ctx != nil {
+		if userID, ok := ctx.Value(factBillingUserContextKey{}).(uuid.UUID); ok && userID != uuid.Nil {
+			return userID
+		}
+	}
+	return fallback
+}
+
 // Extract 按策略优先级调用合规模型提取事实并解析为候选；主候选失败或限流时自动回退备选候选。
 func (e *FactLLMExtractor) Extract(ctx context.Context, userID, sessionID uuid.UUID, messages []Message) ([]FactCandidate, error) {
 	if len(messages) == 0 {
 		return nil, nil
 	}
+	billingUserID := factBillingUser(ctx, userID)
 	candidates, err := resolveSessionModels(ctx, e.runs, e.providers, e.opener, userID, sessionID)
 	if err != nil {
 		if errors.Is(err, ErrSummaryModelUnavailable) || errors.Is(err, ErrSummaryPermanent) {
@@ -102,7 +122,7 @@ func (e *FactLLMExtractor) Extract(ctx context.Context, userID, sessionID uuid.U
 			lastTemporary = ErrFactProviderBusy
 			continue
 		}
-		completion, callErr := e.extractWithCandidate(ctx, userID, resolved, system, user)
+		completion, callErr := e.extractWithCandidate(ctx, billingUserID, resolved, system, user)
 		release()
 		if callErr != nil {
 			if errors.Is(callErr, ErrBudgetExceeded) {

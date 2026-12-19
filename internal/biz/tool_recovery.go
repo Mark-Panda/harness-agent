@@ -69,7 +69,7 @@ func (w *ExecutionWorker) expiredRunSettlement(ctx context.Context, run Run) (Ru
 			return RunJobSettlement{}, err
 		}
 		for _, step := range steps {
-			if step.Status == StepReconciliationRequired || (step.Status == StepRunning && !approvalRequired(step.RiskLevel)) {
+			if step.Status == StepReconciliationRequired || (step.Status == StepRunning && !approvalRequiredForRun(run, step.RiskLevel)) {
 				return unknown, nil
 			}
 		}
@@ -166,7 +166,7 @@ func (w *ExecutionWorker) recoverInterruptedReactTools(ctx context.Context, run 
 			continue
 		}
 		// An approval-gated tool cannot execute from its running step. Approval status is checked separately.
-		if step.Status != StepRunning || approvalRequired(step.RiskLevel) {
+		if step.Status != StepRunning || approvalRequiredForRun(run, step.RiskLevel) {
 			continue
 		}
 		uncertain = ErrToolResultPersistence

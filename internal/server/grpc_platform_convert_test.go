@@ -287,13 +287,14 @@ func TestToProtoAgent(t *testing.T) {
 	skillID, mcpID := uuid.New(), uuid.New()
 	agent := biz.Agent{
 		ID: uuid.New(), UserID: uuid.New(), Name: "assistant", Description: "desc", Mode: biz.AgentMode("react"),
+		ApprovalMode:  biz.AgentApprovalAuto,
 		ModelPolicyID: &policyID, ModelPolicyVersion: &policyVersion, Version: 4,
 		ConfigSnapshot: map[string]any{"model": "gpt-x"}, SkillIDs: []uuid.UUID{skillID}, MCPIDs: []uuid.UUID{mcpID},
 		BuiltinTools: []string{"shell_exec"}, Status: biz.AgentStatus("published"),
 	}
 	got := toProtoAgent(agent)
 	if got.GetId() != agent.ID.String() || got.GetUserId() != agent.UserID.String() || got.GetName() != "assistant" ||
-		got.GetDescription() != "desc" || got.GetMode() != "react" || got.GetVersion() != 4 ||
+		got.GetDescription() != "desc" || got.GetMode() != "react" || got.GetApprovalMode() != "auto" || got.GetVersion() != 4 ||
 		got.GetStatus() != "published" || got.GetConfigSnapshot().AsMap()["model"] != "gpt-x" {
 		t.Fatalf("agent proto = %v", got)
 	}
@@ -307,10 +308,10 @@ func TestToProtoAgent(t *testing.T) {
 	if len(got.GetBuiltinTools()) != 1 || got.GetBuiltinTools()[0] != "shell_exec" {
 		t.Fatalf("builtin tools = %v", got.GetBuiltinTools())
 	}
-	// 草稿 Agent：策略引用缺省时指针字段必须为 nil，快照降级为空对象。
+	// 草稿 Agent：策略引用缺省时指针字段必须为 nil，快照降级为空对象，审批模式默认需要审批。
 	draft := toProtoAgent(biz.Agent{})
 	if draft.GetModelPolicyId() != "" || draft.ModelPolicyId != nil || draft.ModelPolicyVersion != nil ||
-		draft.GetConfigSnapshot() == nil {
+		draft.GetConfigSnapshot() == nil || draft.GetApprovalMode() != string(biz.AgentApprovalRequired) {
 		t.Fatalf("draft agent proto = %v", draft)
 	}
 }
@@ -429,7 +430,8 @@ func TestGRPCAgentUpdateConvertsOptOutsAndUpdatedAt(t *testing.T) {
 	loadedAt := time.Now().UTC().Truncate(time.Microsecond)
 	current := biz.Agent{
 		ID: agentID, UserID: userID, Name: "assistant", Mode: biz.AgentModeReact,
-		Version: 1, Status: biz.AgentDraft, UpdatedAt: loadedAt,
+		ApprovalMode: biz.AgentApprovalAuto,
+		Version:      1, Status: biz.AgentDraft, UpdatedAt: loadedAt,
 		BuiltinTools: []string{"fs_read_file"},
 	}
 	// 转换层为保留未显式替换的内置工具会先读取一次，领域层乐观并发校验再读一次。
@@ -445,6 +447,9 @@ func TestGRPCAgentUpdateConvertsOptOutsAndUpdatedAt(t *testing.T) {
 			}
 			if !reflect.DeepEqual(agent.BuiltinTools, []string{"fs_read_file"}) {
 				t.Fatalf("builtin tools = %#v, want preserved [fs_read_file]", agent.BuiltinTools)
+			}
+			if agent.ApprovalMode != biz.AgentApprovalAuto {
+				t.Fatalf("approval mode = %q, want preserved auto", agent.ApprovalMode)
 			}
 			return agent, nil
 		})

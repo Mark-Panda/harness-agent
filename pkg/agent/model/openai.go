@@ -13,9 +13,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // 模型调用错误分类，供上层决定重试或故障切换。
@@ -169,9 +172,11 @@ type ChatResponse struct {
 
 // Client 调用 OpenAI-compatible Chat Completions 接口。
 type Client struct {
-	baseURL string
-	apiKey  string
-	http    *http.Client
+	baseURL    string
+	apiKey     string
+	timeout    time.Duration
+	http       *http.Client
+	streamHTTP *http.Client
 }
 
 // defaultModelTransport 在多个短生命周期 Client 间复用连接池，避免每次请求 Clone Transport 导致空闲连接与协程滞留。
@@ -191,15 +196,23 @@ func NewClient(baseURL, apiKey string, timeout time.Duration) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
+		timeout: timeout,
 		http: &http.Client{
-			Timeout:   timeout,
-			Transport: defaultModelTransport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       timeout,
+			Transport:     defaultModelTransport,
+			CheckRedirect: noRedirect,
+		},
+		// 流式请求不设整体 Client.Timeout，改用响应头超时 + 逐帧空闲超时，
+		// 避免长思考/长输出模型在持续吐 token 时被总时长硬截断。
+		streamHTTP: &http.Client{
+			Transport:     defaultModelTransport,
+			CheckRedirect: noRedirect,
 		},
 	}, nil
 }
@@ -330,6 +343,32 @@ func (c *Client) ChatStream(ctx context.Context, request ChatRequest, onDelta fu
 	return c.doChat(ctx, request, onDelta)
 }
 
+type disableThinkingContextKey struct{}
+
+// WithDisableThinking 返回在本次模型请求中强制关闭思考模式的上下文。
+// 用于 ReAct 或文本补全遇到仅返回思考过程（ErrReasoningOnly）时的自动恢复重试。
+func WithDisableThinking(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, disableThinkingContextKey{}, true)
+}
+
+func withoutForcedDisableThinking(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, disableThinkingContextKey{}, false)
+}
+
+func disableThinkingForced(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	forced, _ := ctx.Value(disableThinkingContextKey{}).(bool)
+	return forced
+}
+
 // doChat 是流式与非流式调用的共享实现；onDelta 非空时启用 SSE。
 func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(string)) (ChatResponse, error) {
 	if len(request.Tools) > 0 && !request.Model.Tools {
@@ -356,8 +395,9 @@ func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(s
 		"temperature": request.Temperature,
 	}
 	// 思考模型携带 tools 时必须回传历史 reasoning_content；本系统不持久化推理内容，
-	// 因此对声明了该能力的模型显式关闭思考模式，避免工具循环第二次调用被供应商拒绝。
-	if request.Model.DisableThinking {
+	// 因此对声明了该能力的模型或恢复重试上下文显式关闭思考模式，避免工具循环被拒绝或输出配额被思考链耗尽。
+	forcedDisableThinking := !request.Model.DisableThinking && disableThinkingForced(ctx)
+	if request.Model.DisableThinking || forcedDisableThinking {
 		body["thinking"] = map[string]any{"type": "disabled"}
 	}
 	if len(request.Tools) > 0 {
@@ -383,8 +423,27 @@ func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(s
 	if err != nil {
 		return ChatResponse{}, fmt.Errorf("%w: encode request: %v", ErrPermanent, err)
 	}
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(encoded))
+	reqCtx := ctx
+	var reqCancel context.CancelFunc
+	var headerTimedOut atomic.Bool
+	var headerTimer *time.Timer
+	httpClient := c.http
+	if onDelta != nil && c.streamHTTP != nil {
+		reqCtx, reqCancel = context.WithCancel(ctx)
+		defer reqCancel()
+		httpClient = c.streamHTTP
+		if c.timeout > 0 {
+			headerTimer = time.AfterFunc(c.timeout, func() {
+				headerTimedOut.Store(true)
+				reqCancel()
+			})
+		}
+	}
+	httpRequest, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(encoded))
 	if err != nil {
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
 		return ChatResponse{}, fmt.Errorf("%w: build request: %v", ErrPermanent, err)
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -392,24 +451,40 @@ func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(s
 	if onDelta != nil {
 		httpRequest.Header.Set("Accept", "text/event-stream")
 	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
 
-	response, err := c.http.Do(httpRequest)
+	response, err := httpClient.Do(httpRequest)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
 	if err != nil {
 		// 用户取消与 Run Deadline 属于控制流错误，必须原样上抛，不能误判为可重试故障。
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ChatResponse{}, ctxErr
 		}
+		if headerTimedOut.Load() {
+			return ChatResponse{}, fmt.Errorf("%w: stream response header timeout", ErrRetryable)
+		}
 		return ChatResponse{}, fmt.Errorf("%w: transport error: %w", ErrRetryable, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return ChatResponse{}, c.statusError(response)
+		statusErr := c.statusError(response)
+		// 仅在由上下文动态注入 thinking=disabled 且上游返回非超窗 400/422 时兼容回退：
+		// 部分网关不识别 thinking 字段，去掉该字段重发一次仍可保留提示词级恢复重试。
+		if forcedDisableThinking &&
+			(response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnprocessableEntity) &&
+			!errors.Is(statusErr, ErrContextExceeded) {
+			_ = response.Body.Close()
+			return c.doChat(withoutForcedDisableThinking(ctx), request, onDelta)
+		}
+		return ChatResponse{}, statusErr
 	}
 	if onDelta != nil {
 		// 供应商可能忽略 stream 参数并直接返回 JSON；此时回退为非流式解析，
 		// 仍把完整文本作为一次增量回调，避免静默丢失回答。
 		if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
-			return c.decodeStream(response, onDelta, inputTokens)
+			return c.decodeStream(ctx, response, onDelta, inputTokens)
 		}
 		result, err := c.decodeResponse(response, request)
 		if err == nil && result.Content != "" {
@@ -638,9 +713,18 @@ type streamToolCall struct {
 }
 
 // decodeStream 解析 OpenAI SSE 流，累计文本、工具调用与用量。
-// 读取中断时返回已收到的部分结果与错误，调用方据此避免把半截回答当作成功。
-func (c *Client) decodeStream(response *http.Response, onDelta func(string), fallbackInputTokens int64) (ChatResponse, error) {
+// 读取中断或单帧空闲超时时返回已收到的部分结果与错误，调用方据此避免把半截回答当作成功。
+func (c *Client) decodeStream(ctx context.Context, response *http.Response, onDelta func(string), fallbackInputTokens int64) (ChatResponse, error) {
 	const maxEventBytes = 1 << 20
+	var idleTimedOut atomic.Bool
+	var idleTimer *time.Timer
+	if c.timeout > 0 {
+		idleTimer = time.AfterFunc(c.timeout, func() {
+			idleTimedOut.Store(true)
+			_ = response.Body.Close()
+		})
+		defer idleTimer.Stop()
+	}
 	scanner := bufio.NewScanner(response.Body)
 	scanner.Buffer(make([]byte, 64<<10), maxEventBytes)
 	var event bytes.Buffer
@@ -653,6 +737,9 @@ func (c *Client) decodeStream(response *http.Response, onDelta func(string), fal
 	done := false
 	errorEvent := false
 	for scanner.Scan() {
+		if idleTimer != nil {
+			idleTimer.Reset(c.timeout)
+		}
 		line := scanner.Bytes()
 		if len(line) != 0 {
 			field, data, _ := bytes.Cut(line, []byte(":"))
@@ -758,7 +845,15 @@ func (c *Client) decodeStream(response *http.Response, onDelta func(string), fal
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		readErr = fmt.Errorf("%w: stream read failed: %v", ErrRetryable, err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			readErr = ctxErr
+		} else if idleTimedOut.Load() {
+			readErr = fmt.Errorf("%w: stream idle timeout", ErrRetryable)
+		} else {
+			readErr = fmt.Errorf("%w: stream read failed: %v", ErrRetryable, err)
+		}
+	} else if idleTimedOut.Load() && ctx.Err() == nil {
+		readErr = fmt.Errorf("%w: stream idle timeout", ErrRetryable)
 	} else if readErr == nil && errorEvent {
 		readErr = providerBodyError(response, nil)
 	}
@@ -785,9 +880,13 @@ func (c *Client) decodeStream(response *http.Response, onDelta func(string), fal
 	}
 	if readErr == nil {
 		switch strings.ToLower(result.FinishReason) {
-		case "length", "content_filter":
+		case "length":
 			if len(result.ToolCalls) > 0 {
 				readErr = fmt.Errorf("%w: stream truncated tool calls (%s)", ErrRetryable, result.FinishReason)
+			}
+		case "content_filter":
+			if len(result.ToolCalls) > 0 {
+				readErr = fmt.Errorf("%w: stream filtered tool calls (%s)", react.ErrContentFiltered, result.FinishReason)
 			}
 		case "stop", "tool_calls", "function_call":
 			// 兼容发送明确结束原因后直接关闭流的供应商。

@@ -18,6 +18,7 @@ import (
 	"github.com/Mark-Panda/harness-agent/internal/platform/auth"
 	"github.com/Mark-Panda/harness-agent/internal/platform/config"
 	platformcrypto "github.com/Mark-Panda/harness-agent/internal/platform/crypto"
+	"github.com/Mark-Panda/harness-agent/internal/platform/observability"
 	"github.com/Mark-Panda/harness-agent/internal/platform/ratelimit"
 	"github.com/Mark-Panda/harness-agent/internal/server"
 	"github.com/Mark-Panda/harness-agent/internal/server/static"
@@ -246,7 +247,38 @@ func run() error {
 		return fmt.Errorf("configure logging: %w", err)
 	}
 	slog.SetDefault(logger)
-	if cfg.Agent.Tools.Shell.Enabled && cfg.Agent.Tools.Shell.AllowLocalExecution {
+	// 初始化 OpenTelemetry SDK TracerProvider 与可选 OTLP HTTP Exporter，确保全链路 Span 真实可用而非 No-Op。
+	tracingEndpoint := strings.TrimSpace(cfg.Observability.Tracing.OTLPEndpoint)
+	if tracingEndpoint == "" {
+		tracingEndpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	}
+	tracingService := strings.TrimSpace(cfg.Observability.Tracing.ServiceName)
+	if tracingService == "" {
+		tracingService = strings.TrimSpace(os.Getenv("OTEL_SERVICE_NAME"))
+	}
+	tracingInsecure := cfg.Observability.Tracing.Insecure
+	if !tracingInsecure && cfg.Environment != "production" && strings.EqualFold(strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_INSECURE")), "true") {
+		tracingInsecure = true
+	}
+	shutdownTracing, err := observability.InitTracing(context.Background(), observability.TracingOptions{
+		ServiceName:  tracingService,
+		Environment:  cfg.Environment,
+		OTLPEndpoint: tracingEndpoint,
+		Insecure:     tracingInsecure,
+		SampleRatio:  cfg.Observability.Tracing.SampleRatio,
+	})
+	if err != nil {
+		return fmt.Errorf("configure tracing: %w", err)
+	}
+	defer func() {
+		traceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(traceCtx); err != nil {
+			logger.Warn("shutdown tracing failed", "error", err)
+		}
+	}()
+	sandboxActive := cfg.Agent.Sandbox.RequireForHighRisk && strings.TrimSpace(cfg.Agent.Sandbox.Endpoint) != ""
+	if cfg.Agent.Tools.Shell.Enabled && cfg.Agent.Tools.Shell.AllowLocalExecution && !sandboxActive {
 		logger.Warn("unsafe local shell execution is enabled; commands share the service user and can read process secrets")
 	}
 	previousCredentialKeys := make([]platformcrypto.Key, 0, len(cfg.Credentials.PreviousKeys))
@@ -503,6 +535,20 @@ func run() error {
 		}
 		sessionOptions = append(sessionOptions, biz.WithFactTrigger(factIndexer))
 	}
+	// Sandbox Runner 仅在高风险工具强制执行或显式配置端点时创建；未配置时高层策略会失败关闭。
+	// 支持 provider=http（兼容原自定义 Runner）与 provider=opensandbox（原生 OpenSandbox Go SDK）。
+	sandboxRunner, sandboxLifecycle, err := buildSandboxRunner(cfg, redisClient)
+	if err != nil {
+		return err
+	}
+	if sandboxLifecycle != nil {
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = sandboxLifecycle.Close(closeCtx)
+		}()
+		sessionOptions = append(sessionOptions, biz.WithSessionSandboxReleaser(sandboxLifecycle))
+	}
 	// 飞书启用时阻止群聊话题被改为私有记忆，避免个人画像与长期记忆注入共享上下文。
 	if cfg.Feishu.Enabled {
 		sessionOptions = append(sessionOptions, biz.WithSharedSessionDetector(data.NewFeishuConversationRepository(appDB)))
@@ -527,6 +573,7 @@ func run() error {
 	runRepository := data.NewRunRepository(appDB, data.WithRunEventNotifier(runEventBus))
 	// MCP 客户端与工具清单缓存：跨 Run 复用连接与发现结果，避免每次执行重复握手。
 	mcpClientCache := mcp.NewClientCache(0)
+	mcpService.WithCacheInvalidator(mcpClientCache.InvalidateAll)
 	stepRepository := data.NewExecutionStepRepository(appDB)
 	approvalRepository := data.NewToolApprovalRepository(appDB)
 	budgetRepository := data.NewBudgetRepository(appDB)
@@ -581,6 +628,7 @@ func run() error {
 	userSkillService.WithSynthesisRuns(userSkillRepository)
 	userSkillService.WithSynthesisTrigger(jobRepository)
 	userSkillService.WithBundles(skillBundleRepository)
+	userSkillService.WithQuotas(cfg.Quotas.MaxUserSkillsPerUser, cfg.Quotas.MaxUserSkillBytesPerUser)
 	platformService.UserSkills = userSkillService
 	platformService.WithFeishuBots(feishuBotService, feishuBotBindingService)
 	// 路由健康聚合仅管理员可读，供 Web 展示熔断状态。
@@ -755,11 +803,12 @@ func run() error {
 			return err
 		}
 		feishuReplyWorker, err = biz.NewFeishuReplyWorker(biz.FeishuReplyWorkerDependencies{
-			Outbound: data.NewFeishuOutboundRepository(appDB),
-			Runs:     runRepository,
-			Sender:   defaultFeishuSender,
-			Senders:  feishuSenderResolver,
-			Logger:   slog.Default(),
+			Outbound:  data.NewFeishuOutboundRepository(appDB),
+			Runs:      runRepository,
+			Sender:    defaultFeishuSender,
+			Senders:   feishuSenderResolver,
+			Approvals: approvalRepository,
+			Logger:    slog.Default(),
 		}, biz.FeishuReplyWorkerConfig{
 			DefaultAppID: defaultAppID,
 			WorkerID:     workerID, Concurrency: cfg.Feishu.Reply.Concurrency,
@@ -833,7 +882,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	grpcServer, err := server.NewGRPCServer(cfg.Server.GRPC.Address, authService, platformService)
+	grpcOpts := []server.GRPCServerOption{server.WithGRPCRateLimits(apiLimits)}
+	if cfg.Server.HTTP.TLS.Enabled {
+		grpcOpts = append(grpcOpts, server.WithGRPCTLS(cfg.Server.HTTP.TLS))
+	}
+	grpcServer, err := server.NewGRPCServer(cfg.Server.GRPC.Address, authService, platformService, grpcOpts...)
 	if err != nil {
 		return err
 	}
@@ -857,19 +910,6 @@ func run() error {
 		defer workers.Done()
 		dispatcher.Run(workerContext, time.Second)
 	}()
-	// Sandbox Runner 仅在高风险工具强制执行或显式配置端点时创建；未配置时高层策略会失败关闭。
-	var sandboxRunner sandbox.Runner
-	if strings.TrimSpace(cfg.Agent.Sandbox.Endpoint) != "" {
-		client, err := sandbox.NewClient(sandbox.Config{
-			Endpoint: cfg.Agent.Sandbox.Endpoint, Token: cfg.Agent.Sandbox.Token,
-			AllowInsecure: cfg.Agent.Sandbox.AllowInsecure, Timeout: cfg.Agent.Sandbox.Timeout.Duration,
-			MaxResponseBytes: cfg.Agent.Sandbox.MaxResponseBytes,
-		})
-		if err != nil {
-			return fmt.Errorf("configure sandbox: %w", err)
-		}
-		sandboxRunner = client
-	}
 	if cfg.Agent.Worker.Enabled {
 		globalLimiter, err := data.NewRedisConcurrencyLimiter(redisClient, cfg.Agent.Worker.GlobalConcurrency, cfg.Agent.Worker.ConcurrencyLease.Duration, 100*time.Millisecond)
 		if err != nil {
@@ -890,7 +930,7 @@ func run() error {
 			Attachments:   attachmentRepository,
 			SkillBundles:  skillBundleRepository,
 			GlobalLimiter: globalLimiter, UserLimiter: userLimiter,
-			Health: routeHealth, Sandbox: sandboxRunner,
+			Health: routeHealth, LoopGuard: data.NewRedisLoopGuardFactory(redisClient, 24*time.Hour), Sandbox: sandboxRunner,
 		}
 		// 仅在非 nil 时赋给接口字段，避免 Go typed-nil 接口导致关闭某记忆模块后出现空指针 Panic。
 		if summaryPlanner != nil {
@@ -1150,10 +1190,15 @@ func run() error {
 	}
 	if cfg.Agent.Worker.Enabled {
 		// 删除 Worker 与执行 Worker 同进程运行，清理任务使用独立租约与重试预算。
-		deletionExecutor := data.NewDeletionExecutor(appDB, hotMessages)
-		deletionWorker, err := biz.NewDeletionWorker(biz.DeletionWorkerDependencies{
+		deletionExecutor := data.NewDeletionExecutor(appDB, hotMessages).
+			WithLoopGuard(data.NewRedisLoopGuardFactory(redisClient, 24*time.Hour))
+		deletionDeps := biz.DeletionWorkerDependencies{
 			Requests: deletionRepository, Executor: deletionExecutor, Logger: slog.Default(),
-		}, biz.DeletionWorkerConfig{
+		}
+		if sandboxLifecycle != nil {
+			deletionDeps.Sandbox = sandboxLifecycle
+		}
+		deletionWorker, err := biz.NewDeletionWorker(deletionDeps, biz.DeletionWorkerConfig{
 			WorkerID: workerID, Concurrency: 1, PollInterval: time.Second,
 			Lease: 5 * time.Minute, Heartbeat: 30 * time.Second,
 		})
@@ -1226,5 +1271,67 @@ func closeDB(db interface{ DB() (*sql.DB, error) }) {
 	sqlDB, err := db.DB()
 	if err == nil {
 		_ = sqlDB.Close()
+	}
+}
+
+// buildSandboxRunner 按配置的 provider 构造 Sandbox Runner；未配置端点时返回 nil（由上层失败关闭）。
+func buildSandboxRunner(cfg *config.Config, redisClient redis.UniversalClient) (sandbox.Runner, sandbox.LifecycleRunner, error) {
+	if strings.TrimSpace(cfg.Agent.Sandbox.Endpoint) == "" {
+		return nil, nil, nil
+	}
+	switch cfg.Agent.Sandbox.NormalizedProvider() {
+	case config.SandboxProviderOpenSandbox:
+		osb := cfg.Agent.Sandbox.OpenSandbox
+		var mcpProxy sandbox.Runner
+		if strings.TrimSpace(osb.MCPProxyEndpoint) != "" {
+			proxyClient, err := sandbox.NewClient(sandbox.Config{
+				Endpoint: osb.MCPProxyEndpoint, Token: osb.MCPProxyToken,
+				AllowInsecure: cfg.Agent.Sandbox.AllowInsecure, Timeout: cfg.Agent.Sandbox.Timeout.Duration,
+				MaxResponseBytes: cfg.Agent.Sandbox.MaxResponseBytes,
+			})
+			if err != nil {
+				return nil, nil, fmt.Errorf("configure opensandbox mcp proxy: %w", err)
+			}
+			mcpProxy = proxyClient
+		}
+		osbRunner, err := sandbox.NewOpenSandboxRunner(sandbox.OpenSandboxConfig{
+			Endpoint:             cfg.Agent.Sandbox.Endpoint,
+			APIKey:               cfg.Agent.Sandbox.Token,
+			AllowInsecure:        cfg.Agent.Sandbox.AllowInsecure,
+			Image:                osb.Image,
+			WorkspaceDir:         osb.WorkspaceDir,
+			TTL:                  osb.TTL.Duration,
+			ReadyTimeout:         osb.ReadyTimeout.Duration,
+			Timeout:              cfg.Agent.Sandbox.Timeout.Duration,
+			MaxResponseBytes:     cfg.Agent.Sandbox.MaxResponseBytes,
+			MaxOutputBytes:       cfg.Agent.Tools.Shell.MaxOutputBytes,
+			MaxReadBytes:         cfg.Agent.Tools.Files.MaxReadBytes,
+			MaxWriteBytes:        cfg.Agent.Tools.Files.MaxWriteBytes,
+			MaxResults:           cfg.Agent.Tools.Files.MaxResults,
+			CPULimit:             osb.CPULimit,
+			MemoryLimit:          osb.MemoryLimit,
+			UseServerProxy:       osb.UseServerProxy,
+			EndpointHostRewrite:  osb.EndpointHostRewrite,
+			DefaultNetworkAction: osb.DefaultNetworkAction,
+			EgressAllow:          []string(osb.EgressAllow),
+			EgressDeny:           []string(osb.EgressDeny),
+			MCPProxy:             mcpProxy,
+			Redis:                redisClient,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure opensandbox: %w", err)
+		}
+		return osbRunner, osbRunner, nil
+	default:
+		client, err := sandbox.NewClient(sandbox.Config{
+			Endpoint: cfg.Agent.Sandbox.Endpoint, Token: cfg.Agent.Sandbox.Token,
+			AllowInsecure: cfg.Agent.Sandbox.AllowInsecure, Timeout: cfg.Agent.Sandbox.Timeout.Duration,
+			MaxResponseBytes: cfg.Agent.Sandbox.MaxResponseBytes,
+			SkillScripts:     cfg.Agent.Sandbox.SkillScripts,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure sandbox: %w", err)
+		}
+		return client, client, nil
 	}
 }

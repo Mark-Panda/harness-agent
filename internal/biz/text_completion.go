@@ -32,7 +32,7 @@ func completeText(ctx context.Context, messages []react.Message, complete textCo
 		contextMessages = append(append([]react.Message{}, messages...), react.Message{
 			Role: react.RoleUser, Content: reasoningOnlyRetryInstruction,
 		})
-		retried, retryErr := complete(ctx, contextMessages)
+		retried, retryErr := complete(model.WithDisableThinking(ctx), contextMessages)
 		// 第二次真实请求的用量同样要返回给上层计量。
 		completion.Usage.InputTokens += retried.Usage.InputTokens
 		completion.Usage.OutputTokens += retried.Usage.OutputTokens

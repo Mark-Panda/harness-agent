@@ -259,6 +259,102 @@ func TestValidate(t *testing.T) {
 		{name: "sandbox http with insecure allowed", mutate: func(c *Config) {
 			c.Agent.Sandbox = SandboxConfig{RequireForHighRisk: true, Endpoint: "http://sandbox.internal", Token: "tok", Timeout: dur(10 * time.Second), MaxResponseBytes: 1024, AllowInsecure: true}
 		}},
+		{name: "sandbox unsupported provider", mutate: func(c *Config) {
+			c.Agent.Sandbox.Provider = "unknown"
+		}, wantErr: "unsupported agent.sandbox.provider"},
+		{name: "sandbox opensandbox dev without token allowed when insecure", mutate: func(c *Config) {
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "http://opensandbox:8080", AllowInsecure: true,
+				Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+				OpenSandbox: OpenSandboxConfig{TTL: dur(15 * time.Minute), DefaultNetworkAction: "deny"},
+			}
+		}},
+		{name: "sandbox opensandbox non-dev requires token", mutate: func(c *Config) {
+			c.Environment = "staging"
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "https://opensandbox.internal", Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+			}
+		}, wantErr: "endpoint and token are required"},
+		{name: "sandbox opensandbox invalid ttl", mutate: func(c *Config) {
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "https://opensandbox.internal", Token: "tok",
+				Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+				OpenSandbox: OpenSandboxConfig{TTL: dur(10 * time.Second)},
+			}
+		}, wantErr: "opensandbox.ttl must be within"},
+		{name: "sandbox opensandbox invalid network action", mutate: func(c *Config) {
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "https://opensandbox.internal", Token: "tok",
+				Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+				OpenSandbox: OpenSandboxConfig{DefaultNetworkAction: "drop"},
+			}
+		}, wantErr: "default_network_action must be deny, allow or empty"},
+		{name: "sandbox opensandbox mcp proxy requires token", mutate: func(c *Config) {
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "https://opensandbox.internal", Token: "tok",
+				Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+				OpenSandbox: OpenSandboxConfig{MCPProxyEndpoint: "https://mcp-proxy.internal"},
+			}
+		}, wantErr: "mcp_proxy_token is required"},
+		{name: "sandbox configured without require_for_high_risk still validated", mutate: func(c *Config) {
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderHTTP, RequireForHighRisk: false,
+				Endpoint: "http://sandbox.internal", Token: "tok",
+				Timeout: dur(10 * time.Second), MaxResponseBytes: 1024,
+			}
+		}, wantErr: "must use https unless allow_insecure is enabled"},
+		{name: "production opensandbox requires deny network default when empty", mutate: func(c *Config) {
+			c.Environment = "production"
+			c.Data.Postgres.DSN = "postgres://db/harness"
+			c.Data.Postgres.AuthDSN = "postgres://db/harness_auth"
+			c.Data.Redis.Address = "redis:6379"
+			c.Data.Redis.Password = "secret"
+			c.Server.CookieSecure = true
+			c.Audit.SynchronousCriticalWrites = true
+			c.Audit.HashChainEnabled = true
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "https://opensandbox.internal", Token: "tok",
+				Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+			}
+		}, wantErr: "default_network_action must be deny in production"},
+		{name: "production opensandbox rejects allow network default", mutate: func(c *Config) {
+			c.Environment = "production"
+			c.Data.Postgres.DSN = "postgres://db/harness"
+			c.Data.Postgres.AuthDSN = "postgres://db/harness_auth"
+			c.Data.Redis.Address = "redis:6379"
+			c.Data.Redis.Password = "secret"
+			c.Server.CookieSecure = true
+			c.Audit.SynchronousCriticalWrites = true
+			c.Audit.HashChainEnabled = true
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "https://opensandbox.internal", Token: "tok",
+				Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+				OpenSandbox: OpenSandboxConfig{DefaultNetworkAction: "allow"},
+			}
+		}, wantErr: "default_network_action must be deny in production"},
+		{name: "production opensandbox allows deny network default", mutate: func(c *Config) {
+			c.Environment = "production"
+			c.Data.Postgres.DSN = "postgres://db/harness"
+			c.Data.Postgres.AuthDSN = "postgres://db/harness_auth"
+			c.Data.Redis.Address = "redis:6379"
+			c.Data.Redis.Password = "secret"
+			c.Server.CookieSecure = true
+			c.Audit.SynchronousCriticalWrites = true
+			c.Audit.HashChainEnabled = true
+			c.Agent.Sandbox = SandboxConfig{
+				Provider: SandboxProviderOpenSandbox, RequireForHighRisk: true,
+				Endpoint: "https://opensandbox.internal", Token: "tok",
+				Timeout: dur(30 * time.Second), MaxResponseBytes: 1024,
+				OpenSandbox: OpenSandboxConfig{DefaultNetworkAction: "deny", EgressAllow: StringList{"api.example.com"}},
+			}
+		}},
 		// 内置工具
 		{name: "builtin shell local in development", mutate: func(c *Config) {
 			c.Agent.Tools.Shell = BuiltinShellConfig{Enabled: true, AllowLocalExecution: true, AllowUnsafeLocalExecution: true, Timeout: dur(30 * time.Second), MaxOutputBytes: 65536}

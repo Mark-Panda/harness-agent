@@ -598,10 +598,17 @@ func (t *httpRequestTool) Invoke(ctx context.Context, arguments json.RawMessage)
 	}
 	client := &http.Client{
 		Timeout: timeout, Transport: builtinHTTPTransport(),
-		// 限制重定向次数；超过后返回最后一次响应，由模型自行决定下一步。
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+		// 限制重定向次数；跨主机重定向时剥离敏感认证头，防止自定义 API Key / Authorization 泄露给跳转目标。
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= t.config.MaxRedirects {
 				return http.ErrUseLastResponse
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("X-API-Key")
+				req.Header.Del("X-Auth-Token")
 			}
 			return nil
 		},
@@ -698,16 +705,18 @@ func builtinDialContext(ctx context.Context, network, address string) (net.Conn,
 	return nil, lastErr
 }
 
-// blockedBuiltinAddress 判断地址是否属于云元数据、链路本地、组播或未指定地址。
+// blockedBuiltinAddress 判断地址是否属于云元数据、链路本地、CGNAT、基准网段、组播或未指定地址。
 func blockedBuiltinAddress(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
 		return true
 	}
-	if ip.Equal(net.ParseIP("100.100.100.200")) {
-		return true
+	for _, network := range extraBlockedSSRFNets {
+		if network.Contains(ip) {
+			return true
+		}
 	}
-	return ip.Equal(net.IPv4bcast)
+	return false
 }
