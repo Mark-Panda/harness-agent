@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -57,19 +58,41 @@ local newest = redis.call('HGET', KEYS[2], 'newest') or ''
 return {version, newest, unpack(payloads)}
 `)
 
-// invalidateHotMessageScript 只清理仍为本次读取版本的残窗，避免误删读取后并发写入的新窗口或高水位。
+// invalidateHotMessageScript 只清理仍为本次读取版本的残窗，清空可能指向已软删消息的 newest 并刷新元数据 TTL，
+// 同时推进 version 拒绝并发旧快照写回。
 var invalidateHotMessageScript = redis.NewScript(`
 local version = redis.call('HGET', KEYS[2], 'version') or ''
 local newest = redis.call('HGET', KEYS[2], 'newest') or ''
 if version ~= ARGV[1] or newest ~= ARGV[2] then
   return 0
 end
-redis.call('DEL', KEYS[1], KEYS[2])
+redis.call('DEL', KEYS[1])
+local numVersion = tonumber(version) or 0
+redis.call('HDEL', KEYS[2], 'newest', 'newest_order')
+redis.call('HSET', KEYS[2], 'version', numVersion + 1)
+local ttl = tonumber(ARGV[3]) or 0
+if ttl > 0 then
+  redis.call('EXPIRE', KEYS[2], ttl)
+end
 return 1
 `)
 
-// saveHotMessageScript 只在 PG 快照覆盖当前缓存高水位时替换列表。
-// 高水位由 Append 推进；未命中期间只写元数据，因此旧快照也不能抹掉并发新消息。
+// explicitInvalidateHotMessageScript 删除热消息列表、清除可能失效的 newest（避免软删导致 24h 缓存穿透），
+// 同时推进 :metadata 版本栅栏，确保并发中的旧 PG 快照（持有旧 version）被 saveHotMessageScript 拒绝。
+var explicitInvalidateHotMessageScript = redis.NewScript(`
+local key = KEYS[1]
+local metadata = KEYS[2]
+local ttl = tonumber(ARGV[1])
+redis.call('DEL', key)
+local version = tonumber(redis.call('HGET', metadata, 'version')) or 0
+redis.call('HDEL', metadata, 'newest', 'newest_order')
+redis.call('HSET', metadata, 'version', version + 1)
+redis.call('EXPIRE', metadata, ttl)
+return 1
+`)
+
+// saveHotMessageScript 使用 version CAS（当 expectedVersion >= 0）与高水位覆盖校验重建热消息窗口。
+// 任何并发 Append 或 Invalidate 都会递增 version，从而可靠阻止旧 PG 快照覆盖新消息或复活已删除会话。
 var saveHotMessageScript = redis.NewScript(`
 local key = KEYS[1]
 local metadata = KEYS[2]
@@ -77,11 +100,19 @@ local max = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local count = tonumber(ARGV[3])
 local newestOrder = ARGV[4] or ''
+local expectedVersion = tonumber(ARGV[5]) or -1
 local currentNewest = redis.call('HGET', metadata, 'newest')
 local currentVersion = tonumber(redis.call('HGET', metadata, 'version')) or 0
+if expectedVersion >= 0 and currentVersion ~= expectedVersion then
+  return 0
+end
 if count == 0 then
   redis.call('DEL', key)
-  if not currentNewest or currentNewest == '' then
+  if expectedVersion >= 0 then
+    redis.call('HDEL', metadata, 'newest', 'newest_order')
+    redis.call('HSET', metadata, 'version', currentVersion + 1)
+    redis.call('EXPIRE', metadata, ttl)
+  elseif not currentNewest or currentNewest == '' then
     redis.call('DEL', metadata)
   end
   return 1
@@ -89,7 +120,7 @@ end
 if currentNewest and currentNewest ~= '' then
   local covered = false
   for index = 1, count do
-    if ARGV[4 + index] == currentNewest then
+    if ARGV[5 + index] == currentNewest then
       covered = true
       break
     end
@@ -100,7 +131,7 @@ if currentNewest and currentNewest ~= '' then
 elseif redis.call('EXISTS', key) == 1 then
   return -1
 end
-local payloadStart = 5 + count
+local payloadStart = 6 + count
 redis.call('DEL', key)
 redis.call('RPUSH', key, unpack(ARGV, payloadStart, payloadStart + count - 1))
 redis.call('LTRIM', key, -max, -1)
@@ -108,7 +139,7 @@ redis.call('EXPIRE', key, ttl)
 if currentVersion < 0 then
   currentVersion = 0
 end
-redis.call('HSET', metadata, 'version', currentVersion + 1, 'newest', ARGV[4 + count], 'newest_order', newestOrder)
+redis.call('HSET', metadata, 'version', currentVersion + 1, 'newest', ARGV[5 + count], 'newest_order', newestOrder)
 redis.call('EXPIRE', metadata, ttl)
 return 1
 `)
@@ -206,7 +237,7 @@ func (r *HotMessageRepository) Load(ctx context.Context, userID, sessionID uuid.
 	invalidateLoaded := func() {
 		_ = invalidateHotMessageScript.Run(ctx, r.client,
 			[]string{hotMessageKey(userID, sessionID), hotMessageMetadataKey(userID, sessionID)},
-			loadedVersion, loadedNewest).Err()
+			loadedVersion, loadedNewest, hotMessageTTLSeconds(r.ttl)).Err()
 	}
 	invalidWindow := func() ([]biz.Message, bool, error) {
 		invalidateLoaded()
@@ -235,8 +266,16 @@ func (r *HotMessageRepository) Load(ctx context.Context, userID, sessionID uuid.
 			CreatedAt: record.CreatedAt,
 		})
 	}
-	if err := validateHotMessageOrder(messages); err != nil || messages[len(messages)-1].ID != newest || !hasUserMessage(messages) {
+	if err := validateHotMessageOrder(messages); err != nil || messages[len(messages)-1].ID != newest {
 		return invalidWindow()
+	}
+	if !hasUserMessage(messages) {
+		// 长工具链超过 maxMessages 条时，尾部自然不含 user 消息；直接回源 PG 读取完整历史而不反复删建缓存，
+		// 仅在窗口未满却缺少 user 消息（真实残窗）时执行清理。
+		if len(messages) < r.maxMessages {
+			return invalidWindow()
+		}
+		return nil, false, nil
 	}
 	return messages, true, nil
 }
@@ -274,20 +313,54 @@ func hasUserMessage(messages []biz.Message) bool {
 	return false
 }
 
+// SnapshotVersion 读取当前会话热消息元数据版本号，供回源 PG 前捕获栅栏并在 SaveIfVersion 中执行 CAS 校验。
+func (r *HotMessageRepository) SnapshotVersion(ctx context.Context, userID, sessionID uuid.UUID) (int64, error) {
+	if userID == uuid.Nil || sessionID == uuid.Nil {
+		return 0, fmt.Errorf("%w: user and session ids are required", biz.ErrInvalidConfig)
+	}
+	raw, err := r.client.HGet(ctx, hotMessageMetadataKey(userID, sessionID), "version").Result()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("snapshot hot message version: %w", err)
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, nil
+	}
+	return v, nil
+}
+
 // Save 用 PG 快照重建缓存；快照未覆盖当前高水位时保留现有窗口，绝不回退并发 Append。
 func (r *HotMessageRepository) Save(ctx context.Context, userID, sessionID uuid.UUID, messages []biz.Message) error {
+	return r.SaveIfVersion(ctx, userID, sessionID, -1, messages)
+}
+
+// SaveIfVersion 在期望版本匹配时（expectedVersion >= 0）原子写回 PG 快照，
+// 并发期间若发生 Append 或 Invalidate 推进版本则静默放弃旧快照，绝不丢失新消息或复活已删会话。
+func (r *HotMessageRepository) SaveIfVersion(ctx context.Context, userID, sessionID uuid.UUID, expectedVersion int64, messages []biz.Message) error {
 	if userID == uuid.Nil || sessionID == uuid.Nil {
 		return fmt.Errorf("%w: user and session ids are required", biz.ErrInvalidConfig)
 	}
 	if err := validateHotMessageOrder(messages); err != nil {
 		return fmt.Errorf("save hot messages: %w", err)
 	}
+	// 若截断后的最后 maxMessages 条全为工具调用链（无 user 消息），跳过写入不可用的列表窗口；
+	// 持有 expectedVersion 时通过 count=0 的 CAS 路径清理旧列表，避免误删并发新写入的窗口。
+	if len(messages) > r.maxMessages && !hasUserMessage(messages[len(messages)-r.maxMessages:]) {
+		if expectedVersion >= 0 {
+			messages = nil
+		} else {
+			return r.Invalidate(ctx, userID, sessionID)
+		}
+	}
 	newestOrder := ""
 	if len(messages) > 0 {
 		newestOrder = hotMessageOrderKey(messages[len(messages)-1])
 	}
-	arguments := make([]any, 0, 4+2*len(messages))
-	arguments = append(arguments, r.maxMessages, hotMessageTTLSeconds(r.ttl), len(messages), newestOrder)
+	arguments := make([]any, 0, 5+2*len(messages))
+	arguments = append(arguments, r.maxMessages, hotMessageTTLSeconds(r.ttl), len(messages), newestOrder, expectedVersion)
 	for _, message := range messages {
 		arguments = append(arguments, message.ID.String())
 	}
@@ -343,15 +416,41 @@ func hotMessageTTLSeconds(ttl time.Duration) int64 {
 	return seconds
 }
 
-// Invalidate 删除会话热缓存。
+// Invalidate 删除会话热消息列表并递增元数据版本栅栏，避免并发中的陈旧 PG 快照覆盖缓存。
 func (r *HotMessageRepository) Invalidate(ctx context.Context, userID, sessionID uuid.UUID) error {
 	if userID == uuid.Nil || sessionID == uuid.Nil {
 		return fmt.Errorf("%w: user and session ids are required", biz.ErrInvalidConfig)
 	}
-	if err := r.client.Del(ctx, hotMessageKey(userID, sessionID), hotMessageMetadataKey(userID, sessionID)).Err(); err != nil {
+	if err := explicitInvalidateHotMessageScript.Run(ctx, r.client,
+		[]string{hotMessageKey(userID, sessionID), hotMessageMetadataKey(userID, sessionID)},
+		hotMessageTTLSeconds(r.ttl)).Err(); err != nil {
 		return fmt.Errorf("invalidate hot messages: %w", err)
 	}
 	return nil
+}
+
+// DeleteUser 按用户维度批量清理该用户全部会话的热消息与元数据键，避免账号/记忆清理执行 N 次循环。
+func (r *HotMessageRepository) DeleteUser(ctx context.Context, userID uuid.UUID) error {
+	if r == nil || r.client == nil || userID == uuid.Nil {
+		return nil
+	}
+	pattern := fmt.Sprintf("session:%s:*:messages*", userID)
+	var cursor uint64
+	for {
+		keys, next, err := r.client.Scan(ctx, cursor, pattern, 200).Result()
+		if err != nil {
+			return fmt.Errorf("scan user hot messages: %w", err)
+		}
+		if len(keys) > 0 {
+			if err := r.client.Unlink(ctx, keys...).Err(); err != nil {
+				return fmt.Errorf("unlink user hot messages: %w", err)
+			}
+		}
+		cursor = next
+		if cursor == 0 {
+			return nil
+		}
+	}
 }
 
 // messageToHot 把领域消息转换为缓存 DTO。

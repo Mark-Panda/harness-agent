@@ -201,6 +201,23 @@ func (r *MemoryRepository) ActivateIndex(ctx context.Context, version string) (b
 	return toBizIndex(target)
 }
 
+// RetireIndex 把已失效或被新模型取代的 staging 索引标记为 retired 并关闭双写，解除二次切模型死锁。
+func (r *MemoryRepository) RetireIndex(ctx context.Context, version string) error {
+	if strings.TrimSpace(version) == "" {
+		return fmt.Errorf("%w: index version is required", biz.ErrInvalidConfig)
+	}
+	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		return tx.Model(&embeddingIndexModel{}).
+			Where("version = ? AND status = ?", version, biz.EmbeddingIndexStaging).
+			Updates(map[string]any{
+				"status":     string(biz.EmbeddingIndexRetired),
+				"dual_write": false,
+				"updated_at": time.Now().UTC(),
+			}).Error
+	})
+	return catalogError("retire embedding index", err)
+}
+
 // SetDualWrite 设置索引双写开关。
 func (r *MemoryRepository) SetDualWrite(ctx context.Context, version string, enabled bool) error {
 	var rowsAffected int64
@@ -228,6 +245,23 @@ func (r *MemoryRepository) CountVectors(ctx context.Context, version string) (in
 	})
 	if err != nil {
 		return 0, catalogError("count memory vectors", err)
+	}
+	return count, nil
+}
+
+// CountUserVectors 统计指定用户在某索引版本下的向量总数，严格按 user_id 隔离。
+func (r *MemoryRepository) CountUserVectors(ctx context.Context, userID uuid.UUID, version string) (int64, error) {
+	if userID == uuid.Nil {
+		return 0, fmt.Errorf("%w: user id is required", biz.ErrInvalidConfig)
+	}
+	var count int64
+	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
+		return tx.Model(&memoryVectorModel{}).
+			Where("user_id = ? AND embedding_version = ? AND deleted_at IS NULL", userID, version).
+			Count(&count).Error
+	})
+	if err != nil {
+		return 0, catalogError("count user memory vectors", err)
 	}
 	return count, nil
 }
@@ -540,7 +574,8 @@ func (r *MemoryRepository) DeleteVectorsForSources(ctx context.Context, userID u
 	return catalogError("delete memory vectors", err)
 }
 
-// ListVectors 按创建时间倒序列出用户向量内容与元数据，供导出与审计；不返回向量数值。
+// ListVectors 按创建时间倒序列出用户当前生效索引版本的私有会话向量内容与元数据，供导出与审计；
+// 自动过滤已退役/staging 重复版本以及禁用记忆或群聊会话的向量，不返回向量数值。
 func (r *MemoryRepository) ListVectors(ctx context.Context, userID uuid.UUID, sessionID *uuid.UUID, limit int) ([]biz.MemoryVector, error) {
 	if userID == uuid.Nil {
 		return nil, fmt.Errorf("%w: user id is required", biz.ErrInvalidConfig)
@@ -550,11 +585,26 @@ func (r *MemoryRepository) ListVectors(ctx context.Context, userID uuid.UUID, se
 	}
 	var records []memoryVectorModel
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
-		query := tx.Where("user_id = ? AND deleted_at IS NULL", userID)
-		if sessionID != nil {
-			query = query.Where("session_id = ?", *sessionID)
+		var activeVersion string
+		_ = tx.Model(&embeddingIndexModel{}).
+			Select("version").
+			Where("status = ?", biz.EmbeddingIndexActive).
+			Order("updated_at DESC").
+			Limit(1).
+			Scan(&activeVersion).Error
+
+		query := tx.Table("memory_vectors mv").
+			Select("mv.*").
+			Joins("LEFT JOIN sessions s ON s.id = mv.session_id AND s.user_id = mv.user_id").
+			Where("mv.user_id = ? AND mv.deleted_at IS NULL", userID).
+			Where("(mv.session_id IS NULL OR (" + privateMemorySession + "))")
+		if activeVersion != "" {
+			query = query.Where("mv.embedding_version = ?", activeVersion)
 		}
-		return query.Order("created_at DESC, id DESC").Limit(limit).Find(&records).Error
+		if sessionID != nil {
+			query = query.Where("mv.session_id = ?", *sessionID)
+		}
+		return query.Order("mv.created_at DESC, mv.id DESC").Limit(limit).Find(&records).Error
 	})
 	if err != nil {
 		return nil, catalogError("list memory vectors", err)

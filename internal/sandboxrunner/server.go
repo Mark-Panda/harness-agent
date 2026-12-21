@@ -91,6 +91,8 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("/execute", s.requireAuth(s.handleExecute))
 	s.mux.HandleFunc("/execute/mcp", s.requireAuth(s.handleExecuteMCP))
 	s.mux.HandleFunc("/release", s.requireAuth(s.handleRelease))
+	s.mux.HandleFunc("/cleanup-bg", s.requireAuth(s.handleCleanupBG))
+	s.mux.HandleFunc("/renew", s.requireAuth(s.handleRenew))
 	s.handler = observability.TracingMiddleware(s.mux)
 	return s, nil
 }
@@ -215,6 +217,56 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"released": true})
 }
 
+func (s *Server) handleCleanupBG(w http.ResponseWriter, r *http.Request) {
+	var req sandbox.CleanupBackgroundRequest
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if req.UserID == uuid.Nil || req.RunID == uuid.Nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "user_id and run_id are required")
+		return
+	}
+	cleaner, ok := s.runner.(sandbox.BackgroundCleaner)
+	if !ok || cleaner == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"cleaned": false})
+		return
+	}
+	var sessionID uuid.UUID
+	if req.SessionID != nil {
+		sessionID = *req.SessionID
+	}
+	if err := cleaner.CleanupRunBackgroundCommands(r.Context(), req.UserID, sessionID, req.RunID); err != nil {
+		s.logger.Warn("sandbox background cleanup failed", "user_id", req.UserID, "run_id", req.RunID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "cleanup_failed", "failed to cleanup background commands")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cleaned": true})
+}
+
+func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
+	var req sandbox.RenewRequest
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if req.UserID == uuid.Nil || req.SessionID == uuid.Nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "user_id and session_id are required")
+		return
+	}
+	renewer, ok := s.runner.(sandbox.SessionRenewer)
+	if !ok || renewer == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"renewed": false})
+		return
+	}
+	if err := renewer.RenewSession(r.Context(), req.UserID, req.SessionID); err != nil {
+		s.logger.Warn("sandbox renew failed", "user_id", req.UserID, "session_id", req.SessionID, "error", err)
+		writeJSONError(w, http.StatusBadGateway, "renew_failed", "failed to renew sandbox session")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"renewed": true})
+}
+
 func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	body := http.MaxBytesReader(w, r.Body, s.maxRequestBytes)
 	defer func() { _ = body.Close() }()
@@ -259,6 +311,11 @@ func (s *Server) writeExecutionError(w http.ResponseWriter, op string, err error
 	case errors.Is(err, sandbox.ErrResponseTooLarge):
 		writeJSONError(w, http.StatusBadGateway, "response_too_large", "tool output exceeds size limit")
 	default:
+		// 仅明确携带 ErrToolNotDispatched 的 503 代表确定未派发/无副作用（如凭据解密失败、MCP 401/429 拒绝），
+		// 其余未分类 503 保持不打标（fail-safe），由调用方保守按 ErrToolOutcomeUnknown 处理。
+		if errors.Is(err, sandbox.ErrToolNotDispatched) {
+			w.Header().Set(sandbox.HeaderOutcome, "known")
+		}
 		writeJSONError(w, http.StatusServiceUnavailable, "sandbox_unavailable", "sandbox backend is unavailable")
 	}
 }

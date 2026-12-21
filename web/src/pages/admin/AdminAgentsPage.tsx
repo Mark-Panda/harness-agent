@@ -137,6 +137,7 @@ export default function AdminAgentsPage() {
                       <td role="cell" data-column="工作方式" className="py-3 pr-4 text-xs text-ink-soft">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span>{modeLabel(agent.mode)}</span>
+                          {agent.execution_profile === "long_running" ? <Badge tone="warning">长程任务</Badge> : null}
                           <Badge tone={agent.approval_mode === "auto" ? "warning" : "neutral"}>
                             {approvalModeLabel(agent.approval_mode)}
                           </Badge>

@@ -35,6 +35,12 @@ type MemoryTask struct {
 	Versions []string
 }
 
+// DeferredJobCompleter 允许将因临时不可用或预算耗尽跳过的后台任务标记为带原因完成，
+// 以便恢复后的回填重新激活，同时不影响真正成功任务的去重。
+type DeferredJobCompleter interface {
+	CompleteWithReason(ctx context.Context, jobID uuid.UUID, workerID string, fencingToken int64, reason string) error
+}
+
 // MemoryJobQueue 是向量化任务入队端口。
 type MemoryJobQueue interface {
 	// EnqueueMemory 幂等入队向量化任务。
@@ -568,12 +574,17 @@ func (w *MemoryEmbedWorker) handle(ctx context.Context, job Job) {
 		}
 		if err := w.embedMessages(runCtx, task.UserID, task.SessionID, index, task.MessageIDs, lease, newJobWriteFence(job, w.config.WorkerID)); err != nil {
 			if errors.Is(err, ErrEmbeddingModelUnavailable) {
-				// 确定性不可用：完成任务避免无意义重试并暂停回填；恢复后回填会通过 rearmTerminalBackfillJob 重新激活。
+				// 确定性不可用：以 deferred 原因完成任务避免无意义重试并暂停回填；
+				// 恢复后回填会通过 rearmTerminalBackfillJob 依据 deferred:* 标记重新激活。
 				if w.health != nil {
 					w.health.MarkEmbeddingUnavailable(w.clock().Add(embeddingUnavailableBackoff))
 				}
-				w.logger.Warn("embedding model unavailable; completing job", "job_id", job.ID, "version", version, "error", err)
-				complete()
+				w.logger.Warn("embedding model unavailable; deferring job", "job_id", job.ID, "version", version, "error", err)
+				if dc, ok := w.jobs.(DeferredJobCompleter); ok {
+					_ = dc.CompleteWithReason(context.WithoutCancel(ctx), job.ID, w.config.WorkerID, job.FencingToken, "deferred:embedding_model_unavailable")
+				} else {
+					complete()
+				}
 				return
 			}
 			fail(err)
@@ -799,6 +810,12 @@ func (s *MemoryIndexService) MarkEmbeddingUnavailable(until time.Time) {
 	}
 }
 
+func (s *MemoryIndexService) clearEmbeddingUnavailable() {
+	s.breakerMu.Lock()
+	s.unavailableUntil = time.Time{}
+	s.breakerMu.Unlock()
+}
+
 // embeddingPaused 返回当前熔断截止时间以及是否处于暂停窗口。
 func (s *MemoryIndexService) embeddingPaused(now time.Time) (time.Time, bool) {
 	s.breakerMu.Lock()
@@ -807,6 +824,11 @@ func (s *MemoryIndexService) embeddingPaused(now time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return s.unavailableUntil, true
+}
+
+// EmbeddingIndexRetirer 允许退役已被新模型取代或损坏的 staging 索引，避免二次切模型永久死锁。
+type EmbeddingIndexRetirer interface {
+	RetireIndex(ctx context.Context, version string) error
 }
 
 // Maintain 执行一次索引维护：确保 active 索引存在，校验 staging 覆盖率，必要时切换并回填。
@@ -846,19 +868,33 @@ func (s *MemoryIndexService) Maintain(ctx context.Context) (MaintainResult, erro
 		return result, nil
 	}
 	result := MaintainResult{Active: active, Staging: staging}
-	// active 与目录中启用的 embedding 模型不一致时自动创建 staging 索引，实现不停机重建。
-	if staging == nil {
-		providerID, modelName, dimension, err := s.models.GetEnabledEmbeddingModel(ctx)
-		if err == nil && (providerID != active.ProviderID || modelName != active.Model || dimension != active.Dimension) {
+	// 检查当前目录中启用的 embedding 模型：
+	// 1. 若已有 staging 与当前启用模型不一致（如切到故障模型 B 后又改回 A 或切到 C），先退役旧 staging 解除死锁；
+	// 2. 若无 staging 且当前启用模型与 active 不一致，创建新的 staging 索引实现不停机重建。
+	providerID, modelName, dimension, modelErr := s.models.GetEnabledEmbeddingModel(ctx)
+	if modelErr == nil {
+		if staging != nil && (providerID != staging.ProviderID || modelName != staging.Model || dimension != staging.Dimension) {
+			if retirer, ok := s.indexes.(EmbeddingIndexRetirer); ok {
+				if err := retirer.RetireIndex(ctx, staging.Version); err != nil {
+					return result, err
+				}
+				s.logger.Info("retired obsolete staging embedding index", "version", staging.Version,
+					"old_model", staging.Model, "new_model", modelName)
+				s.clearEmbeddingUnavailable()
+				staging = nil
+				result.Staging = nil
+			}
+		}
+		if staging == nil && (providerID != active.ProviderID || modelName != active.Model || dimension != active.Dimension) {
 			staged, err := s.createIndex(ctx, providerID, modelName, dimension)
 			if err != nil {
 				return result, err
 			}
 			staging = &staged
 			result.Staging = staging
-		} else if err != nil && !errors.Is(err, ErrResourceNotFound) {
-			return result, err
 		}
+	} else if !errors.Is(modelErr, ErrResourceNotFound) {
+		return result, modelErr
 	}
 	eligible, err := s.indexes.CountEligibleMessages(ctx)
 	if err != nil {

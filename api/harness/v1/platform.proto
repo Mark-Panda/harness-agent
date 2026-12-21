@@ -339,6 +339,8 @@ message Agent {
   repeated string builtin_tools = 16;
   // approval_mode 工具审批模式：require_approval（默认，需要审批）或 auto（全自动，无需审批）。
   string approval_mode = 17;
+  // execution_profile 执行档位：standard（默认标准预算）或 long_running（长程任务扩展预算）。
+  string execution_profile = 18;
 }
 
 // CreateAgentRequest 是创建 Agent 草稿的入参。
@@ -363,6 +365,8 @@ message CreateAgentRequest {
   repeated string builtin_tools = 9;
   // approval_mode 工具审批模式：require_approval（默认，需要审批）或 auto（全自动，无需审批）。
   string approval_mode = 10;
+  // execution_profile 执行档位：standard（默认标准预算）或 long_running（长程任务扩展预算）。
+  string execution_profile = 11;
 }
 
 // UpdateAgentRequest 是更新 Agent 草稿的入参；名称与版本由服务端保持。
@@ -394,6 +398,8 @@ message UpdateAgentRequest {
   optional bool replace_builtin_tools = 12;
   // approval_mode 工具审批模式：require_approval（需要审批）或 auto（全自动，无需审批）；未提供时保留现有设置。
   optional string approval_mode = 13;
+  // execution_profile 执行档位：standard（标准预算）或 long_running（长程任务扩展预算）；未提供时保留现有设置。
+  optional string execution_profile = 14;
 }
 
 // GetAgentRequest 是读取 Agent 的入参。

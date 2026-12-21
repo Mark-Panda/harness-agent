@@ -79,7 +79,7 @@ func TestCompleteTextRetainsFailedContinuationUsage(t *testing.T) {
 	}
 }
 
-// TestCompleteTextRetriesReasoningOnlyResponse 验证只返回推理内容时会带指令重试一次并累计用量。
+// TestCompleteTextRetriesReasoningOnlyResponse 验证只返回推理内容时会合并指令到用户消息并重试一次且累计用量（不生成连续 RoleUser）。
 func TestCompleteTextRetriesReasoningOnlyResponse(t *testing.T) {
 	messages := []react.Message{{Role: react.RoleUser, Content: "question"}}
 	calls := 0
@@ -88,7 +88,7 @@ func TestCompleteTextRetriesReasoningOnlyResponse(t *testing.T) {
 		if calls == 1 {
 			return react.Completion{ReasoningContent: "hidden", Usage: react.Usage{InputTokens: 2, OutputTokens: 3}, EstimatedCost: 0.25}, nil
 		}
-		if len(got) != 2 || got[1].Role != react.RoleUser || !strings.Contains(got[1].Content, "最终答案") {
+		if len(got) != 1 || got[0].Role != react.RoleUser || !strings.Contains(got[0].Content, "question") || !strings.Contains(got[0].Content, "最终答案") {
 			t.Fatalf("retry messages = %#v", got)
 		}
 		return react.Completion{Content: "answer", FinishReason: "stop", Usage: react.Usage{InputTokens: 5, OutputTokens: 7}, EstimatedCost: 0.5}, nil
@@ -99,7 +99,7 @@ func TestCompleteTextRetriesReasoningOnlyResponse(t *testing.T) {
 	}
 }
 
-// TestCompleteTextContinuesFromReasoningRetry 验证推理-only 重试后的长度截断仍可续写。
+// TestCompleteTextContinuesFromReasoningRetry 验证推理-only 重试后的长度截断仍可续写且不产生连续 RoleUser。
 func TestCompleteTextContinuesFromReasoningRetry(t *testing.T) {
 	messages := []react.Message{{Role: react.RoleUser, Content: "question"}}
 	calls := 0
@@ -111,7 +111,7 @@ func TestCompleteTextContinuesFromReasoningRetry(t *testing.T) {
 		case 2:
 			return react.Completion{Content: "first", FinishReason: "length"}, nil
 		default:
-			if len(got) != 4 || got[1].Role != react.RoleUser || got[2].Content != "first" || !got[3].Ephemeral {
+			if len(got) != 3 || got[0].Role != react.RoleUser || got[1].Content != "first" || !got[2].Ephemeral {
 				t.Fatalf("continuation messages = %#v", got)
 			}
 			return react.Completion{Content: " second", FinishReason: "stop"}, nil

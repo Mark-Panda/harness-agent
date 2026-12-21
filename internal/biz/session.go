@@ -369,40 +369,74 @@ func (s *SessionService) SetMemoryPolicy(ctx context.Context, principal Principa
 	return updated, nil
 }
 
+// sessionAtomicAttachmentAppender 表示仓储支持在单事务内原子写入消息并绑定附件。
+type sessionAtomicAttachmentAppender interface {
+	AppendMessageWithAttachments(ctx context.Context, message Message, event OutboxEvent, attachmentIDs []uuid.UUID) (Message, error)
+}
+
 // AppendMessage 追加用户消息：强制 user 角色、服务端生成 ID 与 Token 计数，仅活跃会话可写。
 func (s *SessionService) AppendMessage(ctx context.Context, principal Principal, message Message) (Message, error) {
+	created, _, err := s.appendMessage(ctx, principal, message, nil)
+	return created, err
+}
+
+// AppendMessageWithAttachments 优先在单个事务内原子追加消息并绑定附件；
+// 返回 attachmentsBound=true 表示附件已在同一事务内绑定完成，调用方无需再二次绑定。
+func (s *SessionService) AppendMessageWithAttachments(ctx context.Context, principal Principal, message Message, attachmentIDs []uuid.UUID) (Message, bool, error) {
+	unique := uniqueAttachmentIDs(attachmentIDs)
+	if len(unique) > MaxAttachmentsPerMessage {
+		return Message{}, false, invalid("a message can carry at most 5 attachments")
+	}
+	return s.appendMessage(ctx, principal, message, unique)
+}
+
+func (s *SessionService) appendMessage(ctx context.Context, principal Principal, message Message, attachmentIDs []uuid.UUID) (Message, bool, error) {
 	if principal.UserID == uuid.Nil {
-		return Message{}, ErrForbidden
+		return Message{}, false, ErrForbidden
 	}
 	session, err := s.repo.GetSession(ctx, principal.UserID, message.SessionID)
 	if err != nil {
-		return Message{}, err
+		return Message{}, false, err
 	}
 	if session.Status != SessionActive {
-		return Message{}, fmt.Errorf("%w: cannot append messages to an inactive session", ErrResourceConflict)
+		return Message{}, false, fmt.Errorf("%w: cannot append messages to an inactive session", ErrResourceConflict)
 	}
 	if session.FeishuGroupProjection {
-		return Message{}, ErrForbidden
+		return Message{}, false, ErrForbidden
 	}
 	message.ID = uuid.New()
 	message.UserID = principal.UserID
 	message.Role = MessageUser
 	message.TokenCount = 0
 	if strings.TrimSpace(message.Content) == "" || len(message.Content) > 4*1024*1024 {
-		return Message{}, invalid("message content must contain between 1 and 4194304 bytes")
+		return Message{}, false, invalid("message content must contain between 1 and 4194304 bytes")
 	}
 	if len(message.ToolCalls) > 100 {
-		return Message{}, invalid("message tool calls exceed the limit")
+		return Message{}, false, invalid("message tool calls exceed the limit")
 	}
 	if err := validateJSONSize(message.ToolCalls, 256*1024); err != nil {
-		return Message{}, err
+		return Message{}, false, err
 	}
 	if len(message.ExternalMessageID) > 256 || len(message.SpeakerOpenID) > 256 {
-		return Message{}, invalid("external message identifiers are too long")
+		return Message{}, false, invalid("external message identifiers are too long")
 	}
-	created, err := s.repo.AppendMessage(ctx, message, mutationEvent(principal.UserID, "message.created", "message", message.ID))
+	event := mutationEvent(principal.UserID, "message.created", "message", message.ID)
+	var (
+		created          Message
+		attachmentsBound bool
+	)
+	if len(attachmentIDs) > 0 {
+		if atomicRepo, ok := s.repo.(sessionAtomicAttachmentAppender); ok {
+			created, err = atomicRepo.AppendMessageWithAttachments(ctx, message, event, attachmentIDs)
+			attachmentsBound = err == nil
+		} else {
+			created, err = s.repo.AppendMessage(ctx, message, event)
+		}
+	} else {
+		created, err = s.repo.AppendMessage(ctx, message, event)
+	}
 	if err != nil {
-		return Message{}, err
+		return Message{}, false, err
 	}
 	// 热缓存是加速层：写入失败时清理缓存，让下次读取回退 PostgreSQL，不能返回陈旧上下文。
 	if s.hot != nil {
@@ -425,7 +459,7 @@ func (s *SessionService) AppendMessage(ctx context.Context, principal Principal,
 			_ = s.facts.MaybeEnqueue(context.WithoutCancel(ctx), principal.UserID, message.SessionID)
 		}
 	}
-	return created, nil
+	return created, attachmentsBound, nil
 }
 
 // ListMessages 列出会话消息；先校验会话归属，再按游标分页。

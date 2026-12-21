@@ -304,6 +304,7 @@ type DeletionExecutor struct {
 	db        *gorm.DB
 	hot       biz.HotMessageStore
 	loopGuard *RedisLoopGuardFactory
+	summaries *SummaryRepository
 }
 
 // NewDeletionExecutor 构造删除执行器；hot 可为空，表示无热缓存需要清理。
@@ -314,6 +315,12 @@ func NewDeletionExecutor(db *gorm.DB, hot biz.HotMessageStore) *DeletionExecutor
 // WithLoopGuard 注入 Redis 工具循环守卫工厂，删除会话或注销账号时同步清理关联 loop_guard 键。
 func (e *DeletionExecutor) WithLoopGuard(factory *RedisLoopGuardFactory) *DeletionExecutor {
 	e.loopGuard = factory
+	return e
+}
+
+// WithSummaries 注入摘要仓储，用于在删除会话、清理记忆与注销账号时同步清理 Redis 滚动摘要缓存。
+func (e *DeletionExecutor) WithSummaries(summaries *SummaryRepository) *DeletionExecutor {
+	e.summaries = summaries
 	return e
 }
 
@@ -389,6 +396,13 @@ DELETE FROM jobs WHERE user_id = ? AND (
 			}
 		}
 	}
+	if e.summaries != nil {
+		for _, targetID := range sessionIDs {
+			if err := e.summaries.InvalidateSessionCache(ctx, userID, targetID); err != nil {
+				return fmt.Errorf("invalidate session summary cache %s: %w", targetID, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -441,21 +455,32 @@ SET memory_cleared_at = EXCLUDED.memory_cleared_at, updated_at = EXCLUDED.update
 		return catalogError("delete memory data", err)
 	}
 	if e.hot != nil {
-		var failures []string
-		for _, sessionID := range sessionIDs {
-			if err := e.hot.Invalidate(ctx, userID, sessionID); err != nil {
-				failures = append(failures, sessionID.String())
+		if userDeleter, ok := e.hot.(interface {
+			DeleteUser(context.Context, uuid.UUID) error
+		}); ok {
+			if err := userDeleter.DeleteUser(ctx, userID); err != nil {
+				return fmt.Errorf("delete user hot message caches: %w", err)
 			}
-		}
-		if len(failures) > 0 {
-			return fmt.Errorf("invalidate %d session caches: %s", len(failures), strings.Join(failures, ","))
+		} else {
+			var failures []string
+			for _, sessionID := range sessionIDs {
+				if err := e.hot.Invalidate(ctx, userID, sessionID); err != nil {
+					failures = append(failures, sessionID.String())
+				}
+			}
+			if len(failures) > 0 {
+				return fmt.Errorf("invalidate %d session caches: %s", len(failures), strings.Join(failures, ","))
+			}
 		}
 	}
 	if e.loopGuard != nil {
-		for _, targetID := range sessionIDs {
-			if err := e.loopGuard.DeleteSession(ctx, userID, targetID); err != nil {
-				return fmt.Errorf("delete session loop_guard cache %s: %w", targetID, err)
-			}
+		if err := e.loopGuard.DeleteUser(ctx, userID); err != nil {
+			return fmt.Errorf("delete user loop_guard caches: %w", err)
+		}
+	}
+	if e.summaries != nil {
+		if err := e.summaries.DeleteUserCache(ctx, userID); err != nil {
+			return fmt.Errorf("delete user summary caches: %w", err)
 		}
 	}
 	return nil
@@ -544,19 +569,32 @@ UPDATE users SET username = ?, username_normalized = ?, password_hash = '', stat
 		return catalogError("delete account data", err)
 	}
 	if e.hot != nil {
-		var failures []string
-		for _, sessionID := range sessionIDs {
-			if err := e.hot.Invalidate(ctx, userID, sessionID); err != nil {
-				failures = append(failures, sessionID.String())
+		if userDeleter, ok := e.hot.(interface {
+			DeleteUser(context.Context, uuid.UUID) error
+		}); ok {
+			if err := userDeleter.DeleteUser(ctx, userID); err != nil {
+				return fmt.Errorf("delete account hot message caches: %w", err)
 			}
-		}
-		if len(failures) > 0 {
-			return fmt.Errorf("invalidate %d account session caches: %s", len(failures), strings.Join(failures, ","))
+		} else {
+			var failures []string
+			for _, sessionID := range sessionIDs {
+				if err := e.hot.Invalidate(ctx, userID, sessionID); err != nil {
+					failures = append(failures, sessionID.String())
+				}
+			}
+			if len(failures) > 0 {
+				return fmt.Errorf("invalidate %d account session caches: %s", len(failures), strings.Join(failures, ","))
+			}
 		}
 	}
 	if e.loopGuard != nil {
 		if err := e.loopGuard.DeleteUser(ctx, userID); err != nil {
 			return fmt.Errorf("delete account loop_guard caches: %w", err)
+		}
+	}
+	if e.summaries != nil {
+		if err := e.summaries.DeleteUserCache(ctx, userID); err != nil {
+			return fmt.Errorf("delete account summary caches: %w", err)
 		}
 	}
 	return nil

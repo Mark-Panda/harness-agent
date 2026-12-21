@@ -32,6 +32,11 @@ func WithEmitter(ctx context.Context, emitter Emitter) context.Context {
 	return context.WithValue(ctx, emitterContextKey{}, emitter)
 }
 
+// WithoutEmitter 清除上下文中的事件发射器，用于只读子代理隔离中间消息事件。
+func WithoutEmitter(ctx context.Context) context.Context {
+	return context.WithValue(ctx, emitterContextKey{}, Emitter(nil))
+}
+
 // EmitterFromContext 读取当前事件发射器。
 func EmitterFromContext(ctx context.Context) (Emitter, bool) {
 	emitter, ok := ctx.Value(emitterContextKey{}).(Emitter)
@@ -194,10 +199,16 @@ func canonicalToolArguments(arguments string) string {
 	return string(canonical)
 }
 
+// isPollingTool 判断是否为长程后台轮询工具；该类工具在等待耗时命令产生新输出期间合法重复相同参数，
+// 停滞检测交由 StallGuard（剔除动态耗时字段后的观测哈希）统一管控，不由 3 次阈值循环守卫误杀。
+func isPollingTool(name string) bool {
+	return name == "shell_bg_poll"
+}
+
 // checkToolCall 统计滑动窗口内的工具调用指纹并决定是否放行。
 // 首次达到阈值返回纠偏提示，给模型至少一轮自我修正机会；下一轮仍重复则返回 ErrToolLoop 终止 Run。
 func (g *LoopGuard) checkToolCall(ctx context.Context, name, arguments string) (string, error) {
-	if g == nil {
+	if g == nil || isPollingTool(name) {
 		return "", nil
 	}
 	sum := sha256.Sum256([]byte(name + "\x00" + canonicalToolArguments(arguments)))
@@ -256,13 +267,21 @@ func (g *LoopGuard) Repeated(name, arguments string) bool {
 
 // AdvanceRound 推进模型轮次计数，保留滑动窗口以检测跨轮与 A/B 交替死循环。
 func (g *LoopGuard) AdvanceRound() {
+	g.AdvanceRoundContext(context.Background())
+}
+
+// AdvanceRoundContext 使用调用方上下文推进模型轮次计数，及时响应取消与截止时间。
+func (g *LoopGuard) AdvanceRoundContext(ctx context.Context) {
 	if g == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g.mu.Lock()
-	g.hydrateLocked(context.Background())
+	g.hydrateLocked(ctx)
 	g.round++
-	g.persistLocked(context.Background())
+	g.persistLocked(ctx)
 	g.mu.Unlock()
 }
 
@@ -282,7 +301,7 @@ func (g *LoopGuard) ResetRound() {
 // advanceLoopGuardRound 推进当前上下文中的循环守卫轮次。
 func advanceLoopGuardRound(ctx context.Context) {
 	if guard := LoopGuardFromContext(ctx); guard != nil {
-		guard.AdvanceRound()
+		guard.AdvanceRoundContext(ctx)
 	}
 }
 

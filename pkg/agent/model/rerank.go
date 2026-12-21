@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // RerankRequest 是一次 rerank 调用入参（Cohere/Jina 兼容格式）。
@@ -70,6 +73,7 @@ func (c *Client) Rerank(ctx context.Context, request RerankRequest) (RerankRespo
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+c.apiKey)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
 
 	response, err := c.http.Do(httpRequest)
 	if err != nil {
@@ -85,7 +89,8 @@ func (c *Client) Rerank(ctx context.Context, request RerankRequest) (RerankRespo
 	}
 
 	var payload struct {
-		ID      string `json:"id"`
+		ID      string          `json:"id"`
+		Error   json.RawMessage `json:"error"`
 		Results []struct {
 			Index          int     `json:"index"`
 			RelevanceScore float64 `json:"relevance_score"`
@@ -98,6 +103,9 @@ func (c *Client) Rerank(ctx context.Context, request RerankRequest) (RerankRespo
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&payload); err != nil {
 		return RerankResponse{}, fmt.Errorf("%w: decode rerank response: %v", ErrRetryable, err)
+	}
+	if hasProviderBodyError(payload.Error) {
+		return RerankResponse{}, providerBodyError(response, payload.Error)
 	}
 	inputTokens := payload.Usage.PromptTokens
 	if inputTokens == 0 {

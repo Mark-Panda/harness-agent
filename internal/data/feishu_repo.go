@@ -176,7 +176,12 @@ func (r *FeishuEventRepository) MarkEventStatus(ctx context.Context, eventID, st
 	}
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
 		query := tx.Model(&feishuEventReceiptModel{}).Where("event_id = ?", eventID)
-		if status != biz.FeishuEventProcessed && status != biz.FeishuEventIgnored && status != biz.FeishuEventDead {
+		switch status {
+		case biz.FeishuEventDead:
+			// 失租旧 Worker 延迟写入 dead 时，绝不允许覆盖已经被新 Worker 处理成功的终态（processed/ignored）。
+			query = query.Where("status NOT IN ?", []string{biz.FeishuEventProcessed, biz.FeishuEventIgnored})
+		case biz.FeishuEventProcessed, biz.FeishuEventIgnored:
+		default:
 			query = query.Where("status NOT IN ?", []string{biz.FeishuEventProcessed, biz.FeishuEventIgnored, biz.FeishuEventDead})
 		}
 		return query.Updates(updates).Error
@@ -741,17 +746,26 @@ func (r *FeishuOutboundRepository) CreateOutbound(ctx context.Context, outbound 
 	return catalogError("create feishu outbound", err)
 }
 
-// ClaimOutbound 领取一条到期外发记录；sending 且租约过期的记录允许恢复。
+// ClaimOutbound 领取一条到期外发记录；先回收租约过期且耗尽重试预算的死信记录，
+// 再仅领取 attempts < max_attempts 的待发或可恢复记录，彻底防止无限重试循环。
 func (r *FeishuOutboundRepository) ClaimOutbound(ctx context.Context, workerID string, lease time.Duration, now time.Time) (biz.FeishuOutbound, bool, error) {
 	if workerID == "" || lease <= 0 {
 		return biz.FeishuOutbound{}, false, fmt.Errorf("%w: worker and lease are required", biz.ErrInvalidConfig)
 	}
 	var record feishuOutboundModel
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		if err := tx.Exec(`
+UPDATE feishu_outbound_messages
+SET status = 'dead', last_error = COALESCE(NULLIF(last_error, ''), 'max_attempts_exceeded_after_lease_expiry'),
+    lease_owner = '', lease_expires_at = NULL, updated_at = ?
+WHERE status = 'sending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND attempts >= max_attempts`,
+			now, now).Error; err != nil {
+			return err
+		}
 		query := `
 WITH candidate AS (
   SELECT id FROM feishu_outbound_messages
-  WHERE (
+  WHERE attempts < max_attempts AND (
     (status IN ('pending', 'retrying') AND available_at <= ?)
     OR (status = 'sending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
   )

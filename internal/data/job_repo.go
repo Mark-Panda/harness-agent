@@ -86,10 +86,18 @@ FOR UPDATE`, fence.JobID, fence.Owner, fence.Token).Scan(&locked)
 	return nil
 }
 
-// enqueueRunTx 在既有用户作用域事务内幂等写入或前移 Run 执行任务，供 EnqueueRun 与 ResumeRun 复用。
+// enqueueRunTx 在既有用户作用域事务内幂等写入或前移标准 Run 执行任务，供 EnqueueRun 与 ResumeRun 复用。
 func enqueueRunTx(tx *gorm.DB, ctx context.Context, userID, runID uuid.UUID, availableAt time.Time) error {
+	return enqueueRunTxWithType(tx, ctx, userID, runID, availableAt, biz.JobTypeAgentRun)
+}
+
+// enqueueRunTxWithType 按指定 JobType 在既有用户作用域事务内幂等写入或前移 Run 执行任务。
+func enqueueRunTxWithType(tx *gorm.DB, ctx context.Context, userID, runID uuid.UUID, availableAt time.Time, jobType string) error {
 	if availableAt.IsZero() {
 		availableAt = time.Now().UTC()
+	}
+	if strings.TrimSpace(jobType) == "" {
+		jobType = biz.JobTypeAgentRun
 	}
 	jobPayload := map[string]any{"run_id": runID.String(), "user_id": userID.String()}
 	if carrier := observability.InjectTraceCarrier(ctx); len(carrier) > 0 {
@@ -101,7 +109,7 @@ func enqueueRunTx(tx *gorm.DB, ctx context.Context, userID, runID uuid.UUID, ava
 	}
 	dedupe := "run:" + runID.String()
 	record := jobModel{
-		ID: uuid.New(), UserID: &userID, JobType: "agent.run", DedupeKey: &dedupe,
+		ID: uuid.New(), UserID: &userID, JobType: jobType, DedupeKey: &dedupe,
 		Payload: datatypes.JSON(payload), Status: "pending", MaxAttempts: 8,
 		AvailableAt: availableAt, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	}
@@ -117,13 +125,22 @@ func enqueueRunTx(tx *gorm.DB, ctx context.Context, userID, runID uuid.UUID, ava
 		Updates(map[string]any{"available_at": availableAt, "updated_at": time.Now().UTC()}).Error
 }
 
-// EnqueueRun 幂等写入 Run 执行任务；去重键为 run:<run_id>，重复入队直接视为成功。
+// EnqueueRun 幂等写入标准 Run 执行任务；去重键为 run:<run_id>，重复入队直接视为成功。
 func (r *JobRepository) EnqueueRun(ctx context.Context, userID, runID uuid.UUID, availableAt time.Time) error {
+	return r.enqueueRunWithType(ctx, userID, runID, availableAt, biz.JobTypeAgentRun)
+}
+
+// EnqueueLongRunningRun 幂等写入长程任务（long_running）执行任务到独立队列，避免饿死普通短对话。
+func (r *JobRepository) EnqueueLongRunningRun(ctx context.Context, userID, runID uuid.UUID, availableAt time.Time) error {
+	return r.enqueueRunWithType(ctx, userID, runID, availableAt, biz.JobTypeAgentRunLongRunning)
+}
+
+func (r *JobRepository) enqueueRunWithType(ctx context.Context, userID, runID uuid.UUID, availableAt time.Time, jobType string) error {
 	if userID == uuid.Nil || runID == uuid.Nil {
 		return fmt.Errorf("%w: run job requires user and run ids", biz.ErrInvalidConfig)
 	}
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
-		return enqueueRunTx(tx, ctx, userID, runID, availableAt)
+		return enqueueRunTxWithType(tx, ctx, userID, runID, availableAt, jobType)
 	})
 	if errors.Is(err, gorm.ErrDuplicatedKey) {
 		// Worker 重启或客户端重试可能重复入队，幂等键保证只有一个任务。
@@ -295,7 +312,8 @@ func (r *JobRepository) EnqueueMemory(ctx context.Context, task biz.MemoryTask, 
 	return nil
 }
 
-// rearmTerminalBackfillJob 重新激活已终止的向量化/事实提取去重任务（含因熔断/预算提前 completed 或 dead 的任务）。
+// rearmTerminalBackfillJob 重新激活已终止的向量化/事实提取去重任务（含因模型不可用/预算延后的 deferred:* 任务或 dead 任务）。
+// 仅对 deferred:* 或去除 trace 后业务 payload 真正变更的 completed 任务重激活，既避免永久死锁也防止 OTel trace 触发误重跑。
 func (r *JobRepository) rearmTerminalBackfillJob(ctx context.Context, dedupe string, payload []byte, availableAt time.Time, op string) error {
 	now := time.Now().UTC()
 	if availableAt.Before(now) {
@@ -306,13 +324,17 @@ func (r *JobRepository) rearmTerminalBackfillJob(ctx context.Context, dedupe str
 UPDATE jobs SET status = 'pending',
   payload = ?::jsonb,
   attempts = CASE WHEN status IN ('completed', 'dead') THEN 0 ELSE attempts END,
-  available_at = GREATEST(?::timestamptz, ?::timestamptz + (LEAST(attempts, 10) * interval '1 minute')),
+  available_at = GREATEST(?::timestamptz, ?::timestamptz + (LEAST(GREATEST(attempts, 1), 10) * interval '1 minute')),
   lease_owner = '', lease_expires_at = NULL, last_error = '', completed_at = NULL, updated_at = ?
 WHERE dedupe_key = ? AND (
   (status = 'failed' AND attempts < max_attempts)
-  OR (status IN ('completed', 'dead') AND updated_at <= ?::timestamptz - interval '1 minute')
+  OR (status = 'dead' AND updated_at <= ?::timestamptz - interval '10 minutes')
+  OR (status = 'completed' AND (
+        last_error LIKE 'deferred:%'
+        OR (payload - 'trace') IS DISTINCT FROM (?::jsonb - 'trace')
+      ) AND updated_at <= ?::timestamptz - interval '5 minutes')
 )`,
-			string(payload), availableAt, now, now, dedupe, now).Error
+			string(payload), availableAt, now, now, dedupe, now, string(payload), now).Error
 	})
 	return catalogError(op, err)
 }
@@ -550,14 +572,21 @@ func (r *JobRepository) Release(ctx context.Context, jobID uuid.UUID, workerID s
 	return catalogError("release job", err)
 }
 
-// Complete 标记任务完成；已完成或租约失效的任务不再修改。
+// Complete 标记任务真正完成并清空 last_error；已完成或租约失效的任务不再修改。
 func (r *JobRepository) Complete(ctx context.Context, jobID uuid.UUID, workerID string, fencingToken int64) error {
+	return r.CompleteWithReason(ctx, jobID, workerID, fencingToken, "")
+}
+
+// CompleteWithReason 标记任务完成并记录可选原因（例如 deferred:*），供回填重激活与正常去重区分。
+func (r *JobRepository) CompleteWithReason(ctx context.Context, jobID uuid.UUID, workerID string, fencingToken int64, reason string) error {
 	err := WithScope(ctx, r.db, Scope{System: true}, func(tx *gorm.DB) error {
+		now := time.Now().UTC()
 		result := tx.Model(&jobModel{}).
 			Where("id = ? AND status = 'running' AND lease_owner = ? AND fencing_token = ?", jobID, workerID, fencingToken).
 			Updates(map[string]any{"status": "completed", "lease_owner": "", "lease_expires_at": nil,
+				"last_error":   reason,
 				"payload":      gorm.Expr("CASE WHEN dedupe_key LIKE 'run:%' THEN payload - 'run_settlement' ELSE payload END"),
-				"completed_at": time.Now().UTC(), "updated_at": time.Now().UTC()})
+				"completed_at": now, "updated_at": now})
 		if result.Error != nil {
 			return result.Error
 		}

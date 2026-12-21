@@ -233,6 +233,7 @@ export default function AgentsPage() {
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <Badge tone="info">边做边想</Badge>
+                  {agent.execution_profile === "long_running" ? <Badge tone="warning">长程任务</Badge> : null}
                   <Badge tone={agent.approval_mode === "auto" ? "warning" : "neutral"}>
                     {agent.approval_mode === "auto" ? "全自动" : "需审批"}
                   </Badge>

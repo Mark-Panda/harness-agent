@@ -488,16 +488,109 @@ func (w *FeishuReplyWorker) render(ctx context.Context, run Run) (bool, string, 
 	case RunReconciliationRequired:
 		return true, "需要对账", "任务需要人工对账，请在 Web 端查看执行详情。", nil
 	default:
+		if run.Status == RunRunning {
+			if progress := w.renderRunningProgress(ctx, run); progress != "" {
+				return false, "正在处理", progress, nil
+			}
+		}
 		return false, "正在处理", "已收到你的消息，正在执行，请稍候。", nil
 	}
+}
+
+// renderRunningProgress 从 run_events 汇总任务清单与上下文压缩进展，增强飞书长任务占位卡片的可观测性。
+func (w *FeishuReplyWorker) renderRunningProgress(ctx context.Context, run Run) string {
+	if w.runs == nil || run.UserID == uuid.Nil || run.ID == uuid.Nil {
+		return ""
+	}
+	var (
+		afterSeq      int64
+		todos         []TodoItem
+		compactions   int
+		subagentRun   bool
+		stallWarnings int
+	)
+	progressTypes := []string{"run.todo_updated", "run.compacted", "subagent.started", "subagent.completed", "run.stall_warning"}
+	filtered, supportsFilter := w.runs.(runEventTypeLister)
+	for page := 0; page < 10; page++ {
+		var (
+			events []RunEvent
+			err    error
+		)
+		if supportsFilter {
+			events, err = filtered.ListEventsByTypes(ctx, run.UserID, run.ID, afterSeq, 200, progressTypes)
+		} else {
+			events, err = w.runs.ListEvents(ctx, run.UserID, run.ID, afterSeq, 200)
+		}
+		if err != nil || len(events) == 0 {
+			break
+		}
+		for _, ev := range events {
+			if ev.Seq > afterSeq {
+				afterSeq = ev.Seq
+			}
+			switch ev.EventType {
+			case "run.todo_updated":
+				if decoded := decodeTodoItems(ev.Payload["todos"]); decoded != nil {
+					todos = decoded
+				}
+			case "run.compacted":
+				if no := intValue(ev.Payload["compaction_no"]); no > compactions {
+					compactions = no
+				} else {
+					compactions++
+				}
+			case "subagent.started":
+				subagentRun = true
+			case "subagent.completed":
+				subagentRun = false
+			case "run.stall_warning":
+				stallWarnings++
+			}
+		}
+		if len(events) < 200 {
+			break
+		}
+	}
+	if len(todos) == 0 && compactions == 0 && !subagentRun && stallWarnings == 0 {
+		return ""
+	}
+	lines := []string{"任务正在执行中，最新进展："}
+	if len(todos) > 0 {
+		done := 0
+		current := ""
+		for _, item := range todos {
+			if item.Status == "completed" {
+				done++
+			} else if item.Status == "in_progress" && current == "" {
+				current = item.Content
+			}
+		}
+		line := fmt.Sprintf("• 进度清单：已完成 %d / %d", done, len(todos))
+		if current != "" {
+			line += "（进行中：" + truncateRunes(current, 48) + "）"
+		}
+		lines = append(lines, line)
+	}
+	if subagentRun {
+		lines = append(lines, "• 子代理正在独立调研工作区内容…")
+	}
+	if compactions > 0 {
+		lines = append(lines, fmt.Sprintf("• 已自动压缩上下文 %d 次以保持长程记忆", compactions))
+	}
+	if stallWarnings > 0 {
+		lines = append(lines, "• 检测到阶段性阻塞，正在调整策略…")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // waitRun 在 Run 未结束时发送或增量更新占位卡片，并延后再次检查。
 func (w *FeishuReplyWorker) waitRun(ctx context.Context, outbound FeishuOutbound, run Run, title, text string) {
 	deadline := outbound.CreatedAt.Add(w.config.RunWaitTimeout)
-	if run.DeadlineAt != nil && !run.DeadlineAt.IsZero() && (run.Status != RunQueued || run.StartedAt != nil) {
-		// 审批恢复会顺延执行截止时间，首次领取也会补回排队时长。
-		deadline = *run.DeadlineAt
+	if run.DeadlineAt != nil && !run.DeadlineAt.IsZero() {
+		if run.Status != RunQueued || run.StartedAt != nil || run.DeadlineAt.After(deadline) {
+			// 审批恢复与长程排队任务均应遵循 Run 自身的 DeadlineAt，避免排队中的长任务被默认 10 分钟过早判超时。
+			deadline = *run.DeadlineAt
+		}
 	}
 	approvalWaitCap := 24 * time.Hour
 	if w.config.RunWaitTimeout > approvalWaitCap {
@@ -536,9 +629,19 @@ func (w *FeishuReplyWorker) waitRun(ctx context.Context, outbound FeishuOutbound
 			}
 		}
 	}
+	nextWait := func(err error) time.Duration {
+		wait := w.config.PollRunInterval
+		var apiError *feishu.APIError
+		if errorsAsAPI(err, &apiError) && apiError.RetryAfter > wait {
+			wait = apiError.RetryAfter
+		}
+		return wait
+	}
 	if outbound.MessageID == "" {
 		if _, err := w.postCardPayload(ctx, &outbound, card, fingerprint); err != nil {
 			w.logger.Warn("send feishu placeholder card failed", "outbound_id", outbound.ID, "error", err)
+			w.deferOutbound(ctx, outbound, w.clock().Add(nextWait(err)))
+			return
 		}
 		w.deferOutbound(ctx, outbound, w.clock().Add(w.config.PollRunInterval))
 		return
@@ -558,13 +661,13 @@ func (w *FeishuReplyWorker) waitRun(ctx context.Context, outbound FeishuOutbound
 	sender, senderErr := w.senderFor(ctx, outbound)
 	if senderErr != nil {
 		w.logger.Warn("resolve feishu sender failed", "outbound_id", outbound.ID, "error", senderErr)
-		w.deferOutbound(ctx, outbound, w.clock().Add(w.config.PollRunInterval))
+		w.deferOutbound(ctx, outbound, w.clock().Add(nextWait(senderErr)))
 		return
 	}
 	if err := sender.UpdateCard(ctx, outbound.MessageID, card); err != nil {
-		// 非终态的增量更新失败只记录日志，等待下一轮或最终文本降级。
+		// 非终态的增量更新失败遵循飞书 429 Retry-After 退避，避免每秒顶风重试加剧限流。
 		w.logger.Warn("update feishu card failed", "outbound_id", outbound.ID, "status", run.Status, "error", err)
-		w.deferOutbound(ctx, outbound, w.clock().Add(w.config.PollRunInterval))
+		w.deferOutbound(ctx, outbound, w.clock().Add(nextWait(err)))
 		return
 	}
 	if err := w.outbound.MarkOutboundCardUpdated(ctx, outbound, fingerprint, w.clock()); err != nil {
@@ -659,15 +762,29 @@ func approvalCardFingerprint(title string, runID uuid.UUID, pending []ToolApprov
 		builder.WriteString(item.ID.String())
 		builder.WriteByte(':')
 		builder.WriteString(string(item.Status))
+		builder.WriteByte(':')
+		builder.WriteString(approvalArgumentsPreview(item.Arguments))
 	}
 	sum := sha256.Sum256([]byte(builder.String()))
 	return hex.EncodeToString(sum[:])
 }
 
+// approvalArgumentsPreview 对待审批工具参数做脱敏与长度截断，供飞书审批卡片安全展示。
+func approvalArgumentsPreview(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "{}" {
+		return "{}"
+	}
+	redacted := RedactExecutionText(trimmed)
+	// 防止反引号闭合破坏卡片内联代码块格式。
+	redacted = strings.ReplaceAll(redacted, "```", "'''")
+	return truncateRunes(redacted, 240)
+}
+
 // buildFeishuApprovalCard 生成带「批准执行 / 拒绝」回调按钮的飞书 JSON 2.0 交互卡片。
 func buildFeishuApprovalCard(title string, runID uuid.UUID, pending []ToolApproval, maxTextBytes int) map[string]any {
 	elements := []map[string]any{
-		{"tag": "markdown", "content": truncateFeishuText("以下工具调用需要人工审批，可直接点击下方按钮决策，或前往 Web 端查看详情：", maxTextBytes)},
+		{"tag": "markdown", "content": truncateFeishuText("以下工具调用需要人工审批，请核对工具与脱敏参数后决策，或前往 Web 端查看完整详情：", maxTextBytes)},
 	}
 	limit := min(len(pending), 5)
 	for _, item := range pending[:limit] {
@@ -680,7 +797,8 @@ func buildFeishuApprovalCard(title string, runID uuid.UUID, pending []ToolApprov
 		default:
 			riskLabel = "低风险"
 		}
-		summary := fmt.Sprintf("**工具**：`%s`（%s）", item.ToolName, riskLabel)
+		argsPreview := approvalArgumentsPreview(item.Arguments)
+		summary := fmt.Sprintf("**工具**：`%s`（%s）\n**参数（已脱敏）**：\n```json\n%s\n```", item.ToolName, riskLabel, argsPreview)
 		elements = append(elements,
 			map[string]any{"tag": "markdown", "content": summary},
 			map[string]any{

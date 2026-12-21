@@ -1848,9 +1848,11 @@ type Agent struct {
 	// builtin_tools 绑定的平台内置工具名称；为空表示继承平台配置。
 	BuiltinTools []string `protobuf:"bytes,16,rep,name=builtin_tools,json=builtinTools,proto3" json:"builtin_tools,omitempty"`
 	// approval_mode 工具审批模式：require_approval（默认，需要审批）或 auto（全自动，无需审批）。
-	ApprovalMode  string `protobuf:"bytes,17,opt,name=approval_mode,json=approvalMode,proto3" json:"approval_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ApprovalMode string `protobuf:"bytes,17,opt,name=approval_mode,json=approvalMode,proto3" json:"approval_mode,omitempty"`
+	// execution_profile 执行档位：standard（默认标准预算）或 long_running（长程任务扩展预算）。
+	ExecutionProfile string `protobuf:"bytes,18,opt,name=execution_profile,json=executionProfile,proto3" json:"execution_profile,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Agent) Reset() {
@@ -2002,6 +2004,13 @@ func (x *Agent) GetApprovalMode() string {
 	return ""
 }
 
+func (x *Agent) GetExecutionProfile() string {
+	if x != nil {
+		return x.ExecutionProfile
+	}
+	return ""
+}
+
 // CreateAgentRequest 是创建 Agent 草稿的入参。
 type CreateAgentRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2024,9 +2033,11 @@ type CreateAgentRequest struct {
 	// builtin_tools 绑定的平台内置工具名称；为空表示继承平台配置。
 	BuiltinTools []string `protobuf:"bytes,9,rep,name=builtin_tools,json=builtinTools,proto3" json:"builtin_tools,omitempty"`
 	// approval_mode 工具审批模式：require_approval（默认，需要审批）或 auto（全自动，无需审批）。
-	ApprovalMode  string `protobuf:"bytes,10,opt,name=approval_mode,json=approvalMode,proto3" json:"approval_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ApprovalMode string `protobuf:"bytes,10,opt,name=approval_mode,json=approvalMode,proto3" json:"approval_mode,omitempty"`
+	// execution_profile 执行档位：standard（默认标准预算）或 long_running（长程任务扩展预算）。
+	ExecutionProfile string `protobuf:"bytes,11,opt,name=execution_profile,json=executionProfile,proto3" json:"execution_profile,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CreateAgentRequest) Reset() {
@@ -2129,6 +2140,13 @@ func (x *CreateAgentRequest) GetApprovalMode() string {
 	return ""
 }
 
+func (x *CreateAgentRequest) GetExecutionProfile() string {
+	if x != nil {
+		return x.ExecutionProfile
+	}
+	return ""
+}
+
 // UpdateAgentRequest 是更新 Agent 草稿的入参；名称与版本由服务端保持。
 type UpdateAgentRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2158,9 +2176,11 @@ type UpdateAgentRequest struct {
 	// 为 false 时保留现有绑定，避免未携带该字段的更新意外放宽工具权限。
 	ReplaceBuiltinTools *bool `protobuf:"varint,12,opt,name=replace_builtin_tools,json=replaceBuiltinTools,proto3,oneof" json:"replace_builtin_tools,omitempty"`
 	// approval_mode 工具审批模式：require_approval（需要审批）或 auto（全自动，无需审批）；未提供时保留现有设置。
-	ApprovalMode  *string `protobuf:"bytes,13,opt,name=approval_mode,json=approvalMode,proto3,oneof" json:"approval_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ApprovalMode *string `protobuf:"bytes,13,opt,name=approval_mode,json=approvalMode,proto3,oneof" json:"approval_mode,omitempty"`
+	// execution_profile 执行档位：standard（标准预算）或 long_running（长程任务扩展预算）；未提供时保留现有设置。
+	ExecutionProfile *string `protobuf:"bytes,14,opt,name=execution_profile,json=executionProfile,proto3,oneof" json:"execution_profile,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *UpdateAgentRequest) Reset() {
@@ -2280,6 +2300,13 @@ func (x *UpdateAgentRequest) GetReplaceBuiltinTools() bool {
 func (x *UpdateAgentRequest) GetApprovalMode() string {
 	if x != nil && x.ApprovalMode != nil {
 		return *x.ApprovalMode
+	}
+	return ""
+}
+
+func (x *UpdateAgentRequest) GetExecutionProfile() string {
+	if x != nil && x.ExecutionProfile != nil {
+		return *x.ExecutionProfile
 	}
 	return ""
 }
@@ -5801,7 +5828,7 @@ const file_harness_v1_platform_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"\x15\n" +
 	"\x13ListPoliciesRequest\"E\n" +
 	"\x14ListPoliciesResponse\x12-\n" +
-	"\x05items\x18\x01 \x03(\v2\x17.harness.v1.ModelPolicyR\x05items\"\x9b\x05\n" +
+	"\x05items\x18\x01 \x03(\v2\x17.harness.v1.ModelPolicyR\x05items\"\xc8\x05\n" +
 	"\x05Agent\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\auser_id\x18\x02 \x01(\tR\x06userId\x12\x12\n" +
@@ -5822,9 +5849,10 @@ const file_harness_v1_platform_proto_rawDesc = "" +
 	"updated_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12$\n" +
 	"\x0euser_skill_ids\x18\x0f \x03(\tR\fuserSkillIds\x12#\n" +
 	"\rbuiltin_tools\x18\x10 \x03(\tR\fbuiltinTools\x12#\n" +
-	"\rapproval_mode\x18\x11 \x01(\tR\fapprovalModeB\x12\n" +
+	"\rapproval_mode\x18\x11 \x01(\tR\fapprovalMode\x12+\n" +
+	"\x11execution_profile\x18\x12 \x01(\tR\x10executionProfileB\x12\n" +
 	"\x10_model_policy_idB\x17\n" +
-	"\x15_model_policy_version\"\x95\x03\n" +
+	"\x15_model_policy_version\"\xc2\x03\n" +
 	"\x12CreateAgentRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x12\n" +
@@ -5836,9 +5864,10 @@ const file_harness_v1_platform_proto_rawDesc = "" +
 	"\x0euser_skill_ids\x18\b \x03(\tR\fuserSkillIds\x12#\n" +
 	"\rbuiltin_tools\x18\t \x03(\tR\fbuiltinTools\x12#\n" +
 	"\rapproval_mode\x18\n" +
-	" \x01(\tR\fapprovalModeB\x12\n" +
+	" \x01(\tR\fapprovalMode\x12+\n" +
+	"\x11execution_profile\x18\v \x01(\tR\x10executionProfileB\x12\n" +
 	"\x10_model_policy_idB\x17\n" +
-	"\x15_model_policy_version\"\xe4\x04\n" +
+	"\x15_model_policy_version\"\xac\x05\n" +
 	"\x12UpdateAgentRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x12\n" +
@@ -5854,11 +5883,13 @@ const file_harness_v1_platform_proto_rawDesc = "" +
 	" \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12#\n" +
 	"\rbuiltin_tools\x18\v \x03(\tR\fbuiltinTools\x127\n" +
 	"\x15replace_builtin_tools\x18\f \x01(\bH\x02R\x13replaceBuiltinTools\x88\x01\x01\x12(\n" +
-	"\rapproval_mode\x18\r \x01(\tH\x03R\fapprovalMode\x88\x01\x01B\x12\n" +
+	"\rapproval_mode\x18\r \x01(\tH\x03R\fapprovalMode\x88\x01\x01\x120\n" +
+	"\x11execution_profile\x18\x0e \x01(\tH\x04R\x10executionProfile\x88\x01\x01B\x12\n" +
 	"\x10_model_policy_idB\x17\n" +
 	"\x15_model_policy_versionB\x18\n" +
 	"\x16_replace_builtin_toolsB\x10\n" +
-	"\x0e_approval_mode\"!\n" +
+	"\x0e_approval_modeB\x14\n" +
+	"\x12_execution_profile\"!\n" +
 	"\x0fGetAgentRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"$\n" +
 	"\x12DeleteAgentRequest\x12\x0e\n" +

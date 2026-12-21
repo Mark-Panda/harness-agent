@@ -16,6 +16,9 @@ type AgentMode string
 // AgentApprovalMode Agent 工具执行审批模式。
 type AgentApprovalMode string
 
+// AgentExecutionProfile Agent 执行预算档位。
+type AgentExecutionProfile string
+
 // AgentStatus Agent 版本生命周期状态。
 type AgentStatus string
 
@@ -26,6 +29,10 @@ const (
 	AgentApprovalRequired AgentApprovalMode = "require_approval"
 	// AgentApprovalAuto 全自动，无需审批：所有工具（内置工具、MCP、Skill）均自动执行。
 	AgentApprovalAuto AgentApprovalMode = "auto"
+	// AgentExecutionStandard 标准预算档位（默认）：适合常规对话与短时任务。
+	AgentExecutionStandard AgentExecutionProfile = "standard"
+	// AgentExecutionLongRunning 长程任务档位：扩展总时长、步数与 Token 上限，走独立并发槽位。
+	AgentExecutionLongRunning AgentExecutionProfile = "long_running"
 	// AgentDraft 草稿版本，可编辑。
 	AgentDraft AgentStatus = "draft"
 	// AgentPublished 已发布版本，内容不可变，可被会话引用。
@@ -50,6 +57,8 @@ type Agent struct {
 	Mode AgentMode
 	// ApprovalMode 工具审批模式：require_approval（默认）或 auto（全自动，无需审批）。
 	ApprovalMode AgentApprovalMode
+	// ExecutionProfile 执行档位：standard（默认）或 long_running（长程任务扩展预算）。
+	ExecutionProfile AgentExecutionProfile
 	// ModelPolicyID 引用的模型策略 ID，草稿可为空。
 	ModelPolicyID *uuid.UUID
 	// ModelPolicyVersion 引用的策略版本，与 ID 同时提供。
@@ -206,8 +215,9 @@ type AgentRepository interface {
 
 // AgentService 实现 Agent 草稿、版本与发布用例。
 type AgentService struct {
-	repo   AgentRepository
-	limits QuotaLimits
+	repo                 AgentRepository
+	limits               QuotaLimits
+	longRunningAdminOnly bool
 }
 
 // NewAgentService 构造 Agent 服务，并应用用户级配额。
@@ -216,6 +226,21 @@ func NewAgentService(repo AgentRepository, limits QuotaLimits) (*AgentService, e
 		return nil, invalid("agent repository is required")
 	}
 	return &AgentService{repo: repo, limits: limits.Normalize()}, nil
+}
+
+// WithLongRunningAdminOnly 控制是否仅管理员可创建、修改或发布 long_running 执行档位的助手。
+func (s *AgentService) WithLongRunningAdminOnly(enabled bool) *AgentService {
+	if s != nil {
+		s.longRunningAdminOnly = enabled
+	}
+	return s
+}
+
+func (s *AgentService) checkExecutionProfilePermission(principal Principal, profile AgentExecutionProfile) error {
+	if s.longRunningAdminOnly && profile == AgentExecutionLongRunning && principal.Role != RoleAdmin {
+		return ErrForbidden
+	}
+	return nil
 }
 
 // Create 创建 Agent 草稿，用户身份只取自 Principal。
@@ -232,6 +257,9 @@ func (s *AgentService) Create(ctx context.Context, principal Principal, agent Ag
 	agent.Status = AgentDraft
 	agent.ConfigSnapshot = nil
 	if err := s.validate(ctx, &agent, false); err != nil {
+		return Agent{}, err
+	}
+	if err := s.checkExecutionProfilePermission(principal, agent.ExecutionProfile); err != nil {
 		return Agent{}, err
 	}
 	return s.repo.CreateAgent(ctx, agent, agentMutationEvent(principal.UserID, "agent.created", agent))
@@ -293,7 +321,13 @@ func (s *AgentService) Update(ctx context.Context, principal Principal, agent Ag
 	if agent.ApprovalMode == "" {
 		agent.ApprovalMode = current.ApprovalMode
 	}
+	if agent.ExecutionProfile == "" {
+		agent.ExecutionProfile = current.ExecutionProfile
+	}
 	if err := s.validate(ctx, &agent, false); err != nil {
+		return Agent{}, err
+	}
+	if err := s.checkExecutionProfilePermission(principal, agent.ExecutionProfile); err != nil {
 		return Agent{}, err
 	}
 	return s.repo.UpdateAgent(ctx, agent, agentMutationEvent(principal.UserID, "agent.updated", agent))
@@ -316,6 +350,9 @@ func (s *AgentService) Publish(ctx context.Context, principal Principal, agentID
 		return Agent{}, err
 	}
 	if err := s.validate(ctx, &agent, true); err != nil {
+		return Agent{}, err
+	}
+	if err := s.checkExecutionProfilePermission(principal, agent.ExecutionProfile); err != nil {
 		return Agent{}, err
 	}
 	snapshot, err := s.buildSnapshot(ctx, agent)
@@ -566,6 +603,9 @@ func (s *AgentService) RestoreSnapshotRevision(ctx context.Context, principal Pr
 	if err != nil {
 		return Agent{}, err
 	}
+	if err := s.checkExecutionProfilePermission(principal, runExecutionProfileFromSnapshot(revision.ConfigSnapshot)); err != nil {
+		return Agent{}, err
+	}
 	if err := s.repo.RestoreAgentSnapshot(ctx, principal.UserID, agentID, revision.ConfigSnapshot,
 		mutationEvent(principal.UserID, "agent.snapshot_restored", "agent", agentID)); err != nil {
 		return Agent{}, err
@@ -645,6 +685,12 @@ func (s *AgentService) validate(ctx context.Context, agent *Agent, publishing bo
 	}
 	if agent.ApprovalMode != AgentApprovalRequired && agent.ApprovalMode != AgentApprovalAuto {
 		return invalid("unsupported agent approval mode")
+	}
+	if agent.ExecutionProfile == "" {
+		agent.ExecutionProfile = AgentExecutionStandard
+	}
+	if agent.ExecutionProfile != AgentExecutionStandard && agent.ExecutionProfile != AgentExecutionLongRunning {
+		return invalid("unsupported agent execution profile")
 	}
 	// 策略 ID 与版本必须成对出现，避免引用不存在的版本。
 	if (agent.ModelPolicyID == nil) != (agent.ModelPolicyVersion == nil) {
@@ -784,14 +830,19 @@ func (s *AgentService) buildSnapshot(ctx context.Context, agent Agent) (map[stri
 	if approvalMode == "" {
 		approvalMode = AgentApprovalRequired
 	}
+	executionProfile := agent.ExecutionProfile
+	if executionProfile == "" {
+		executionProfile = AgentExecutionStandard
+	}
 	return map[string]any{
 		"agent": map[string]any{
 			"name": agent.Name, "description": agent.Description, "mode": agent.Mode,
-			"approval_mode": approvalMode, "version": agent.Version,
+			"approval_mode": approvalMode, "execution_profile": executionProfile, "version": agent.Version,
 		},
 		"model_policy": policy, "models": models, "skills": skills, "user_skills": userSkills, "mcps": mcps,
-		"builtin_tools": builtinSnapshotValue(agent.BuiltinTools),
-		"approval_mode": approvalMode,
+		"builtin_tools":     builtinSnapshotValue(agent.BuiltinTools),
+		"approval_mode":     approvalMode,
+		"execution_profile": executionProfile,
 	}, nil
 }
 
@@ -812,9 +863,14 @@ func agentMutationEvent(actorID uuid.UUID, action string, agent Agent) OutboxEve
 	if approvalMode == "" {
 		approvalMode = AgentApprovalRequired
 	}
+	executionProfile := agent.ExecutionProfile
+	if executionProfile == "" {
+		executionProfile = AgentExecutionStandard
+	}
 	return mutationEventWithDetails(actorID, action, "agent", agent.ID, map[string]any{
-		"builtin_tools": builtinSnapshotValue(agent.BuiltinTools),
-		"approval_mode": string(approvalMode),
+		"builtin_tools":     builtinSnapshotValue(agent.BuiltinTools),
+		"approval_mode":     string(approvalMode),
+		"execution_profile": string(executionProfile),
 	})
 }
 

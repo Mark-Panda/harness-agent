@@ -684,11 +684,16 @@ func (r *RunRepository) ResumeRun(ctx context.Context, userID, runID uuid.UUID, 
 		}); err != nil {
 			return err
 		}
-		// 恢复状态与重新入队必须在同一事务提交，避免恢复成功后进程崩溃导致 Run 停留在无租约 running 状态。
-		if err := enqueueRunTx(tx, ctx, userID, runID, now); err != nil {
+		if err := tx.First(&record, "id = ? AND user_id = ?", runID, userID).Error; err != nil {
 			return err
 		}
-		return tx.First(&record, "id = ? AND user_id = ?", runID, userID).Error
+		jobType := biz.JobTypeAgentRun
+		var snapshotMap map[string]any
+		if len(record.ConfigSnapshot) > 0 && json.Unmarshal(record.ConfigSnapshot, &snapshotMap) == nil && isLongRunningSnapshot(snapshotMap) {
+			jobType = biz.JobTypeAgentRunLongRunning
+		}
+		// 恢复状态与重新入队必须在同一事务提交，避免恢复成功后进程崩溃导致 Run 停留在无租约 running 状态。
+		return enqueueRunTxWithType(tx, ctx, userID, runID, now, jobType)
 	})
 	if err != nil {
 		return biz.Run{}, catalogError("resume run", err)
@@ -996,6 +1001,28 @@ func toBizRunEvent(record runEventModel) (biz.RunEvent, error) {
 		RunID: record.RunID, UserID: record.UserID, Seq: record.Seq, EventID: record.EventID,
 		EventType: record.EventType, SchemaVersion: record.SchemaVersion, Payload: payload, OccurredAt: record.OccurredAt,
 	}, nil
+}
+
+// isLongRunningSnapshot 判断 Run 快照是否声明了 long_running 执行档位。
+func isLongRunningSnapshot(snapshot map[string]any) bool {
+	if len(snapshot) == 0 {
+		return false
+	}
+	roots := []map[string]any{snapshot}
+	if nested, ok := snapshot["published_snapshot"].(map[string]any); ok && len(nested) > 0 {
+		roots = append([]map[string]any{nested}, roots...)
+	}
+	for _, root := range roots {
+		if raw, ok := root["execution_profile"].(string); ok && strings.EqualFold(strings.TrimSpace(raw), string(biz.AgentExecutionLongRunning)) {
+			return true
+		}
+		if agentMap, ok := root["agent"].(map[string]any); ok {
+			if raw, ok := agentMap["execution_profile"].(string); ok && strings.EqualFold(strings.TrimSpace(raw), string(biz.AgentExecutionLongRunning)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var _ biz.RunRepository = (*RunRepository)(nil)

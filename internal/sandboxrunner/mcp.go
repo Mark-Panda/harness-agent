@@ -91,7 +91,7 @@ func NewMCPExecutor(repo biz.MCPCredentialRepository, opener biz.CredentialOpene
 // ExecuteMCP 校验目标身份与端点 SHA-256 指纹，解密凭据并执行指定的 MCP 原始工具。
 func (e *MCPExecutor) ExecuteMCP(ctx context.Context, req sandbox.Request, idempotencyKey string) (sandbox.Response, error) {
 	if e == nil {
-		return sandbox.Response{}, fmt.Errorf("%w: mcp executor is not configured", sandbox.ErrSandboxUnavailable)
+		return sandbox.Response{}, fmt.Errorf("%w: %w: mcp executor is not configured", sandbox.ErrToolNotDispatched, sandbox.ErrSandboxUnavailable)
 	}
 	target := req.MCP
 	if target == nil || target.UserID == uuid.Nil || target.ServerID == uuid.Nil || strings.TrimSpace(target.OriginalName) == "" {
@@ -110,7 +110,7 @@ func (e *MCPExecutor) ExecuteMCP(ctx context.Context, req sandbox.Request, idemp
 		if errors.Is(err, biz.ErrResourceNotFound) {
 			return sandbox.Response{}, fmt.Errorf("%w: %v", ErrTargetNotFound, target.ServerID)
 		}
-		return sandbox.Response{}, fmt.Errorf("%w: load mcp server: %v", sandbox.ErrSandboxUnavailable, err)
+		return sandbox.Response{}, fmt.Errorf("%w: %w: load mcp server: %v", sandbox.ErrToolNotDispatched, sandbox.ErrSandboxUnavailable, err)
 	}
 	if live.Status != "enabled" {
 		return sandbox.Response{}, fmt.Errorf("%w: mcp server is disabled", ErrTargetForbidden)
@@ -128,7 +128,7 @@ func (e *MCPExecutor) ExecuteMCP(ctx context.Context, req sandbox.Request, idemp
 	if live.AuthType != "none" && len(credential.Encrypted) > 0 {
 		plaintext, err := e.opener.Open(credential.KeyVersion, credential.Encrypted)
 		if err != nil {
-			return sandbox.Response{}, fmt.Errorf("%w: decrypt mcp credential failed", sandbox.ErrSandboxUnavailable)
+			return sandbox.Response{}, fmt.Errorf("%w: %w: decrypt mcp credential failed", sandbox.ErrToolNotDispatched, sandbox.ErrSandboxUnavailable)
 		}
 		secret = string(plaintext)
 		for index := range plaintext {
@@ -139,7 +139,7 @@ func (e *MCPExecutor) ExecuteMCP(ctx context.Context, req sandbox.Request, idemp
 	timeout := e.effectiveTimeout(req.TimeoutMS, live.ToolTimeouts, target.OriginalName)
 	client, err := e.clientFactory(live.Endpoint, headers, timeout, e.allowPrivate)
 	if err != nil {
-		return sandbox.Response{}, fmt.Errorf("%w: init mcp client: %v", sandbox.ErrSandboxUnavailable, err)
+		return sandbox.Response{}, fmt.Errorf("%w: %w: init mcp client: %v", sandbox.ErrToolNotDispatched, sandbox.ErrSandboxUnavailable, err)
 	}
 	defer client.CloseIdleConnections()
 
@@ -158,10 +158,10 @@ func (e *MCPExecutor) ExecuteMCP(ctx context.Context, req sandbox.Request, idemp
 		if errors.Is(err, mcp.ErrToolOutcomeUnknown) || errors.Is(err, context.DeadlineExceeded) {
 			return sandbox.Response{}, fmt.Errorf("%w: %w: %v", sandbox.ErrToolOutcomeUnknown, sandbox.ErrSandboxUnavailable, err)
 		}
-		if errors.Is(err, mcp.ErrToolBusiness) {
-			return sandbox.Response{ErrorCode: "tool_business_error", Message: "MCP 工具返回业务错误"}, nil
+		if errors.Is(err, mcp.ErrToolBusiness) || errors.Is(err, mcp.ErrRPC) {
+			return sandbox.Response{ErrorCode: "tool_business_error", Message: "MCP 工具返回业务或参数错误"}, nil
 		}
-		return sandbox.Response{}, fmt.Errorf("%w: mcp call failed: %v", sandbox.ErrSandboxUnavailable, err)
+		return sandbox.Response{}, fmt.Errorf("%w: %w: mcp call failed: %v", sandbox.ErrToolNotDispatched, sandbox.ErrSandboxUnavailable, err)
 	}
 
 	payload := map[string]any{"content": result.Content, "is_error": result.IsError}
@@ -170,7 +170,8 @@ func (e *MCPExecutor) ExecuteMCP(ctx context.Context, req sandbox.Request, idemp
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return sandbox.Response{}, fmt.Errorf("%w: encode mcp output: %v", sandbox.ErrSandboxUnavailable, err)
+		// 工具已在远端 MCP 执行完毕，结果序列化失败必须按副作用未知进入对账。
+		return sandbox.Response{}, fmt.Errorf("%w: %w: encode mcp output: %v", sandbox.ErrToolOutcomeUnknown, sandbox.ErrSandboxUnavailable, err)
 	}
 	if int64(len(encoded)) > e.maxResponseBytes {
 		return sandbox.Response{}, fmt.Errorf("%w: %w", sandbox.ErrToolOutcomeUnknown, sandbox.ErrResponseTooLarge)
@@ -187,18 +188,20 @@ func (e *MCPExecutor) ExecuteMCP(ctx context.Context, req sandbox.Request, idemp
 
 func (e *MCPExecutor) effectiveTimeout(requestedMS int64, toolTimeouts map[string]int, toolName string) time.Duration {
 	timeout := e.defaultTimeout
-	// 若管理台为该工具配置了更长的前缀覆盖超时，放宽上限至该值。
+	// 先确定性地选出最长匹配前缀，再与默认超时比较，彻底消除 Go map 随机遍历顺序带来的非确定性。
 	longest := -1
+	bestSeconds := 0
 	for prefix, seconds := range toolTimeouts {
-		if seconds <= 0 || len(prefix) <= longest {
+		if seconds <= 0 || !strings.HasPrefix(toolName, prefix) {
 			continue
 		}
-		if strings.HasPrefix(toolName, prefix) {
+		if len(prefix) > longest {
 			longest = len(prefix)
-			if override := time.Duration(seconds) * time.Second; override > timeout {
-				timeout = override
-			}
+			bestSeconds = seconds
 		}
+	}
+	if bestSeconds > 0 {
+		timeout = time.Duration(bestSeconds) * time.Second
 	}
 	if requestedMS > 0 {
 		if requested := time.Duration(requestedMS) * time.Millisecond; requested > 0 && requested < timeout {

@@ -151,7 +151,7 @@ func (r *SessionRepository) ListSessions(ctx context.Context, userID uuid.UUID, 
 	limit = NormalizeLimit(limit)
 	var records []sessionModel
 	err = WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
-		query := tx.Where("user_id = ? AND parent_session_id IS NULL", userID)
+		query := tx.Where("user_id = ? AND parent_session_id IS NULL AND NOT feishu_group_projection", userID)
 		if decoded.ID != uuid.Nil {
 			query = query.Where("(created_at < ? OR (created_at = ? AND id < ?))", decoded.CreatedAt, decoded.CreatedAt, decoded.ID)
 		}
@@ -182,7 +182,7 @@ func (r *SessionRepository) ListSessionsActiveSince(ctx context.Context, userID 
 	}
 	var records []sessionModel
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
-		return tx.Where("user_id = ? AND status = ? AND last_message_at >= ?", userID, biz.SessionActive, since).
+		return tx.Where("user_id = ? AND status = ? AND NOT feishu_group_projection AND last_message_at >= ?", userID, biz.SessionActive, since).
 			Order("last_message_at DESC").Limit(limit).Find(&records).Error
 	})
 	if err != nil {
@@ -275,6 +275,12 @@ func (r *SessionRepository) BindSessionAgent(ctx context.Context, userID, sessio
 
 // AppendMessage 在同一事务内写入消息、推进会话最近消息时间与版本，并追加审计事件。
 func (r *SessionRepository) AppendMessage(ctx context.Context, message biz.Message, event biz.OutboxEvent) (biz.Message, error) {
+	return r.AppendMessageWithAttachments(ctx, message, event, nil)
+}
+
+// AppendMessageWithAttachments 在单个事务内原子写入消息、绑定附件、推进会话版本并追加审计事件，
+// 防止消息已落库但附件绑定失败产生孤儿消息或部分绑定状态。
+func (r *SessionRepository) AppendMessageWithAttachments(ctx context.Context, message biz.Message, event biz.OutboxEvent, attachmentIDs []uuid.UUID) (biz.Message, error) {
 	toolCalls, err := json.Marshal(message.ToolCalls)
 	if message.ToolCalls == nil {
 		toolCalls = []byte("[]")
@@ -291,6 +297,17 @@ func (r *SessionRepository) AppendMessage(ctx context.Context, message biz.Messa
 	err = WithScope(ctx, r.db, Scope{UserID: message.UserID}, func(tx *gorm.DB) error {
 		if err := tx.Create(&record).Error; err != nil {
 			return err
+		}
+		if len(attachmentIDs) > 0 {
+			bound := tx.Model(&attachmentModel{}).
+				Where("user_id = ? AND session_id = ? AND message_id IS NULL AND id IN ?", message.UserID, message.SessionID, attachmentIDs).
+				Update("message_id", record.ID)
+			if bound.Error != nil {
+				return bound.Error
+			}
+			if bound.RowsAffected != int64(len(attachmentIDs)) {
+				return fmt.Errorf("%w: attachments are missing or already bound to a message", biz.ErrResourceConflict)
+			}
 		}
 		result := tx.Model(&sessionModel{}).Where("id = ? AND user_id = ? AND status = ?", message.SessionID, message.UserID, biz.SessionActive).
 			Updates(map[string]any{"last_message_at": now, "updated_at": now, "version": gorm.Expr("version + 1")})
@@ -435,12 +452,12 @@ func (r *SessionRepository) ListMessages(ctx context.Context, userID, sessionID 
 	return page, nil
 }
 
-// CountSessions 统计当前用户未删除的会话总数。
+// CountSessions 统计当前用户未删除的普通会话总数（排除一次性飞书群聊投影会话，避免 @ 机器人耗尽会话配额）。
 func (r *SessionRepository) CountSessions(ctx context.Context, userID uuid.UUID) (int64, error) {
 	var count int64
 	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
 		return tx.Model(&sessionModel{}).
-			Where("user_id = ? AND parent_session_id IS NULL AND status <> ?", userID, biz.SessionDeleted).
+			Where("user_id = ? AND parent_session_id IS NULL AND NOT feishu_group_projection AND status <> ?", userID, biz.SessionDeleted).
 			Count(&count).Error
 	})
 	if err != nil {

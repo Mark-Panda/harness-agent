@@ -451,3 +451,67 @@ func TestServerAndMCPExecutorErrorBranches(t *testing.T) {
 		t.Fatalf("oversize mcp response = %d, want 504", code)
 	}
 }
+
+type fakeFullLifecycleRunner struct {
+	fakeLifecycleRunner
+	cleanedRuns []uuid.UUID
+	renewedSess []uuid.UUID
+	cleanupErr  error
+	renewErr    error
+}
+
+func (f *fakeFullLifecycleRunner) CleanupRunBackgroundCommands(_ context.Context, _, _, runID uuid.UUID) error {
+	f.cleanedRuns = append(f.cleanedRuns, runID)
+	return f.cleanupErr
+}
+
+func (f *fakeFullLifecycleRunner) RenewSession(_ context.Context, _, sessionID uuid.UUID) error {
+	f.renewedSess = append(f.renewedSess, sessionID)
+	return f.renewErr
+}
+
+func TestServerCleanupBGAndRenew(t *testing.T) {
+	runner := &fakeFullLifecycleRunner{fakeLifecycleRunner: fakeLifecycleRunner{skillScripts: true}}
+	srv, err := NewServer(Config{Token: "tok", Runner: runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	client, err := sandbox.NewClient(sandbox.Config{
+		Endpoint: ts.URL, Token: "tok", AllowInsecure: true, SkillScripts: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, sid, rid := uuid.New(), uuid.New(), uuid.New()
+	if err := client.CleanupRunBackgroundCommands(context.Background(), uid, sid, rid); err != nil {
+		t.Fatalf("CleanupRunBackgroundCommands: %v", err)
+	}
+	if err := client.RenewSession(context.Background(), uid, sid); err != nil {
+		t.Fatalf("RenewSession: %v", err)
+	}
+	if len(runner.cleanedRuns) != 1 || runner.cleanedRuns[0] != rid {
+		t.Fatalf("cleanedRuns = %v", runner.cleanedRuns)
+	}
+	if len(runner.renewedSess) != 1 || runner.renewedSess[0] != sid {
+		t.Fatalf("renewedSess = %v", runner.renewedSess)
+	}
+	// 缺少必填字段返回 400。
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/cleanup-bg", `{"user_id":"` + uid.String() + `"}`},
+		{"/renew", `{"user_id":"` + uid.String() + `"}`},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s invalid body = %v, %v", tc.path, resp, err)
+		}
+		_ = resp.Body.Close()
+	}
+}

@@ -23,6 +23,10 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 )
 
+// HeaderOutcome 由 Sandbox Runner 在明确“工具尚未派发/无副作用”的 5xx 错误上返回 "known"，
+// 避免客户端把凭据失败、MCP 401/429/参数拒绝等确定未执行的错误误判为 ErrToolOutcomeUnknown。
+const HeaderOutcome = "X-Harness-Outcome"
+
 // 错误分类，供上层决定失败回填或人工对账。
 var (
 	// ErrInvalidConfig 配置缺失或不安全。
@@ -31,6 +35,8 @@ var (
 	ErrSandboxUnavailable = fmt.Errorf("sandbox runner is unavailable")
 	// ErrResponseTooLarge Sandbox 响应超过允许大小。
 	ErrResponseTooLarge = fmt.Errorf("sandbox response exceeds the size limit")
+	// ErrToolNotDispatched 表示工具在派发到目标前即被明确拒绝或失败，确定未产生副作用。
+	ErrToolNotDispatched = fmt.Errorf("sandbox tool was not dispatched")
 	// ErrToolOutcomeUnknown 表示 Runner 可能已经执行工具，但客户端没有拿到结果。
 	ErrToolOutcomeUnknown = fmt.Errorf("sandbox tool outcome unknown")
 )
@@ -124,12 +130,31 @@ type LifecycleRunner interface {
 	Close(ctx context.Context) error
 }
 
+// SessionRenewer 是可选的会话沙箱续期端口，供等待人工审批等长暂停期间保活工作区容器。
+type SessionRenewer interface {
+	// RenewSession 为已存在的会话沙箱续期 TTL；沙箱不存在时静默返回 nil，绝不新建容器。
+	RenewSession(ctx context.Context, userID, sessionID uuid.UUID) error
+}
+
 // ReleaseRequest 是 Runner `/release` 接口请求体：省略 session_id 表示释放该用户的全部沙箱。
 type ReleaseRequest struct {
 	// UserID 待释放沙箱所属用户。
 	UserID uuid.UUID `json:"user_id"`
 	// SessionID 可选会话；为空时释放用户全部沙箱。
 	SessionID *uuid.UUID `json:"session_id,omitempty"`
+}
+
+// CleanupBackgroundRequest 是 Runner `/cleanup-bg` 接口请求体：按 run_id 清理残留后台进程。
+type CleanupBackgroundRequest struct {
+	UserID    uuid.UUID  `json:"user_id"`
+	SessionID *uuid.UUID `json:"session_id,omitempty"`
+	RunID     uuid.UUID  `json:"run_id"`
+}
+
+// RenewRequest 是 Runner `/renew` 接口请求体：按 (user_id, session_id) 续期已有沙箱。
+type RenewRequest struct {
+	UserID    uuid.UUID `json:"user_id"`
+	SessionID uuid.UUID `json:"session_id"`
 }
 
 // Config 是 Sandbox 客户端配置。
@@ -193,7 +218,7 @@ func NewClient(config Config) (*Client, error) {
 		endpoint: endpoint, token: config.Token, timeout: config.Timeout, acquireGrace: config.AcquireGrace,
 		maxResponseBytes: config.MaxResponseBytes, skillScripts: config.SkillScripts,
 		httpClient: &http.Client{
-			Timeout:   config.Timeout,
+			// 每次请求由独立的 callContext 精确控制超时，避免固定 Client.Timeout 截断长工具或冷启动宽限。
 			Transport: transport,
 			// 不跟随 3xx：返回原始响应，由状态码校验拒绝。
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -230,6 +255,11 @@ func safeDialContext(ctx context.Context, network, address string) (net.Conn, er
 	return nil, lastErr
 }
 
+var sandboxAWSIPv6IMDS = func() *net.IPNet {
+	_, network, _ := net.ParseCIDR("fd00:ec2::/32")
+	return network
+}()
+
 // blockedSandboxAddress 判断地址是否属于云元数据、链路本地、组播或未指定地址。
 // 私网与回环地址允许，以支持内网/本地部署的 Sandbox Runner。
 func blockedSandboxAddress(ip net.IP) bool {
@@ -239,8 +269,11 @@ func blockedSandboxAddress(ip net.IP) bool {
 	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 		return true
 	}
-	// 常见云厂商元数据地址（阿里云 100.100.100.200 不在链路本地网段内）。
+	// 常见云厂商元数据地址（阿里云 100.100.100.200、AWS IPv6 IMDS fd00:ec2::/32）。
 	if ip.Equal(net.ParseIP("100.100.100.200")) {
+		return true
+	}
+	if sandboxAWSIPv6IMDS != nil && sandboxAWSIPv6IMDS.Contains(ip) {
 		return true
 	}
 	return ip.Equal(net.IPv4bcast)
@@ -268,12 +301,19 @@ func (c *Client) Execute(ctx context.Context, request Request) (Response, error)
 	} else if strings.TrimSpace(request.Tool) == "" && request.SkillScript == nil {
 		return Response{}, fmt.Errorf("%w: tool is required", ErrInvalidConfig)
 	}
-	timeout := c.timeout
+	maxTimeout := c.timeout + c.acquireGrace
+	if maxTimeout < 10*time.Minute {
+		maxTimeout = 10 * time.Minute
+	}
+	timeout := c.timeout + c.acquireGrace
 	if request.TimeoutMS > 0 {
-		// Runner 侧工具超时从沙箱就绪后计时，客户端需额外预留冷启动时间，整体仍受 c.timeout 约束。
+		// Runner 侧工具超时从沙箱就绪后计时，客户端额外预留冷启动宽限，不再被默认 60s 强行截断。
 		requested := time.Duration(request.TimeoutMS)*time.Millisecond + c.acquireGrace
-		if requested > 0 && requested < timeout {
+		if requested > 0 {
 			timeout = requested
+			if timeout > maxTimeout {
+				timeout = maxTimeout
+			}
 		}
 	}
 	callContext, cancel := context.WithTimeout(ctx, timeout)
@@ -296,16 +336,19 @@ func (c *Client) Execute(ctx context.Context, request Request) (Response, error)
 		httpRequest.Header.Set("Idempotency-Key", key)
 	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
+	// 只读后台轮询（shell_bg_poll）无外部副作用，网络超时或 5xx 不应触发人工对账。
+	readOnlyPoll := request.MCP == nil && request.SkillScript == nil && strings.TrimSpace(request.Tool) == "shell_bg_poll"
 	response, err := c.httpClient.Do(httpRequest)
 	if err != nil {
-		if connected.Load() {
+		if connected.Load() && !readOnlyPoll {
 			return Response{}, fmt.Errorf("%w: %w: %v", ErrToolOutcomeUnknown, ErrSandboxUnavailable, err)
 		}
 		return Response{}, fmt.Errorf("%w: %v", ErrSandboxUnavailable, err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if response.StatusCode >= 500 || response.StatusCode == http.StatusRequestTimeout {
+		outcomeKnown := strings.EqualFold(strings.TrimSpace(response.Header.Get(HeaderOutcome)), "known")
+		if !readOnlyPoll && !outcomeKnown && (response.StatusCode >= 500 || response.StatusCode == http.StatusRequestTimeout) {
 			return Response{}, fmt.Errorf("%w: %w: status %d", ErrToolOutcomeUnknown, ErrSandboxUnavailable, response.StatusCode)
 		}
 		return Response{}, fmt.Errorf("%w: status %d", ErrSandboxUnavailable, response.StatusCode)
@@ -384,4 +427,63 @@ func (c *Client) release(ctx context.Context, request ReleaseRequest) error {
 	return nil
 }
 
-var _ LifecycleRunner = (*Client)(nil)
+// CleanupRunBackgroundCommands 请求 HTTP Runner 清理指定 Run 在沙箱内遗留的后台进程。
+// 旧版 Runner 未实现 /cleanup-bg（返回 404/405）时静默降级，不阻断主流程。
+func (c *Client) CleanupRunBackgroundCommands(ctx context.Context, userID, sessionID, runID uuid.UUID) error {
+	if c == nil || !c.skillScripts || userID == uuid.Nil || runID == uuid.Nil {
+		return nil
+	}
+	var sessionPtr *uuid.UUID
+	if sessionID != uuid.Nil {
+		s := sessionID
+		sessionPtr = &s
+	}
+	return c.postLifecycleOptional(ctx, "/cleanup-bg", CleanupBackgroundRequest{
+		UserID: userID, SessionID: sessionPtr, RunID: runID,
+	})
+}
+
+// RenewSession 请求 HTTP Runner 为等待审批中的已有会话沙箱续期 TTL。
+func (c *Client) RenewSession(ctx context.Context, userID, sessionID uuid.UUID) error {
+	if c == nil || !c.skillScripts || userID == uuid.Nil || sessionID == uuid.Nil {
+		return nil
+	}
+	return c.postLifecycleOptional(ctx, "/renew", RenewRequest{
+		UserID: userID, SessionID: sessionID,
+	})
+}
+
+func (c *Client) postLifecycleOptional(ctx context.Context, path string, body any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("%w: encode %s request", ErrInvalidConfig, path)
+	}
+	callContext, cancel := context.WithTimeout(ctx, min(c.timeout, 15*time.Second))
+	defer cancel()
+	httpRequest, err := http.NewRequestWithContext(callContext, http.MethodPost, c.endpoint+path, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("%w: build %s request", ErrInvalidConfig, path)
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Authorization", "Bearer "+c.token)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
+	response, err := c.httpClient.Do(httpRequest)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSandboxUnavailable, err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, c.maxResponseBytes))
+	if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("%w: %s status %d", ErrSandboxUnavailable, path, response.StatusCode)
+	}
+	return nil
+}
+
+var (
+	_ LifecycleRunner   = (*Client)(nil)
+	_ BackgroundCleaner = (*Client)(nil)
+	_ SessionRenewer    = (*Client)(nil)
+)

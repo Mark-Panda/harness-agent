@@ -109,6 +109,13 @@ interface PendingAttachment {
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE = 5;
 
+interface LiveTodoItem {
+  id: string;
+  content: string;
+  status: string;
+  note?: string;
+}
+
 interface TimelineEntry {
   key: string;
   label: string;
@@ -226,6 +233,10 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
   const activeRunID = useRef<string | null>(null);
   useLayoutEffect(() => { activeRunID.current = activeRun?.id ?? null; }, [activeRun?.id]);
   const [liveMessages, setLiveMessages] = useState<LiveMessage[]>([]);
+  const [liveTodos, setLiveTodos] = useState<LiveTodoItem[]>([]);
+  const [wrapupReason, setWrapupReason] = useState<"deadline" | "stall" | null>(null);
+  const [steering, setSteering] = useState(false);
+  const hydratedSummaryRunID = useRef<string | null>(null);
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
   const [connection, setConnection] = useState<"idle" | "connecting" | "streaming" | "reconnecting" | "closed">("idle");
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -284,14 +295,60 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
 
   // 页面刷新或重新进入会话时，从最近 Run 列表恢复仍在执行的 Run，继续订阅 SSE。
   useEffect(() => {
-    if (activeRun) {
-      return;
-    }
-    const current = runs.data?.items.find((run) => !isTerminal(run.status));
-    if (current) {
-      setActiveRun(current);
+    const items = runs.data?.items ?? [];
+    if (!activeRun) {
+      const current = items.find((run) => !isTerminal(run.status));
+      if (current) {
+        setActiveRun(current);
+      }
     }
   }, [activeRun, runs.data]);
+
+  const latestSummaryRun = activeRun ?? runs.data?.items?.[0] ?? null;
+  const latestSummaryRunID = latestSummaryRun?.id ?? "";
+  const latestSummaryRunStatus = latestSummaryRun?.status ?? "";
+
+  // 若最近 Run 已进入终态，回填其最终任务清单与优雅收尾状态，支持刷新查看与一键续跑。
+  // 依赖稳定标量 (id, status) 并在请求真正完成后才写入 hydratedSummaryRunID，
+  // 避免并发 runs.data 刷新取消在途请求或瞬时网络错误导致任务清单与续跑横幅永久丢失。
+  useEffect(() => {
+    if (!latestSummaryRunID || !isTerminal(latestSummaryRunStatus) || hydratedSummaryRunID.current === latestSummaryRunID) {
+      return;
+    }
+    let disposed = false;
+    void requestJSON<{ items: Array<{ event_type: string; payload?: Record<string, unknown> }> }>(
+      `/api/v1/runs/${latestSummaryRunID}/events?format=json&types=run.todo_updated,run.deadline_wrapup,run.stall_stopped`,
+    ).then((res) => {
+      if (disposed) return;
+      hydratedSummaryRunID.current = latestSummaryRunID;
+      let restoredTodos: LiveTodoItem[] = [];
+      let restoredWrapup: "deadline" | "stall" | null = null;
+      for (const ev of res.items ?? []) {
+        const payload = ev.payload ?? {};
+        if (ev.event_type === "run.todo_updated" && Array.isArray(payload.todos)) {
+          restoredTodos = payload.todos
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+            .map((item, idx) => ({
+              id: typeof item.id === "string" && item.id ? item.id : String(idx + 1),
+              content: typeof item.content === "string" ? item.content : "",
+              status: typeof item.status === "string" ? item.status : "pending",
+              note: typeof item.note === "string" ? item.note : undefined,
+            }));
+        } else if (ev.event_type === "run.deadline_wrapup") {
+          restoredWrapup = "deadline";
+        } else if (ev.event_type === "run.stall_stopped") {
+          restoredWrapup = "stall";
+        }
+      }
+      if (restoredTodos.length > 0) setLiveTodos(restoredTodos);
+      if (restoredWrapup) setWrapupReason(restoredWrapup);
+    }).catch(() => {
+      // 终态控制面事件回填失败不阻断对话浏览，不写 hydratedSummaryRunID 以便后续重试。
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [latestSummaryRunID, latestSummaryRunStatus]);
 
   const agent = useMemo(() => {
     const target = session.data?.agent_id;
@@ -327,6 +384,8 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
     if (streamCursor.current.runID !== runID) {
       streamCursor.current = { runID, seq: 0 };
       setLiveMessages([]);
+      setLiveTodos([]);
+      setWrapupReason(null);
       setLiveUntilReload(null);
       setTimeline([]);
       setApprovals([]);
@@ -448,6 +507,90 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
           break;
         case "context.degraded":
           pushTimeline({ key: `${event.seq}:${event.event}`, label: "上下文已降级", detail: JSON.stringify(payload.components ?? payload), tone: "warning" });
+          break;
+        case "run.compacted":
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: `上下文已自动压缩（第 ${String(payload.compaction_no ?? 1)} 次）`,
+            detail: `Token ${String(payload.before_tokens ?? "—")} → ${String(payload.after_tokens ?? "—")} · 折叠 ${String(payload.covered_messages ?? 0)} 条消息`,
+            tone: "info",
+          });
+          break;
+        case "run.todo_updated": {
+          if (!cancelled && Array.isArray(payload.todos)) {
+            const parsed = payload.todos
+              .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+              .map((item, idx) => ({
+                id: typeof item.id === "string" && item.id ? item.id : String(idx + 1),
+                content: typeof item.content === "string" ? item.content : "",
+                status: typeof item.status === "string" ? item.status : "pending",
+                note: typeof item.note === "string" ? item.note : undefined,
+              }));
+            setLiveTodos(parsed);
+          }
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "任务清单已更新",
+            detail: `已完成 ${String(payload.completed ?? 0)} / ${String(payload.total ?? 0)}`,
+            tone: "info",
+          });
+          break;
+        }
+        case "run.stall_warning":
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "检测到连续无进展，已触发反思",
+            detail: `连续停滞 ${String(payload.stalled_rounds ?? "—")} 轮`,
+            tone: "warning",
+          });
+          break;
+        case "run.stall_stopped":
+          if (!cancelled) setWrapupReason("stall");
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "连续无进展，自动收尾总结",
+            detail: `连续停滞 ${String(payload.stalled_rounds ?? "—")} 轮`,
+            tone: "warning",
+          });
+          break;
+        case "run.deadline_wrapup":
+          if (!cancelled) setWrapupReason("deadline");
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "临近时间预算上限，开始优雅收尾总结",
+            tone: "warning",
+          });
+          break;
+        case "run.steered":
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "已追加运行中引导指令",
+            detail: asString(payload.instruction) ?? undefined,
+            tone: "info",
+          });
+          break;
+        case "run.steer_applied":
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: `模型已拾取 ${String(payload.count ?? 1)} 条运行中引导`,
+            tone: "success",
+          });
+          break;
+        case "subagent.started":
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "启动只读研究子代理",
+            detail: asString(payload.question) ?? undefined,
+            tone: "info",
+          });
+          break;
+        case "subagent.completed":
+          pushTimeline({
+            key: `${event.seq}:${event.event}`,
+            label: "研究子代理已完成",
+            detail: `步数 ${String(payload.steps ?? "—")} · Token ${String(payload.total_tokens ?? "—")}`,
+            tone: asString(payload.status) === "completed" ? "success" : "warning",
+          });
           break;
         case "run.completed":
           pushTimeline({ key: `${event.seq}:${event.event}`, label: "处理完成", detail: `总 Token ${String(payload.total_tokens ?? "—")}`, tone: "success" });
@@ -640,11 +783,11 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
     }
   };
 
-  const send = async () => {
+  const send = async (overrideContent?: string) => {
     if (sendingRef.current || runActive || !canRun) return;
-    const attachments = pendingAttachmentsRef.current;
+    const attachments = overrideContent !== undefined ? [] : pendingAttachmentsRef.current;
     const attachmentIDs = attachments.flatMap((item) => item.status === "ready" && item.id ? [item.id] : []);
-    const content = draft.trim();
+    const content = (overrideContent ?? draft).trim();
     if (!pendingRun && !content && attachments.length === 0) return;
     if (!pendingRun && attachments.some((item) => item.status !== "ready")) {
       setSendError("请等待上传完成，或移除上传失败的附件。");
@@ -671,8 +814,10 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
         }, request.key);
         messageRequest.current = null;
         setSentMessages((current) => [...current, message]);
-        setDraft("");
-        updateAttachments(() => []);
+        if (overrideContent === undefined) {
+          setDraft("");
+          updateAttachments(() => []);
+        }
         runRequest = { messageID: message.id, key: crypto.randomUUID() };
         setPendingRun(runRequest);
         messagesReload();
@@ -692,6 +837,39 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
       sendingRef.current = false;
       setSending(false);
     }
+  };
+
+  // steer 在长任务执行或等待审批中途追加引导指令，不中断已有工作区与上下文。
+  const steer = async () => {
+    if (!activeRun || !runActive || steering) return;
+    const instruction = draft.trim();
+    if (!instruction) return;
+    setSteering(true);
+    setSendError(null);
+    setActionError(null);
+    try {
+      await mutate<Record<string, unknown>>(
+        `/api/v1/runs/${activeRun.id}/steer`,
+        "POST",
+        { instruction },
+        crypto.randomUUID(),
+      );
+      setDraft("");
+      toast.show("已发送运行中引导，助手将在下一轮立即生效", "success");
+    } catch (failure) {
+      setSendError(describeError(failure));
+    } finally {
+      setSteering(false);
+    }
+  };
+
+  // continueIncompleteRun 基于当前未完成清单一键开启续跑 Run，衔接上一轮进度。
+  const continueIncompleteRun = () => {
+    const remaining = liveTodos.filter((item) => item.status === "pending" || item.status === "in_progress");
+    const lines = remaining.length > 0
+      ? `请基于上一轮已完成的工作区状态与阶段报告继续执行，优先完成以下未完成任务：\n${remaining.map((item) => `- [#${item.id}] ${item.content}`).join("\n")}`
+      : "请基于上一轮优雅收尾时的阶段报告继续完成剩余任务。";
+    void send(lines);
   };
 
   const cancel = async () => {
@@ -935,15 +1113,19 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
     pendingAttachments.some((item) => item.status !== "ready")
     || (!draft.trim() && pendingAttachments.length === 0)
   ));
+  const hasIncompleteTodos = liveTodos.some((item) => item.status === "pending" || item.status === "in_progress");
+  const canContinueTask = !runActive && canCompose && (hasIncompleteTodos || wrapupReason !== null);
   const composerPlaceholder = session.loading || agents.loading
     ? "正在加载对话…"
     : session.data?.status === "archived"
       ? "此对话已归档"
       : !canRun
         ? "当前没有可用的助手"
-        : pendingRun
-          ? "消息已保存，重试启动后可继续"
-          : "给助手发消息…";
+        : runActive
+          ? "任务执行中：输入补充引导指令（Enter 发送，不中断当前任务）…"
+          : pendingRun
+            ? "消息已保存，重试启动后可继续"
+            : "给助手发消息…";
 
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label="会话">
@@ -1074,6 +1256,52 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
               </div>
             ) : null}
 
+            {liveTodos.length > 0 || wrapupReason ? (
+              <details open className="rounded-xl border border-line bg-paper-raised px-4 py-3">
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-medium text-ink">
+                  <span className="flex items-center gap-2">
+                    <span>{liveTodos.length > 0 ? "任务清单进度" : "阶段执行收尾"}</span>
+                    {wrapupReason ? (
+                      <Badge tone="warning">
+                        {wrapupReason === "deadline" ? "临近超时优雅收尾" : "连续停滞自动收尾"}
+                      </Badge>
+                    ) : null}
+                  </span>
+                  {liveTodos.length > 0 ? (
+                    <Badge tone="info">
+                      已完成 {liveTodos.filter((item) => item.status === "completed").length} / {liveTodos.length}
+                    </Badge>
+                  ) : null}
+                </summary>
+                {liveTodos.length > 0 ? (
+                  <ul className="mt-2.5 space-y-1.5 text-xs">
+                    {liveTodos.map((item) => (
+                      <li key={`${item.id}-${item.content}`} className="flex items-start justify-between gap-2 rounded-lg border border-line/70 bg-paper px-3 py-1.5">
+                        <div className="min-w-0">
+                          <span className="font-mono text-muted">#{item.id}</span>{" "}
+                          <span className={cn("text-ink", item.status === "completed" && "line-through text-muted")}>{item.content}</span>
+                          {item.note ? <p className="mt-0.5 text-[11px] text-muted">{item.note}</p> : null}
+                        </div>
+                        <Badge tone={item.status === "completed" ? "success" : item.status === "in_progress" ? "info" : item.status === "cancelled" ? "warning" : "neutral"}>
+                          {item.status === "completed" ? "已完成" : item.status === "in_progress" ? "进行中" : item.status === "cancelled" ? "已取消" : "待开始"}
+                        </Badge>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {canContinueTask ? (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2.5">
+                    <span className="text-xs text-muted">
+                      {hasIncompleteTodos ? "尚有未完成清单项，可直接衔接工作区继续执行。" : "可基于本轮阶段交付报告一键开启下一轮续跑。"}
+                    </span>
+                    <Button size="sm" variant="secondary" onClick={continueIncompleteRun} disabled={sending}>
+                      继续执行未完成任务
+                    </Button>
+                  </div>
+                ) : null}
+              </details>
+            ) : null}
+
             {approvalNeeded ? (
               <section aria-label="待审批操作" className="rounded-xl border border-ochre/35 bg-ochre-soft/45 p-4">
                 <h2 className="text-sm font-semibold text-ochre">需要确认的操作（{pendingApprovals.length}）</h2>
@@ -1124,7 +1352,11 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            if (!sendDisabled && !runActive) void send();
+            if (runActive) {
+              if (draft.trim() && !steering) void steer();
+              return;
+            }
+            if (!sendDisabled) void send();
           }}
           className="flex min-h-0 w-full flex-col rounded-2xl border border-line-strong bg-paper-raised p-2.5 shadow-lg transition-[border-color,box-shadow] focus-within:border-accent/55 focus-within:ring-2 focus-within:ring-accent/10 sm:p-3"
         >
@@ -1194,8 +1426,12 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 // 触屏键盘保留 Enter 换行，发送使用右侧按钮。
-                if (event.key !== "Enter" || event.shiftKey || runActive || window.matchMedia("(pointer: coarse)").matches) return;
+                if (event.key !== "Enter" || event.shiftKey || window.matchMedia("(pointer: coarse)").matches) return;
                 event.preventDefault();
+                if (runActive) {
+                  if (draft.trim() && !steering) void steer();
+                  return;
+                }
                 if (!sendDisabled) void send();
               }}
             />
@@ -1217,9 +1453,16 @@ function ChatWorkspace({ sessionId }: { sessionId: string }) {
                 <Button size="sm" variant="ghost" onClick={() => setStreamAttempt((value) => value + 1)}>重连</Button>
               ) : null}
               {runActive ? (
-                <Button size="sm" variant="secondary" loading={cancelling} aria-label="停止本轮" title="停止本轮" className="size-10 rounded-xl px-0" onClick={() => void cancel()}>
-                  {cancelling ? null : <Icon name="stop" className="size-5" />}
-                </Button>
+                <>
+                  {draft.trim() ? (
+                    <Button size="sm" type="submit" loading={steering} disabled={steering} aria-label="追加运行中引导" title="向运行中的任务追加引导指令（不中断）">
+                      追加引导
+                    </Button>
+                  ) : null}
+                  <Button size="sm" variant="secondary" loading={cancelling} aria-label="停止本轮" title="停止本轮" className="size-10 rounded-xl px-0" onClick={() => void cancel()}>
+                    {cancelling ? null : <Icon name="stop" className="size-5" />}
+                  </Button>
+                </>
               ) : (
                 <Button size="sm" type="submit" loading={sending} disabled={sendDisabled} aria-label={pendingRun ? "重试启动" : "发送"} title={pendingRun ? "重试启动" : "发送"} className={cn("h-10 rounded-xl", !pendingRun && "w-10 px-0")}>
                   {pendingRun ? "重试启动" : sending ? null : <Icon name="send" className="size-5" />}

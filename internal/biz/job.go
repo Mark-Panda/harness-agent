@@ -7,6 +7,19 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	// JobTypeAgentRun 是标准档位 Run 的持久化队列类型。
+	JobTypeAgentRun = "agent.run"
+	// JobTypeAgentRunLongRunning 是长程任务档位（long_running）的独立持久化队列类型，
+	// 与普通短对话在独立 Worker 协程池消费，防止长任务占满短对话协程导致饿死。
+	JobTypeAgentRunLongRunning = "agent.run.long_running"
+)
+
+// LongRunningRunEnqueuer 是 RunEnqueuer 的可选扩展端口，将 long_running 档位 Run 投递到独立队列。
+type LongRunningRunEnqueuer interface {
+	EnqueueLongRunningRun(ctx context.Context, userID, runID uuid.UUID, availableAt time.Time) error
+}
+
 // JobWriteFence 标识允许提交任务结果的租约；数据层必须在写事务内复核，不能只依赖 Worker 前置检查。
 type JobWriteFence struct {
 	// JobID 任务唯一标识。

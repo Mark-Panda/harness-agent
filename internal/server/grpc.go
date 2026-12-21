@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -68,6 +69,7 @@ func NewGRPCServer(addr string, auth AuthApplication, platform *service.Platform
 		grpc.ChainUnaryInterceptor(
 			grpcTracingUnaryInterceptor(),
 			grpcGlobalRateLimitInterceptor(cfg.limits.Global),
+			grpcIPRateLimitInterceptor(cfg.limits.IP),
 			authUnaryInterceptor(auth),
 			grpcUserRateLimitInterceptor(cfg.limits.User),
 		),
@@ -193,7 +195,34 @@ func grpcGlobalRateLimitInterceptor(limiter AuthRateLimiter) grpc.UnaryServerInt
 	return func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if limiter != nil {
 			res, err := limiter.Allow(ctx, "api_global")
-			if err != nil || !res.Allowed {
+			if err != nil {
+				return nil, status.Error(codes.Unavailable, "rate_limit_unavailable")
+			}
+			if !res.Allowed {
+				return nil, status.Error(codes.ResourceExhausted, "rate_limited")
+			}
+		}
+		return handler(ctx, request)
+	}
+}
+
+func grpcIPRateLimitInterceptor(limiter AuthRateLimiter) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, request any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if limiter != nil {
+			ip := "unknown"
+			if p, ok := peer.FromContext(ctx); ok && p != nil && p.Addr != nil {
+				host, _, err := net.SplitHostPort(p.Addr.String())
+				if err == nil && strings.TrimSpace(host) != "" {
+					ip = host
+				} else if raw := strings.TrimSpace(p.Addr.String()); raw != "" {
+					ip = raw
+				}
+			}
+			res, err := limiter.Allow(ctx, "api_ip:"+ip)
+			if err != nil {
+				return nil, status.Error(codes.Unavailable, "rate_limit_unavailable")
+			}
+			if !res.Allowed {
 				return nil, status.Error(codes.ResourceExhausted, "rate_limited")
 			}
 		}
@@ -206,7 +235,10 @@ func grpcUserRateLimitInterceptor(limiter AuthRateLimiter) grpc.UnaryServerInter
 		if limiter != nil {
 			if principal, ok := biz.PrincipalFromContext(ctx); ok {
 				res, err := limiter.Allow(ctx, "api_user:"+principal.UserID.String())
-				if err != nil || !res.Allowed {
+				if err != nil {
+					return nil, status.Error(codes.Unavailable, "rate_limit_unavailable")
+				}
+				if !res.Allowed {
 					return nil, status.Error(codes.ResourceExhausted, "rate_limited")
 				}
 			}
@@ -263,8 +295,18 @@ func grpcError(err error) error {
 		return status.Error(codes.NotFound, "resource_not_found")
 	case errors.Is(err, biz.ErrResourceConflict):
 		return status.Error(codes.Aborted, "resource_conflict")
+	case errors.Is(err, biz.ErrIdempotencyConflict):
+		return status.Error(codes.Aborted, "idempotency_conflict")
+	case errors.Is(err, biz.ErrUserSkillStatusConflict):
+		return status.Error(codes.FailedPrecondition, "user_skill_status_conflict")
+	case errors.Is(err, biz.ErrSkillSynthesisDisabled):
+		return status.Error(codes.FailedPrecondition, "synthesis_disabled")
+	case errors.Is(err, biz.ErrSkillSynthesisInProgress):
+		return status.Error(codes.Aborted, "synthesis_in_progress")
 	case errors.Is(err, biz.ErrInvalidConfig):
 		return status.Error(codes.InvalidArgument, "invalid_configuration")
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, "dependency_timeout")
 	default:
 		return status.Error(codes.Internal, "internal_error")
 	}

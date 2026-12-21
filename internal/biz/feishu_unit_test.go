@@ -121,6 +121,9 @@ func (s *feishuIdentityStub) Find(_ context.Context, _, _ string) (biz.FeishuIde
 	if s.findErr != nil {
 		return biz.FeishuIdentity{}, false, s.findErr
 	}
+	if s.err != nil {
+		return biz.FeishuIdentity{}, false, s.err
+	}
 	if s.findNotFound || s.userID == uuid.Nil {
 		return biz.FeishuIdentity{}, false, nil
 	}

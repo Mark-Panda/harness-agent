@@ -29,9 +29,8 @@ func completeText(ctx context.Context, messages []react.Message, complete textCo
 		if !errors.Is(validateErr, react.ErrReasoningOnly) {
 			return completion, validateErr
 		}
-		contextMessages = append(append([]react.Message{}, messages...), react.Message{
-			Role: react.RoleUser, Content: reasoningOnlyRetryInstruction,
-		})
+		// 合并到最后一条 user 消息而不是追加第二个连续 RoleUser，避免 DeepSeek/Kimi/Anthropic/Gemini 严格模板 400 拒绝。
+		contextMessages = mergeOrAppendTextUserMessage(messages, reasoningOnlyRetryInstruction)
 		retried, retryErr := complete(model.WithDisableThinking(ctx), contextMessages)
 		// 第二次真实请求的用量同样要返回给上层计量。
 		completion.Usage.InputTokens += retried.Usage.InputTokens
@@ -50,7 +49,7 @@ func completeText(ctx context.Context, messages []react.Message, complete textCo
 	if !react.IsLengthFinish(completion) {
 		return completion, nil
 	}
-	continued, err := complete(ctx, react.ContinuationMessages(contextMessages, completion))
+	continued, err := complete(model.WithDisableThinking(ctx), react.ContinuationMessages(contextMessages, completion))
 	if err != nil {
 		completion.Usage.InputTokens += continued.Usage.InputTokens
 		completion.Usage.OutputTokens += continued.Usage.OutputTokens
@@ -81,11 +80,27 @@ func completionFromChatResponse(response model.ChatResponse) react.Completion {
 	return completion
 }
 
+// mergeOrAppendTextUserMessage 将重试指令合并到最后一条用户消息中，避免产生连续两条 RoleUser 触发严格网关 400。
+func mergeOrAppendTextUserMessage(messages []react.Message, instruction string) []react.Message {
+	copied := make([]react.Message, len(messages))
+	copy(copied, messages)
+	if len(copied) > 0 && copied[len(copied)-1].Role == react.RoleUser {
+		last := &copied[len(copied)-1]
+		if strings.TrimSpace(last.Content) == "" {
+			last.Content = instruction
+		} else {
+			last.Content = last.Content + "\n\n" + instruction
+		}
+		return copied
+	}
+	return append(copied, react.Message{Role: react.RoleUser, Content: instruction, Ephemeral: true})
+}
+
 // chatMessagesFromReact 将文本专用上下文转换为 OpenAI-compatible 消息。
 func chatMessagesFromReact(messages []react.Message) []model.ChatMessage {
 	result := make([]model.ChatMessage, 0, len(messages))
 	for _, message := range messages {
-		converted := model.ChatMessage{Role: string(message.Role), Content: message.Content, ToolCallID: message.ToolCallID}
+		converted := model.ChatMessage{Role: string(message.Role), Name: message.Name, Content: message.Content, ToolCallID: message.ToolCallID}
 		for _, call := range message.ToolCalls {
 			converted.ToolCalls = append(converted.ToolCalls, model.ChatToolCall{
 				ID: call.ID, Type: "function", Function: model.ChatFunction{Name: call.Name, Arguments: string(call.Arguments)},

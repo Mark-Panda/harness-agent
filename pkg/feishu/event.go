@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -306,24 +307,38 @@ func isBotMention(openID, name, botOpenID, botName string) bool {
 }
 
 // normalizeTextWithMentions 将非机器人 @ 占位符还原为「@显示名」，清理机器人与未知占位符并规范空白。
+// 按占位符长度降序构造单遍 Replacer，避免 @_user_1 先替换破坏 @_user_10 前缀或触发二次替换。
 func normalizeTextWithMentions(text string, mentions []Mention, botOpenID, botName string) string {
 	hasBotFilter := strings.TrimSpace(botOpenID) != "" || strings.TrimSpace(botName) != ""
 	if hasBotFilter && len(mentions) > 0 {
-		for _, mention := range mentions {
+		ordered := append([]Mention(nil), mentions...)
+		sort.SliceStable(ordered, func(i, j int) bool {
+			return len(strings.TrimSpace(ordered[i].Key)) > len(strings.TrimSpace(ordered[j].Key))
+		})
+		pairs := make([]string, 0, len(ordered)*2)
+		seen := make(map[string]struct{}, len(ordered))
+		for _, mention := range ordered {
 			key := strings.TrimSpace(mention.Key)
 			if key == "" {
 				continue
 			}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
 			if isBotMention(mention.OpenID, mention.Name, botOpenID, botName) {
-				text = strings.ReplaceAll(text, key, "")
+				pairs = append(pairs, key, "")
 				continue
 			}
 			name := strings.TrimSpace(mention.Name)
 			if name != "" {
-				text = strings.ReplaceAll(text, key, "@"+name)
+				pairs = append(pairs, key, "@"+name)
 			} else {
-				text = strings.ReplaceAll(text, key, "")
+				pairs = append(pairs, key, "")
 			}
+		}
+		if len(pairs) > 0 {
+			text = strings.NewReplacer(pairs...).Replace(text)
 		}
 	}
 	cleaned := mentionPlaceholder.ReplaceAllString(text, "")

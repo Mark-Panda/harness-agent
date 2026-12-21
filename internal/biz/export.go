@@ -406,6 +406,7 @@ var exportSecretPatterns = []*regexp.Regexp{
 var exportSensitiveKeys = []string{
 	"password", "passwd", "secret", "token", "authorization", "api_key", "apikey",
 	"credential", "private_key", "access_key", "refresh_token", "client_secret",
+	"cookie", "set_cookie",
 }
 
 // RedactExportText 对导出文本做二次脱敏：移除高置信凭证、带凭据的 URL 与私钥块。

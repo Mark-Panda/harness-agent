@@ -329,8 +329,11 @@ func (r *MemoryRetriever) Retrieve(ctx context.Context, userID, sessionID uuid.U
 		if rerankErr != nil {
 			r.logger.Warn("long-term memory rerank failed", "session_id", sessionID, "error", rerankErr)
 		} else if len(scores) == len(filtered) {
+			// Cross-Encoder 重排器可能返回未归一化或负值 logit；在乘以时效权重与 MMR 之前统一映射到 [0, 1]，
+			// 避免负分乘以 recencyWeight 导致“越旧得分越高”并扭曲 MMR 多样性权衡。
+			normalized := normalizeRerankScores(scores)
 			for index := range filtered {
-				filtered[index].Score = scores[index]
+				filtered[index].Score = normalized[index]
 			}
 			sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].Score > filtered[j].Score })
 		}
@@ -340,10 +343,16 @@ func (r *MemoryRetriever) Retrieve(ctx context.Context, userID, sessionID uuid.U
 	now := time.Now().UTC()
 	for _, match := range filtered {
 		id := match.VectorID.String()
+		score := match.Score
+		if score < 0 {
+			score = 0
+		} else if score > 1 {
+			score = 1
+		}
 		// 旧记忆同样语义相关时优先选择较新的内容；按 30 天半衰期衰减，
 		// 但保留至少 70% 的基础相关性，避免完全压掉长期稳定的用户偏好。
 		candidates = append(candidates, memory.VectorCandidate{
-			ID: id, Relevance: match.Score * recencyWeight(match.Metadata, now), Vector: match.Vector,
+			ID: id, Relevance: score * recencyWeight(match.Metadata, now), Vector: match.Vector,
 		})
 		byID[id] = match
 	}
@@ -356,6 +365,40 @@ func (r *MemoryRetriever) Retrieve(ctx context.Context, userID, sessionID uuid.U
 	}
 	r.logger.Info("long-term memory retrieved", "session_id", sessionID, "candidates", len(filtered), "selected", len(resultMatches))
 	return resultMatches, nil
+}
+
+// normalizeRerankScores 把重排器输出统一映射到 [0, 1]：
+// 若所有分值已在 [0, 1] 内保持原值，若包含负值或 >1 的未归一化 logit 则单调应用 sigmoid 归一化，
+// 保证顺序不变且后续乘以 recencyWeight 和 MMR 权衡始终符合数学语义。
+func normalizeRerankScores(scores []float64) []float64 {
+	result := make([]float64, len(scores))
+	needsSigmoid := false
+	for _, score := range scores {
+		if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score > 1 {
+			needsSigmoid = true
+			break
+		}
+	}
+	for i, score := range scores {
+		if math.IsNaN(score) {
+			result[i] = 0
+			continue
+		}
+		if math.IsInf(score, 1) {
+			result[i] = 1
+			continue
+		}
+		if math.IsInf(score, -1) {
+			result[i] = 0
+			continue
+		}
+		if needsSigmoid {
+			result[i] = 1.0 / (1.0 + math.Exp(-score))
+		} else {
+			result[i] = score
+		}
+	}
+	return result
 }
 
 // memoryContents 提取候选记忆文本用于 rerank。

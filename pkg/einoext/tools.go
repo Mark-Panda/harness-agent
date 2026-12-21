@@ -115,7 +115,7 @@ func (t *Tool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...to
 			return "", loopErr
 		}
 		if content != "" {
-			t.finish(ctx, spec.Name, callID, "repeated", content, "")
+			t.finish(ctx, spec.Name, callID, "repeated", content, content, "")
 			return content, nil
 		}
 	}
@@ -140,15 +140,20 @@ func (t *Tool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...to
 			status = "timeout"
 		}
 		content := toolErrorContent(status, err, output)
-		t.finish(ctx, spec.Name, callID, status, content, errorText(err))
+		t.finish(ctx, spec.Name, callID, status, content, content, errorText(err))
 		return content, nil
 	}
-	content := truncateToolOutput(string(output))
-	t.finish(ctx, spec.Name, callID, "completed", content, "")
+	rawOutput := string(output)
+	content := truncateToolOutput(rawOutput)
+	// 将未截断原始输出交给 StallGuard，避免 >64 KiB 失败 JSON 被截断成非法 JSON 后绕过失败检测。
+	t.finish(ctx, spec.Name, callID, "completed", content, rawOutput, "")
 	return content, nil
 }
 
-func (t *Tool) finish(ctx context.Context, name, callID, status, content, message string) {
+func (t *Tool) finish(ctx context.Context, name, callID, status, content, rawOutput, message string) {
+	if sg := StallGuardFromContext(ctx); sg != nil {
+		sg.RecordToolOutcomeContext(ctx, name, status, rawOutput)
+	}
 	if t.emitter != nil {
 		payload := map[string]any{"tool": name, "tool_call_id": callID, "status": status}
 		if message != "" {

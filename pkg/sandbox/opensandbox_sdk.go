@@ -38,18 +38,30 @@ type openSandboxInstance interface {
 }
 
 type sdkOpenSandboxBackend struct {
-	connCfg      opensandbox.ConnectionConfig
-	readyTimeout time.Duration
-	lifecycle    *opensandbox.LifecycleClient
+	connCfg        opensandbox.ConnectionConfig
+	readyTimeout   time.Duration
+	maxStdoutBytes int
+	maxStderrBytes int
+	lifecycle      *opensandbox.LifecycleClient
 }
 
-func newSDKOpenSandboxBackend(connCfg opensandbox.ConnectionConfig, readyTimeout time.Duration) *sdkOpenSandboxBackend {
+const (
+	defaultSDKMaxStdoutBytes = 1280 * 1024
+	defaultSDKMaxStderrBytes = 256 * 1024
+)
+
+func newSDKOpenSandboxBackend(connCfg opensandbox.ConnectionConfig, readyTimeout time.Duration, maxStdoutBytes ...int) *sdkOpenSandboxBackend {
 	options := []opensandbox.Option{}
 	if connCfg.HTTPClient != nil {
 		options = append(options, opensandbox.WithHTTPClient(connCfg.HTTPClient))
 	}
+	limit := defaultSDKMaxStdoutBytes
+	if len(maxStdoutBytes) > 0 && maxStdoutBytes[0] > limit {
+		limit = maxStdoutBytes[0]
+	}
 	return &sdkOpenSandboxBackend{
 		connCfg: connCfg, readyTimeout: readyTimeout,
+		maxStdoutBytes: limit, maxStderrBytes: defaultSDKMaxStderrBytes,
 		lifecycle: opensandbox.NewLifecycleClient(connCfg.GetBaseURL()+"/"+opensandbox.APIVersion, connCfg.GetAPIKey(), options...),
 	}
 }
@@ -59,7 +71,7 @@ func (b *sdkOpenSandboxBackend) Create(ctx context.Context, opts opensandbox.San
 	if err != nil {
 		return nil, err
 	}
-	return &sdkOpenSandboxInstance{sb: sb}, nil
+	return &sdkOpenSandboxInstance{sb: sb, maxStdoutBytes: b.maxStdoutBytes, maxStderrBytes: b.maxStderrBytes}, nil
 }
 
 func (b *sdkOpenSandboxBackend) Connect(ctx context.Context, sandboxID string) (openSandboxInstance, error) {
@@ -69,7 +81,7 @@ func (b *sdkOpenSandboxBackend) Connect(ctx context.Context, sandboxID string) (
 	if err != nil {
 		return nil, err
 	}
-	return &sdkOpenSandboxInstance{sb: sb}, nil
+	return &sdkOpenSandboxInstance{sb: sb, maxStdoutBytes: b.maxStdoutBytes, maxStderrBytes: b.maxStderrBytes}, nil
 }
 
 func (b *sdkOpenSandboxBackend) Kill(ctx context.Context, sandboxID string) error {
@@ -126,13 +138,67 @@ func (b *sdkOpenSandboxBackend) Alive(ctx context.Context, sandboxID string) (bo
 }
 
 type sdkOpenSandboxInstance struct {
-	sb *opensandbox.Sandbox
+	sb             *opensandbox.Sandbox
+	maxStdoutBytes int
+	maxStderrBytes int
 }
 
 func (i *sdkOpenSandboxInstance) ID() string { return i.sb.ID() }
 
+// RunCommand 使用 SkipAccumulation + 有界流式回调收集输出，防止容器内恶意海量 stdout/stderr 打爆宿主机内存。
 func (i *sdkOpenSandboxInstance) RunCommand(ctx context.Context, req opensandbox.RunCommandRequest) (*opensandbox.Execution, error) {
-	return i.sb.RunCommandWithOpts(ctx, req, nil)
+	stdoutLimit := i.maxStdoutBytes
+	if stdoutLimit <= 0 {
+		stdoutLimit = defaultSDKMaxStdoutBytes
+	}
+	stderrLimit := i.maxStderrBytes
+	if stderrLimit <= 0 {
+		stderrLimit = defaultSDKMaxStderrBytes
+	}
+	var (
+		stdout      []opensandbox.OutputMessage
+		stderr      []opensandbox.OutputMessage
+		stdoutBytes int
+		stderrBytes int
+	)
+	appendBounded := func(dst *[]opensandbox.OutputMessage, used *int, limit int, msg opensandbox.OutputMessage) {
+		if *used >= limit || len(msg.Text) == 0 {
+			return
+		}
+		remaining := limit - *used
+		if len(msg.Text) > remaining {
+			truncated := truncateUTF8(msg.Text, remaining)
+			// 剩余 1~3 字节不足以容纳下一个多字节 UTF-8 字符时直接封顶，
+			// 避免追加空帧导致切片无界增长或后续单字节 ASCII 乱序挤入。
+			if len(truncated) == 0 {
+				*used = limit
+				return
+			}
+			msg.Text = truncated
+			*used = limit
+			*dst = append(*dst, msg)
+			return
+		}
+		*used += len(msg.Text)
+		*dst = append(*dst, msg)
+	}
+	handlers := &opensandbox.ExecutionHandlers{
+		SkipAccumulation: true,
+		OnStdout: func(msg opensandbox.OutputMessage) error {
+			appendBounded(&stdout, &stdoutBytes, stdoutLimit, msg)
+			return nil
+		},
+		OnStderr: func(msg opensandbox.OutputMessage) error {
+			appendBounded(&stderr, &stderrBytes, stderrLimit, msg)
+			return nil
+		},
+	}
+	exec, err := i.sb.RunCommandWithOpts(ctx, req, handlers)
+	if exec != nil {
+		exec.Stdout = stdout
+		exec.Stderr = stderr
+	}
+	return exec, err
 }
 
 func (i *sdkOpenSandboxInstance) DownloadFile(ctx context.Context, remotePath string) (io.ReadCloser, error) {

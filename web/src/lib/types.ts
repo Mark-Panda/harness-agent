@@ -277,6 +277,7 @@ export interface MCPTool {
 
 export type AgentMode = "react";
 export type AgentApprovalMode = "require_approval" | "auto";
+export type AgentExecutionProfile = "standard" | "long_running";
 export type AgentStatus = "draft" | "published" | "disabled" | "archived";
 
 // FeishuBotStatus 飞书机器人启停状态。
@@ -337,6 +338,7 @@ export interface Agent {
   description: string;
   mode: AgentMode;
   approval_mode: AgentApprovalMode;
+  execution_profile?: AgentExecutionProfile;
   model_policy_id: string | null;
   model_policy_version: number | null;
   version: number;
@@ -357,6 +359,7 @@ export interface AgentInput {
   description: string;
   mode: AgentMode;
   approval_mode: AgentApprovalMode;
+  execution_profile?: AgentExecutionProfile;
   model_policy_id: string | null;
   model_policy_version: number | null;
   skill_ids: string[];
@@ -464,6 +467,7 @@ export interface AdminAgent {
   description: string;
   mode: AgentMode;
   approval_mode?: AgentApprovalMode;
+  execution_profile?: AgentExecutionProfile;
   status: AgentStatus;
   version: number;
   model_policy_id: string | null;

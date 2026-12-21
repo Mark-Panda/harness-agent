@@ -274,20 +274,20 @@ type UserSkillRepository interface {
 }
 
 const (
-	defaultMaxUserSkillsPerUser      = 50
-	defaultMaxUserSkillBytesPerUser  = 50 << 20 // 50 MiB
+	defaultMaxUserSkillsPerUser     = 50
+	defaultMaxUserSkillBytesPerUser = 50 << 20 // 50 MiB
 )
 
 // UserSkillService 实现用户级技能与提炼设置管理用例。
 type UserSkillService struct {
-	repo            UserSkillRepository
-	bundles         UserSkillBundleRepository
-	settings        UserSkillSynthesisSettingsRepository
-	policies        PolicyRepository
-	runs            SkillSynthesisRunRepository
-	trigger         SkillSynthesisJobQueue
-	maxSkills       int
-	maxBundleBytes  int64
+	repo           UserSkillRepository
+	bundles        UserSkillBundleRepository
+	settings       UserSkillSynthesisSettingsRepository
+	policies       PolicyRepository
+	runs           SkillSynthesisRunRepository
+	trigger        SkillSynthesisJobQueue
+	maxSkills      int
+	maxBundleBytes int64
 }
 
 // NewUserSkillService 构造用户技能服务。
@@ -1436,8 +1436,8 @@ func (w *SkillSynthesisWorker) handle(ctx context.Context, job Job) {
 	messageTruncatedSessions := 0
 	var latestMessageAt time.Time
 	for _, session := range sessions {
-		// 跳过禁用记忆的会话，避免提炼无效内容。
-		if session.MemoryPolicy == SessionMemoryDisabled {
+		// 跳过禁用记忆的会话与群聊会话，避免把无效或多人共享内容沉淀为个人技能。
+		if session.MemoryPolicy == SessionMemoryDisabled || session.MemoryPolicy == SessionMemoryGroup {
 			continue
 		}
 		messages, err := w.sessions.ListRecentMessages(runCtx, task.UserID, session.ID, w.config.MaxMessagesPerSession+1)
@@ -1629,8 +1629,8 @@ func groupSkillSynthesisSessions(sessions []Session, messagesBySession map[uuid.
 		if len(messages) == 0 {
 			continue
 		}
-		// 群聊共享投影会话不属于个人助手上下文，避免把群聊内容沉淀成个人技能。
-		if session.FeishuGroupProjection {
+		// 群聊共享投影会话与群聊记忆策略会话均不属于个人助手私聊上下文，避免把群聊内容沉淀成个人技能。
+		if session.FeishuGroupProjection || session.MemoryPolicy == SessionMemoryGroup {
 			skippedShared++
 			continue
 		}

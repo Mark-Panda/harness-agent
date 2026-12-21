@@ -233,18 +233,30 @@ func WithRunDeadline(deadline time.Duration) RunServiceOption {
 	}
 }
 
+// WithLongRunningRunDeadline 配置长程任务档位（execution_profile=long_running）开关与总时长上限。
+func WithLongRunningRunDeadline(enabled bool, deadline time.Duration) RunServiceOption {
+	return func(s *RunService) {
+		s.longRunningEnabled = enabled
+		if deadline > 0 {
+			s.longRunningDeadline = deadline
+		}
+	}
+}
+
 // RunService 实现 Run 创建、查询、取消与事件读取。
 type RunService struct {
-	repo      RunRepository
-	sessions  SessionRepository
-	snapshots RunSnapshotRepository
-	enqueuer  RunEnqueuer
-	steps     ExecutionStepRepository
-	approvals ToolApprovalRepository
-	budgets   BudgetChecker
-	calls     ModelCallRepository
-	clock     func() time.Time
-	deadline  time.Duration
+	repo                RunRepository
+	sessions            SessionRepository
+	snapshots           RunSnapshotRepository
+	enqueuer            RunEnqueuer
+	steps               ExecutionStepRepository
+	approvals           ToolApprovalRepository
+	budgets             BudgetChecker
+	calls               ModelCallRepository
+	clock               func() time.Time
+	deadline            time.Duration
+	longRunningEnabled  bool
+	longRunningDeadline time.Duration
 
 	creationTransaction func(context.Context, func(context.Context) error) error
 }
@@ -254,7 +266,10 @@ func NewRunService(repo RunRepository, sessions SessionRepository, options ...Ru
 	if repo == nil || sessions == nil {
 		return nil, invalid("run repository and session repository are required")
 	}
-	service := &RunService{repo: repo, sessions: sessions, clock: func() time.Time { return time.Now().UTC() }, deadline: 5 * time.Minute}
+	service := &RunService{
+		repo: repo, sessions: sessions, clock: func() time.Time { return time.Now().UTC() },
+		deadline: 5 * time.Minute, longRunningEnabled: true, longRunningDeadline: 2 * time.Hour,
+	}
 	for _, option := range options {
 		option(service)
 	}
@@ -294,9 +309,9 @@ func (s *RunService) create(ctx context.Context, principal Principal, input Crea
 	if principal.UserID == uuid.Nil {
 		return Run{}, ErrForbidden
 	}
-	// 创建前先校验每日预算，避免已超限用户继续排队产生费用；Provider 维度在 Worker 调用前校验。
+	// 创建前先校验当前用户自身每日预算（不携带尚未验权的 input.AgentID，避免跨租户预算探针）。
 	if s.budgets != nil {
-		if _, err := s.budgets.Check(ctx, principal.UserID, input.AgentID, nil); err != nil {
+		if _, err := s.budgets.Check(ctx, principal.UserID, nil, nil); err != nil {
 			return Run{}, err
 		}
 	}
@@ -328,7 +343,22 @@ func (s *RunService) create(ctx context.Context, principal Principal, input Crea
 	if err != nil {
 		return Run{}, err
 	}
-	deadline := s.clock().Add(s.deadline)
+	// Agent 归属权已在 buildRunSnapshots 内完成校验，此时再检查 Agent 维度每日预算。
+	if s.budgets != nil && input.AgentID != nil {
+		if _, err := s.budgets.Check(ctx, principal.UserID, input.AgentID, nil); err != nil {
+			return Run{}, err
+		}
+	}
+	runDeadline := s.deadline
+	if runExecutionProfileFromSnapshot(configSnapshot) == AgentExecutionLongRunning {
+		if !s.longRunningEnabled {
+			return Run{}, invalid("long_running execution profile is disabled")
+		}
+		if s.longRunningDeadline > runDeadline {
+			runDeadline = s.longRunningDeadline
+		}
+	}
+	deadline := s.clock().Add(runDeadline)
 	run := Run{
 		ID: uuid.New(), SessionID: input.SessionID, UserID: principal.UserID,
 		AgentID: input.AgentID, AgentVersion: input.AgentVersion, Mode: input.Mode,
@@ -385,7 +415,7 @@ func (s *RunService) createAndEnqueue(ctx context.Context, run Run) (Run, error)
 		return created, nil
 	}
 	if s.enqueuer != nil {
-		if err := s.enqueuer.EnqueueRun(ctx, created.UserID, created.ID, s.clock()); err != nil {
+		if err := s.enqueueRun(ctx, created); err != nil {
 			if s.creationTransaction == nil {
 				s.abortUnqueuedRun(ctx, created, err)
 			}
@@ -393,6 +423,19 @@ func (s *RunService) createAndEnqueue(ctx context.Context, run Run) (Run, error)
 		}
 	}
 	return created, nil
+}
+
+// enqueueRun 按 Run 的执行档位选择对应队列：long_running 路由至独立长程队列，避免饿死短对话。
+func (s *RunService) enqueueRun(ctx context.Context, run Run) error {
+	if s.enqueuer == nil {
+		return fmt.Errorf("%w: run queue is not configured", ErrInvalidConfig)
+	}
+	if runExecutionProfile(run) == AgentExecutionLongRunning {
+		if lrEnqueuer, ok := s.enqueuer.(LongRunningRunEnqueuer); ok {
+			return lrEnqueuer.EnqueueLongRunningRun(ctx, run.UserID, run.ID, s.clock())
+		}
+	}
+	return s.enqueuer.EnqueueRun(ctx, run.UserID, run.ID, s.clock())
 }
 
 // abortUnqueuedRun 在 Run 入队失败时做补偿：把 Run 推进到失败终态。
@@ -653,7 +696,7 @@ func (s *RunService) Enqueue(ctx context.Context, principal Principal, runID uui
 	if s.enqueuer == nil {
 		return fmt.Errorf("%w: run queue is not configured", ErrInvalidConfig)
 	}
-	return s.enqueuer.EnqueueRun(ctx, principal.UserID, runID, s.clock())
+	return s.enqueueRun(ctx, run)
 }
 
 // Replay 重新投递卡在 queued/running 的 Run 任务，支持 failed/dead Job 的人工重放。
@@ -744,7 +787,7 @@ func (s *RunService) ResumeAfterPause(ctx context.Context, principal Principal, 
 	if s.enqueuer == nil {
 		return Run{}, fmt.Errorf("%w: run queue is not configured", ErrInvalidConfig)
 	}
-	if err := s.enqueuer.EnqueueRun(ctx, principal.UserID, runID, s.clock()); err != nil {
+	if err := s.enqueueRun(ctx, run); err != nil {
 		return Run{}, err
 	}
 	return run, nil
@@ -800,6 +843,46 @@ func (s *RunService) Cancel(ctx context.Context, principal Principal, runID uuid
 		return Run{}, ErrForbidden
 	}
 	return s.repo.CancelRunAndDenyPendingApprovals(ctx, principal.UserID, runID, s.clock())
+}
+
+const maxSteersPerRun = 32
+
+// Steer 在 Run 执行或等待审批中途注入用户追加指令，写入持久化 run.steered 事件，
+// Worker 将在下一轮模型调用前自动拾取并纳入上下文锚点，跨审批暂停与崩溃恢复均有效。
+func (s *RunService) Steer(ctx context.Context, principal Principal, runID uuid.UUID, rawInstruction string) (RunEvent, error) {
+	if principal.UserID == uuid.Nil {
+		return RunEvent{}, ErrForbidden
+	}
+	instruction := strings.TrimSpace(rawInstruction)
+	if instruction == "" || len([]rune(instruction)) > 4000 {
+		return RunEvent{}, invalid("steer instruction must contain 1-4000 characters")
+	}
+	run, err := s.repo.GetRun(ctx, principal.UserID, runID)
+	if err != nil {
+		return RunEvent{}, err
+	}
+	if RunSettled(run.Status) {
+		return RunEvent{}, fmt.Errorf("%w: run is already settled", ErrResourceConflict)
+	}
+	if filtered, ok := s.repo.(runEventTypeLister); ok {
+		existingSteers, err := filtered.ListEventsByTypes(ctx, principal.UserID, runID, 0, maxSteersPerRun+1, []string{"run.steered"})
+		if err != nil {
+			return RunEvent{}, err
+		}
+		if len(existingSteers) >= maxSteersPerRun {
+			return RunEvent{}, fmt.Errorf("%w: run steer limit (%d) reached", ErrQuotaExceeded, maxSteersPerRun)
+		}
+	}
+	return s.repo.AppendEvent(ctx, RunEvent{
+		RunID:     runID,
+		UserID:    principal.UserID,
+		EventType: "run.steered",
+		Payload: map[string]any{
+			"instruction":   instruction,
+			"actor_user_id": principal.UserID.String(),
+		},
+		OccurredAt: s.clock(),
+	})
 }
 
 // ListSteps 读取 Run 的执行步骤；调用方须先通过 GetRun 校验归属。
@@ -947,6 +1030,41 @@ func (s *RunService) ListEvents(ctx context.Context, principal Principal, runID 
 	return s.repo.ListEvents(ctx, principal.UserID, runID, afterSeq, limit)
 }
 
+// ListEventsByTypes 按事件类型过滤读取 Run 事件，供详情页与前端回填控制面摘要，
+// 避免长任务海量 message.delta 流式事件截断后期清单与压缩记录。
+func (s *RunService) ListEventsByTypes(ctx context.Context, principal Principal, runID uuid.UUID, afterSeq int64, limit int, eventTypes []string) ([]RunEvent, error) {
+	if principal.UserID == uuid.Nil {
+		return nil, ErrForbidden
+	}
+	if _, err := s.repo.GetRun(ctx, principal.UserID, runID); err != nil {
+		return nil, err
+	}
+	if afterSeq < 0 {
+		afterSeq = 0
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	cleaned := make([]string, 0, len(eventTypes))
+	for _, raw := range eventTypes {
+		if t := strings.TrimSpace(raw); t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	if len(cleaned) == 0 {
+		return s.repo.ListEvents(ctx, principal.UserID, runID, afterSeq, limit)
+	}
+	if filtered, ok := s.repo.(runEventTypeLister); ok {
+		return filtered.ListEventsByTypes(ctx, principal.UserID, runID, afterSeq, limit, cleaned)
+	}
+	// 退化路径：仓储未实现类型过滤时在内存中筛选（主要供轻量测试桩兼容）。
+	rawEvents, err := s.repo.ListEvents(ctx, principal.UserID, runID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	return filterRunEventTypes(rawEvents, cleaned), nil
+}
+
 // ListApprovals 读取当前用户 Run 的工具审批记录；未配置审批仓储时返回空列表。
 func (s *RunService) ListApprovals(ctx context.Context, principal Principal, runID uuid.UUID) ([]ToolApproval, error) {
 	if principal.UserID == uuid.Nil {
@@ -1017,7 +1135,7 @@ func (s *RunService) DecideApproval(ctx context.Context, principal Principal, ru
 		return ToolApproval{}, err
 	}
 	if s.enqueuer != nil {
-		if err := s.enqueuer.EnqueueRun(ctx, principal.UserID, runID, s.clock()); err != nil {
+		if err := s.enqueueRun(ctx, run); err != nil {
 			return ToolApproval{}, err
 		}
 	}

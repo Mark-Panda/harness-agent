@@ -157,8 +157,28 @@ func TestValidate(t *testing.T) {
 		{name: "worker max backoff below base", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.MaxBackoff = dur(500 * time.Millisecond) }, wantErr: "backoff and retry-after budgets must be positive"},
 		{name: "worker zero retry after", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.MaxRetryAfter = dur(0) }, wantErr: "backoff and retry-after budgets must be positive"},
 		{name: "worker zero mcp timeout", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.MCPTimeout = dur(0) }, wantErr: "mcp_timeout must be positive"},
-		{name: "worker react steps too large", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.ReactMaxSteps = 101 }, wantErr: "react_max_steps must be within [0, 100]"},
-		{name: "worker react steps negative", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.ReactMaxSteps = -1 }, wantErr: "react_max_steps must be within [0, 100]"},
+		{name: "worker react steps too large", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.ReactMaxSteps = 501 }, wantErr: "react_max_steps must be within [0, 500]"},
+		{name: "worker react steps negative", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.ReactMaxSteps = -1 }, wantErr: "react_max_steps must be within [0, 500]"},
+		{name: "worker long running bad deadline", mutate: func(c *Config) {
+			enableWorker(c)
+			c.Agent.Worker.LongRunning.Enabled = true
+			c.Agent.Worker.LongRunning.RunDeadline = dur(30 * time.Second)
+		}, wantErr: "long_running.run_deadline must be positive and at least 1m"},
+		{name: "worker long running steps too large", mutate: func(c *Config) {
+			enableWorker(c)
+			c.Agent.Worker.LongRunning.Enabled = true
+			c.Agent.Worker.LongRunning.ReactMaxSteps = 501
+		}, wantErr: "long_running.react_max_steps must be within [0, 500]"},
+		{name: "worker compaction bad threshold", mutate: func(c *Config) {
+			enableWorker(c)
+			c.Agent.Worker.Compaction.Enabled = true
+			c.Agent.Worker.Compaction.ThresholdRatio = 0.2
+		}, wantErr: "compaction.threshold_ratio must be within [0.3, 0.95]"},
+		{name: "worker stall guard negative steps", mutate: func(c *Config) {
+			enableWorker(c)
+			c.Agent.Worker.StallGuard.Enabled = true
+			c.Agent.Worker.StallGuard.WarnSteps = -1
+		}, wantErr: "stall_guard steps must not be negative"},
 		{name: "worker run deadline below one minute", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.RunDeadline = dur(30 * time.Second) }, wantErr: "run_deadline must be positive and at least 1m"},
 		{name: "worker negative react tokens", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.ReactMaxTotalTokens = -1 }, wantErr: "token and cost budgets must not be negative"},
 		{name: "worker negative react cost", mutate: func(c *Config) { enableWorker(c); c.Agent.Worker.ReactMaxCost = -1 }, wantErr: "token and cost budgets must not be negative"},

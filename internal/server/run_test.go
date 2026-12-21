@@ -226,3 +226,46 @@ func TestRunEventsReportsStreamErrorInsteadOfRunFailed(t *testing.T) {
 		t.Fatalf("event read failure must not masquerade as run.failed: %s", body)
 	}
 }
+
+// TestSteerRunAndTypedJSONEvents 验证运行中人工纠偏 POST /steer 与按类型过滤 ?format=json&types=...。
+func TestSteerRunAndTypedJSONEvents(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	runRepo := mocks.NewMockRunRepository(ctrl)
+	sessionRepo := mocks.NewMockSessionRepository(ctrl)
+	runs, _ := biz.NewRunService(runRepo, sessionRepo)
+	platform, _ := service.NewPlatformService(
+		&biz.ProviderService{}, &biz.ModelService{}, &biz.PolicyService{},
+		&biz.SkillService{}, &biz.MCPService{}, &biz.AgentService{},
+		&biz.SessionService{}, runs, &biz.IdempotencyService{},
+	)
+	principal := biz.Principal{UserID: uuid.New(), Role: biz.RoleUser}
+	handler := NewHandler(fstest.MapFS{"index.html": {Data: []byte("Harness")}}, &fakeAuthApplication{principal: principal}, nil, platform)
+	runID := uuid.New()
+
+	runRepo.EXPECT().GetRun(gomock.Any(), principal.UserID, runID).Return(biz.Run{ID: runID, UserID: principal.UserID, Status: biz.RunRunning}, nil).AnyTimes()
+	runRepo.EXPECT().AppendEvent(gomock.Any(), gomock.Any()).Return(biz.RunEvent{
+		RunID: runID, UserID: principal.UserID, Seq: 7, EventType: "run.steered",
+		Payload: map[string]any{"instruction": "先跑单测"},
+	}, nil)
+	runRepo.EXPECT().ListEvents(gomock.Any(), principal.UserID, runID, int64(0), 200).Return([]biz.RunEvent{
+		{RunID: runID, Seq: 1, EventType: "message.delta", Payload: map[string]any{"delta": "x"}},
+		{RunID: runID, Seq: 7, EventType: "run.steered", Payload: map[string]any{"instruction": "先跑单测"}},
+	}, nil)
+
+	steerRec := httptest.NewRecorder()
+	steerReq := httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+runID.String()+"/steer", strings.NewReader(`{"instruction":"先跑单测"}`))
+	steerReq.Header.Set("Authorization", "Bearer access")
+	steerReq.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(steerRec, steerReq)
+	if steerRec.Code != http.StatusCreated || !strings.Contains(steerRec.Body.String(), `"run.steered"`) {
+		t.Fatalf("POST /steer status=%d body=%s", steerRec.Code, steerRec.Body.String())
+	}
+
+	jsonRec := httptest.NewRecorder()
+	jsonReq := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+runID.String()+"/events?format=json&types=run.steered", nil)
+	jsonReq.Header.Set("Authorization", "Bearer access")
+	handler.ServeHTTP(jsonRec, jsonReq)
+	if jsonRec.Code != http.StatusOK || !strings.Contains(jsonRec.Body.String(), `"run.steered"`) || strings.Contains(jsonRec.Body.String(), `"message.delta"`) {
+		t.Fatalf("GET /events?format=json&types=run.steered status=%d body=%s", jsonRec.Code, jsonRec.Body.String())
+	}
+}

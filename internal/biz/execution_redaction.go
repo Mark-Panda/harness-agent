@@ -9,7 +9,7 @@ import (
 // ExecutionRedactionVersion identifies payloads sanitized before storage.
 const ExecutionRedactionVersion = 2
 
-var executionSecretAssignment = regexp.MustCompile(`(?i)(\b(?:password|passwd|client[_-]?secret|secret|access[_-]?token|refresh[_-]?token|token|authorization|api[_-]?key|credential|private[_-]?key|access[_-]?key)["']?\s*[:=]\s*)(?:\[REDACTED\]|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:(?:Bearer|Basic|Token)[ \t]+)?[^,}\]\s]+)`)
+var executionSecretAssignment = regexp.MustCompile(`(?i)(\b(?:password|passwd|client[_-]?secret|secret|access[_-]?token|refresh[_-]?token|token|authorization|api[_-]?key|credential|private[_-]?key|access[_-]?key|set[_-]?cookie|cookie)["']?\s*[:=]\s*)(?:\[REDACTED\]|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:(?:Bearer|Basic|Token)[ \t]+)?[^,}\]\s]+)`)
 
 // RedactExecutionText removes structured and text-form credentials from an audit copy.
 // Tool arguments and results passed to the caller are kept separate from this copy.
@@ -38,7 +38,7 @@ func redactExecutionValue(value any) any {
 	case map[string]any:
 		for key, item := range typed {
 			normalized := strings.ToLower(strings.ReplaceAll(key, "-", "_"))
-			if isExportSensitiveKey(normalized) || normalized == "privatekey" || normalized == "accesskey" {
+			if isExportSensitiveKey(normalized) || normalized == "privatekey" || normalized == "accesskey" || normalized == "cookie" || normalized == "set_cookie" {
 				typed[key] = exportRedactedMarker
 				continue
 			}
@@ -59,4 +59,45 @@ func redactExecutionValue(value any) any {
 
 func captureExecutionText(text string, maximum int64) (string, bool) {
 	return truncatePayloadText(RedactExecutionText(text), maximum)
+}
+
+// RedactApprovalJSON 对审批入参或结果执行脱敏与体积封顶，确保对外 API 与审计视图绝不泄露明文凭证或返回无界 JSON。
+func RedactApprovalJSON(raw json.RawMessage, maximum int64) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	if maximum <= 0 {
+		maximum = 64 * 1024
+	}
+	redacted := RedactExecutionText(string(raw))
+	if int64(len(redacted)) <= maximum && json.Valid([]byte(redacted)) {
+		return json.RawMessage(redacted)
+	}
+	preview, _ := truncatePayloadText(redacted, maximum)
+	encoded, err := json.Marshal(map[string]any{
+		"truncated":           true,
+		"original_size_bytes": len(raw),
+		"preview":             preview,
+	})
+	if err != nil {
+		return json.RawMessage(`{"truncated":true}`)
+	}
+	return json.RawMessage(encoded)
+}
+
+// boundApprovalResultJSON 在审批工具结果落库前限制最大字节数，防止单次大输出打爆 PostgreSQL JSONB 列。
+func boundApprovalResultJSON(raw json.RawMessage, maximum int64) json.RawMessage {
+	if len(raw) == 0 || maximum <= 0 || int64(len(raw)) <= maximum {
+		return raw
+	}
+	preview, _ := truncatePayloadText(string(raw), maximum)
+	encoded, err := json.Marshal(map[string]any{
+		"truncated":           true,
+		"original_size_bytes": len(raw),
+		"preview":             preview,
+	})
+	if err != nil {
+		return json.RawMessage(`{"truncated":true}`)
+	}
+	return json.RawMessage(encoded)
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/model"
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
@@ -44,6 +45,16 @@ type ReactConfig struct {
 	ContextBudget int
 	// Trim 上下文裁剪函数，保持 system 与当前轮次。
 	Trim func([]react.Message, int) []react.Message
+	// Compactor 可选的 Run 内两级自动压缩器（L1 微裁剪 + L2 语义压缩 + 动态锚点）。
+	Compactor *InRunCompactor
+	// StallGuard 可选的连续无进展停滞守卫配置。
+	StallGuard StallGuardConfig
+	// SoftDeadline 可选的优雅收尾软截止时刻；到点后禁止继续调工具并输出阶段交付报告。
+	SoftDeadline time.Time
+	// Clock 可选时钟函数（主要供测试注入）。
+	Clock func() time.Time
+	// SteerPoll 可选的运行中人工引导拉取回调。
+	SteerPoll func(context.Context) []string
 }
 
 // ReactAgent 是 Eino ReAct 执行器。
@@ -54,6 +65,7 @@ type ReactAgent struct {
 	maxSteps       int
 	loopThreshold  int
 	loopGuardStore LoopGuardStore
+	stallGuard     StallGuardConfig
 }
 
 // NewReactAgent 构建 Eino ReAct Agent。
@@ -68,6 +80,12 @@ func NewReactAgent(ctx context.Context, config ReactConfig) (*ReactAgent, error)
 	chatModel := NewChatModel(config.Router, config.Emitter, maxSteps, config.MaxTotalTokens, config.MaxCost)
 	chatModel.SeedUsage(config.InitialSteps, config.InitialInputTokens, config.InitialOutputTokens, config.InitialCost)
 	chatModel.SetContextTrim(config.ContextBudget, config.Trim)
+	if !config.SoftDeadline.IsZero() {
+		chatModel.SetSoftDeadline(config.SoftDeadline, config.Clock)
+	}
+	if config.SteerPoll != nil {
+		chatModel.SetSteerPoller(config.SteerPoll)
+	}
 	tools := WrapRegistry(config.Registry, config.Emitter)
 	agent, err := einoagent.NewAgent(ctx, &einoagent.AgentConfig{
 		ToolCallingModel: chatModel,
@@ -86,10 +104,18 @@ func NewReactAgent(ctx context.Context, config ReactConfig) (*ReactAgent, error)
 			},
 		},
 		// Eino 的 MaxStep 统计图节点步数，ReAct 一轮通常包含模型与工具两个节点。
+		// 必须使用 MessageModifier（仅修改发往模型的当轮视图）而非 MessageRewriter（会原地覆写 state.Messages），
+		// 否则 InRunCompactor 按 coveredCount 切片与动态锚点注入会在下一轮被二次切片并无限复制系统锚点。
 		MaxStep:               maxSteps*2 + 4,
 		StreamToolCallChecker: toolCallsInStream,
-		MessageRewriter: func(ctx context.Context, input []*schema.Message) []*schema.Message {
-			if config.ContextBudget <= 0 || config.Trim == nil || len(input) == 0 {
+		MessageModifier: func(ctx context.Context, input []*schema.Message) []*schema.Message {
+			if len(input) == 0 {
+				return input
+			}
+			if config.Compactor != nil {
+				return config.Compactor.Rewrite(ctx, input)
+			}
+			if config.ContextBudget <= 0 || config.Trim == nil {
 				return input
 			}
 			return ToSchemaMessages(config.Trim(ToReactMessages(input), config.ContextBudget))
@@ -98,7 +124,15 @@ func NewReactAgent(ctx context.Context, config ReactConfig) (*ReactAgent, error)
 	if err != nil {
 		return nil, fmt.Errorf("build eino react agent: %w", err)
 	}
-	return &ReactAgent{agent: agent, model: chatModel, emitter: config.Emitter, maxSteps: maxSteps, loopThreshold: config.LoopThreshold, loopGuardStore: config.LoopGuardStore}, nil
+	return &ReactAgent{agent: agent, model: chatModel, emitter: config.Emitter, maxSteps: maxSteps, loopThreshold: config.LoopThreshold, loopGuardStore: config.LoopGuardStore, stallGuard: config.StallGuard}, nil
+}
+
+// RecordExternalUsage 将辅助模型调用（如上下文压缩）的 Token 与费用实时计入当前 Run 预算。
+func (a *ReactAgent) RecordExternalUsage(inputTokens, outputTokens int, estimatedCost float64) {
+	if a == nil || a.model == nil {
+		return
+	}
+	a.model.RecordExternalUsage(inputTokens, outputTokens, estimatedCost)
 }
 
 // Run 执行 ReAct 并返回统一结果。
@@ -112,6 +146,9 @@ func (a *ReactAgent) Run(ctx context.Context, messages []react.Message) (react.R
 	}
 	// 循环守卫采用跨轮滑动窗口，拦截跨轮与 A/B 交替死循环；配置存储时跨审批暂停与崩溃恢复保留计数。
 	ctx = WithLoopGuard(ctx, NewLoopGuardWithStore(a.loopThreshold, a.loopGuardStore))
+	if sg := NewStallGuard(a.stallGuard); sg != nil {
+		ctx = WithStallGuard(ctx, sg)
+	}
 	toolErrors := &toolErrorCollector{}
 	ctx = withToolErrorCollector(ctx, toolErrors)
 	stream, err := a.agent.Stream(ctx, ToSchemaMessages(messages))

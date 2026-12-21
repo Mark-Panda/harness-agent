@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,12 +111,34 @@ type ChatFunction struct {
 type ChatMessage struct {
 	// Role 角色：system/user/assistant/tool。
 	Role string `json:"role"`
+	// Name 可选消息名称（如 tool 角色的工具名）。
+	Name string `json:"name,omitempty"`
 	// Content 文本内容。
 	Content string `json:"content,omitempty"`
 	// ToolCallID 工具消息对应的调用 ID。
 	ToolCallID string `json:"tool_call_id,omitempty"`
 	// ToolCalls 助手消息携带的工具调用。
 	ToolCalls []ChatToolCall `json:"tool_calls,omitempty"`
+}
+
+// MarshalJSON 确保 role=tool 始终携带显式 content 字段（即使为空字符串），兼容严格 OpenAI/DeepSeek/Anthropic 网关。
+func (m ChatMessage) MarshalJSON() ([]byte, error) {
+	if m.Role == "tool" {
+		type toolMessage struct {
+			Role       string `json:"role"`
+			Name       string `json:"name,omitempty"`
+			Content    string `json:"content"`
+			ToolCallID string `json:"tool_call_id,omitempty"`
+		}
+		return json.Marshal(toolMessage{
+			Role:       m.Role,
+			Name:       m.Name,
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+		})
+	}
+	type alias ChatMessage
+	return json.Marshal(alias(m))
 }
 
 // ToolDefinition 是暴露给模型的 JSON Schema 工具定义。
@@ -179,9 +203,101 @@ type Client struct {
 	streamHTTP *http.Client
 }
 
-// defaultModelTransport 在多个短生命周期 Client 间复用连接池，避免每次请求 Clone Transport 导致空闲连接与协程滞留。
+var modelAWSIPv6IMDS = func() *net.IPNet {
+	_, network, _ := net.ParseCIDR("fd00:ec2::/32")
+	return network
+}()
+
+// blockedModelAddress 拦截云元数据、链路本地、组播与未指定地址，防止 LLM Provider 配置触发云元数据 SSRF。
+func blockedModelAddress(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+		return true
+	}
+	if ip.Equal(net.ParseIP("100.100.100.200")) {
+		return true
+	}
+	return modelAWSIPv6IMDS != nil && modelAWSIPv6IMDS.Contains(ip)
+}
+
+func isBlockedModelHostname(host string) bool {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if trimmed == "" || trimmed == "metadata.google.internal" || trimmed == "metadata" {
+		return true
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return blockedModelAddress(ip)
+	}
+	return false
+}
+
+// safeModelDialContext 在拨号阶段解析目标 IP 并拦截云元数据与链路本地地址，保留本地/内网自建模型服务兼容。
+func safeModelDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if isBlockedModelHostname(host) {
+		return nil, fmt.Errorf("%w: disallowed model host %s", ErrPermanent, host)
+	}
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, resolved := range addresses {
+		if blockedModelAddress(resolved.IP) {
+			return nil, fmt.Errorf("%w: model endpoint resolves to disallowed address %s", ErrPermanent, resolved.IP)
+		}
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("%w: model endpoint resolved no addresses", ErrRetryable)
+	}
+	return nil, lastErr
+}
+
+// safeModelProxy 在读取环境代理前拦截元数据目标，防止经由企业代理绕过 DialContext 的 SSRF 校验。
+func safeModelProxy(req *http.Request) (*url.URL, error) {
+	if req != nil && req.URL != nil {
+		host := req.URL.Hostname()
+		if isBlockedModelHostname(host) {
+			return nil, fmt.Errorf("%w: disallowed model host %s", ErrPermanent, host)
+		}
+		proxyURL, err := http.ProxyFromEnvironment(req)
+		if err != nil || proxyURL == nil {
+			return proxyURL, err
+		}
+		// 经由代理连接时 DialContext 只连接代理地址，因此需在代理前解析目标域名拦截元数据/链路本地地址。
+		if host != "" && net.ParseIP(host) == nil {
+			resolveCtx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+			addrs, lookupErr := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+			cancel()
+			if lookupErr == nil {
+				for _, resolved := range addrs {
+					if blockedModelAddress(resolved.IP) {
+						return nil, fmt.Errorf("%w: model endpoint resolves to disallowed address %s", ErrPermanent, resolved.IP)
+					}
+				}
+			}
+		}
+		return proxyURL, nil
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+// defaultModelTransport 在多个短生命周期 Client 间复用连接池，并附加元数据 SSRF 拨号与代理校验。
 var defaultModelTransport = func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = safeModelProxy
+	transport.DialContext = safeModelDialContext
 	if transport.MaxIdleConnsPerHost < 32 {
 		transport.MaxIdleConnsPerHost = 32
 	}
@@ -235,6 +351,12 @@ func (c *Client) Models(ctx context.Context) ([]RemoteModel, error) {
 	request.Header.Set("Accept", "application/json")
 	response, err := c.http.Do(request)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(err, ErrPermanent) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: list provider models: %v", ErrRetryable, err)
 	}
 	defer response.Body.Close()
@@ -354,6 +476,28 @@ func WithDisableThinking(ctx context.Context) context.Context {
 	return context.WithValue(ctx, disableThinkingContextKey{}, true)
 }
 
+type maxOutputTokensContextKey struct{}
+
+// WithMaxOutputTokens 为单次模型请求设置更小的输出 Token 上限（例如上下文压缩调用）。
+// 仅在大于 0 且小于路由默认预算时生效，绝不放宽模型或策略上限。
+func WithMaxOutputTokens(ctx context.Context, maxTokens int) context.Context {
+	if maxTokens <= 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, maxOutputTokensContextKey{}, maxTokens)
+}
+
+func maxOutputTokensFromContext(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	v, _ := ctx.Value(maxOutputTokensContextKey{}).(int)
+	return v
+}
+
 func withoutForcedDisableThinking(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -454,10 +598,10 @@ func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(s
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
 
 	response, err := httpClient.Do(httpRequest)
-	if headerTimer != nil {
-		headerTimer.Stop()
-	}
 	if err != nil {
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
 		// 用户取消与 Run Deadline 属于控制流错误，必须原样上抛，不能误判为可重试故障。
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ChatResponse{}, ctxErr
@@ -465,11 +609,18 @@ func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(s
 		if headerTimedOut.Load() {
 			return ChatResponse{}, fmt.Errorf("%w: stream response header timeout", ErrRetryable)
 		}
+		if errors.Is(err, ErrPermanent) {
+			return ChatResponse{}, err
+		}
 		return ChatResponse{}, fmt.Errorf("%w: transport error: %w", ErrRetryable, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		// 保持 headerTimer 覆盖 4xx/5xx 错误体读取，防止流式客户端读慢错误体无限阻塞。
 		statusErr := c.statusError(response)
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
 		// 仅在由上下文动态注入 thinking=disabled 且上游返回非超窗 400/422 时兼容回退：
 		// 部分网关不识别 thinking 字段，去掉该字段重发一次仍可保留提示词级恢复重试。
 		if forcedDisableThinking &&
@@ -484,13 +635,27 @@ func (c *Client) doChat(ctx context.Context, request ChatRequest, onDelta func(s
 		// 供应商可能忽略 stream 参数并直接返回 JSON；此时回退为非流式解析，
 		// 仍把完整文本作为一次增量回调，避免静默丢失回答。
 		if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
+			// SSE 读取阶段改由 decodeStream 内的逐帧空闲计时器接管。
+			if headerTimer != nil {
+				headerTimer.Stop()
+			}
 			return c.decodeStream(ctx, response, onDelta, inputTokens)
 		}
+		// 非 SSE 回退响应体继续受 headerTimer 保护，避免慢/挂起响应体永久阻塞。
 		result, err := c.decodeResponse(response, request)
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
+		if err != nil && headerTimedOut.Load() && ctx.Err() == nil {
+			return ChatResponse{}, fmt.Errorf("%w: non-stream fallback body timeout", ErrRetryable)
+		}
 		if err == nil && result.Content != "" {
 			onDelta(result.Content)
 		}
 		return result, err
+	}
+	if headerTimer != nil {
+		headerTimer.Stop()
 	}
 	return c.decodeResponse(response, request)
 }
@@ -529,6 +694,29 @@ func (c *Client) statusError(response *http.Response) error {
 	return result
 }
 
+// flexibleErrorCode 兼容字符串与数字类型的 JSON error.code（如 OpenAI 字符串码或部分网关整型码）。
+type flexibleErrorCode string
+
+func (f *flexibleErrorCode) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = ""
+		return nil
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		*f = flexibleErrorCode(s)
+		return nil
+	}
+	var num json.Number
+	if json.Unmarshal(trimmed, &num) == nil {
+		*f = flexibleErrorCode(num.String())
+		return nil
+	}
+	*f = flexibleErrorCode(strings.Trim(string(trimmed), `"`))
+	return nil
+}
+
 // classifyStatusErrorBody 从非 2xx 错误响应体提取可路由分类，默认归类为不可重试的 ErrPermanent。
 func classifyStatusErrorBody(statusCode int, raw []byte) error {
 	if statusCode == http.StatusRequestEntityTooLarge {
@@ -536,19 +724,19 @@ func classifyStatusErrorBody(statusCode int, raw []byte) error {
 	}
 	var envelope struct {
 		Error *struct {
-			Code    string `json:"code"`
-			Type    string `json:"type"`
-			Message string `json:"message"`
+			Code    flexibleErrorCode `json:"code"`
+			Type    string            `json:"type"`
+			Message string            `json:"message"`
 		} `json:"error"`
-		Code    string `json:"code"`
-		Type    string `json:"type"`
-		Message string `json:"message"`
+		Code    flexibleErrorCode `json:"code"`
+		Type    string            `json:"type"`
+		Message string            `json:"message"`
 	}
 	if json.Unmarshal(raw, &envelope) == nil {
-		code, errType, msg := envelope.Code, envelope.Type, envelope.Message
+		code, errType, msg := string(envelope.Code), envelope.Type, envelope.Message
 		if envelope.Error != nil {
-			if envelope.Error.Code != "" {
-				code = envelope.Error.Code
+			if string(envelope.Error.Code) != "" {
+				code = string(envelope.Error.Code)
 			}
 			if envelope.Error.Type != "" {
 				errType = envelope.Error.Type
@@ -593,12 +781,12 @@ func hasProviderBodyError(raw json.RawMessage) bool {
 // providerBodyError 对 HTTP 成功响应中的错误分类。供应商原文可能回显请求内容或凭证。
 func providerBodyError(response *http.Response, raw json.RawMessage) error {
 	var details struct {
-		Code    string `json:"code"`
-		Type    string `json:"type"`
-		Message string `json:"message"`
+		Code    flexibleErrorCode `json:"code"`
+		Type    string            `json:"type"`
+		Message string            `json:"message"`
 	}
 	_ = json.Unmarshal(raw, &details)
-	class := providerBodyErrorClass(details.Code)
+	class := providerBodyErrorClass(string(details.Code))
 	if class == nil && looksLikeContextExceededMessage(details.Message) {
 		class = ErrContextExceeded
 	}
@@ -859,8 +1047,10 @@ func (c *Client) decodeStream(ctx context.Context, response *http.Response, onDe
 	}
 	result.Content = content.String()
 	result.ReasoningContent = reasoningText.String()
-	if result.InputTokens == 0 && fallbackInputTokens > 0 {
-		// 流式响应常省略 usage：用请求侧估算回填输入 Token，避免预算与成本统计恒为零。
+	hasOutput := result.OutputTokens > 0 || len(result.Content) > 0 || len(result.ReasoningContent) > 0 || len(calls) > 0
+	// 仅在调用成功或确实产生了部分输出时才回填输入 Token 估算；
+	// 零输出的 SSE 报错/空闲超时保持 InputTokens=0，确保路由层 unbilledRejection 正确退还预算预留。
+	if result.InputTokens == 0 && fallbackInputTokens > 0 && (readErr == nil || hasOutput) {
 		result.InputTokens = int(fallbackInputTokens)
 	}
 	if len(calls) > 0 {
@@ -908,24 +1098,58 @@ func (c *Client) redactedError(body io.Reader) string {
 	return c.redactRawError(raw, err)
 }
 
-// redactRawError 对已读取的错误体做截断与密钥脱敏。
+// redactRawError 对已读取的错误体先脱敏再截断，避免密钥跨过截断边界时残留明文前缀。
 func (c *Client) redactRawError(raw []byte, readErr error) string {
 	if readErr != nil {
 		return "unreadable error body"
 	}
 	message := strings.TrimSpace(string(raw))
+	if c.apiKey != "" {
+		message = strings.ReplaceAll(message, c.apiKey, "[REDACTED]")
+		if trimmedKey := strings.TrimSpace(c.apiKey); trimmedKey != "" && trimmedKey != c.apiKey {
+			message = strings.ReplaceAll(message, trimmedKey, "[REDACTED]")
+		}
+	}
 	if len(message) > 512 {
 		message = strings.ToValidUTF8(message[:512], "")
 	}
-	message = strings.ReplaceAll(message, c.apiKey, "[REDACTED]")
 	return message
 }
 
-// RetryAfter 解析 Retry-After 响应头，非法或缺失时返回默认退避时间。
+// RetryAfter 解析 Retry-After 响应头（支持秒数与 HTTP-Date），非法或缺失时返回默认退避时间。
+// 当上游建议等待超过 300 秒时：若调用方传入正值 fallback 则返回 fallback（兼容上限兜底语义），
+// 若 fallback<=0（如状态码解析路径）则返回 300s 而非 0，保证路由层 wait > MaxRetryAfter 立即触发故障切换。
 func RetryAfter(header string, fallback time.Duration) time.Duration {
-	seconds, err := strconv.Atoi(strings.TrimSpace(header))
-	if err != nil || seconds <= 0 || seconds > 300 {
+	const maxRetryAfter = 300 * time.Second
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
 		return fallback
 	}
-	return time.Duration(seconds) * time.Second
+	capExceed := func() time.Duration {
+		if fallback > 0 {
+			return fallback
+		}
+		return maxRetryAfter
+	}
+	if seconds, err := strconv.Atoi(trimmed); err == nil {
+		if seconds <= 0 {
+			return fallback
+		}
+		// 先按秒数比较上限再乘 time.Second，避免大整数（如毫秒时间戳 > 9223372036）溢出 int64 变成负数。
+		if seconds > int(maxRetryAfter/time.Second) {
+			return capExceed()
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if targetTime, err := http.ParseTime(trimmed); err == nil {
+		delta := time.Until(targetTime)
+		if delta <= 0 {
+			return fallback
+		}
+		if delta > maxRetryAfter {
+			return capExceed()
+		}
+		return delta
+	}
+	return fallback
 }

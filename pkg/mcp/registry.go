@@ -94,7 +94,7 @@ func NewRegistry(servers []Server) *Registry {
 		if server.RiskLevel == "" {
 			server.RiskLevel = "low"
 		}
-		if server.RiskLevel != "low" && server.RiskLevel != "medium" && server.RiskLevel != "high" {
+		if server.RiskLevel != "low" && server.RiskLevel != "medium" && server.RiskLevel != "high" && server.RiskLevel != "critical" {
 			continue
 		}
 		allowed = append(allowed, server)
@@ -296,10 +296,8 @@ func validateToolArguments(schema *jsonschema.Schema, arguments json.RawMessage)
 		return &react.InvalidArgumentsError{Detail: "arguments are not valid JSON"}
 	}
 	if err := schema.Validate(value); err != nil {
-		detail := err.Error()
-		if len(detail) > 500 {
-			detail = detail[:500]
-		}
+		// 按有效 UTF-8 边界截断，避免截断中文等多字节字符导致 PG UTF-8 写入失败。
+		detail := strings.ToValidUTF8(truncate(err.Error(), 500), "")
 		return &react.InvalidArgumentsError{Detail: detail}
 	}
 	return nil

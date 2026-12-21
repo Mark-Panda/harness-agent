@@ -57,8 +57,18 @@ func NewVectorStatusService(models EmbeddingModelSource, indexes EmbeddingIndexR
 	return &VectorStatusService{enabled: enabled, models: models, indexes: indexes, providers: providers}, nil
 }
 
-// Status 返回向量能力状态；只有配置开启、模型启用且 active 索引与模型一致才算生效。
+// UserVectorCounter 按用户维度统计指定索引版本的向量总数，避免普通用户看到全平台跨租户计数。
+type UserVectorCounter interface {
+	CountUserVectors(ctx context.Context, userID uuid.UUID, version string) (int64, error)
+}
+
+// Status 返回平台级向量能力状态（系统/管理员视图）。
 func (s *VectorStatusService) Status(ctx context.Context) (VectorStatus, error) {
+	return s.StatusForPrincipal(ctx, Principal{Role: RoleAdmin})
+}
+
+// StatusForPrincipal 按调用者角色返回向量能力状态：管理员可见平台总向量数，普通用户仅可见本人向量数。
+func (s *VectorStatusService) StatusForPrincipal(ctx context.Context, principal Principal) (VectorStatus, error) {
 	status := VectorStatus{VectorEnabled: s.enabled}
 	providerID, modelName, dimension, err := s.models.GetEnabledEmbeddingModel(ctx)
 	switch {
@@ -104,11 +114,22 @@ func (s *VectorStatusService) Status(ctx context.Context) (VectorStatus, error) 
 		status.IndexStatus = string(staging.Status)
 	}
 	if status.IndexVersion != "" {
-		count, err := s.indexes.CountVectors(ctx, status.IndexVersion)
-		if err != nil {
-			return status, err
+		if principal.Role == RoleAdmin {
+			count, err := s.indexes.CountVectors(ctx, status.IndexVersion)
+			if err != nil {
+				return status, err
+			}
+			status.VectorCount = count
+		} else if principal.UserID != uuid.Nil {
+			// 普通用户只允许读取本人名下向量数，严禁返回跨租户全平台计数；未实现用户计数接口时默认归零。
+			if userCounter, ok := s.indexes.(UserVectorCounter); ok {
+				count, err := userCounter.CountUserVectors(ctx, principal.UserID, status.IndexVersion)
+				if err != nil {
+					return status, err
+				}
+				status.VectorCount = count
+			}
 		}
-		status.VectorCount = count
 	}
 
 	modelMatched := status.ModelConfigured && active != nil &&

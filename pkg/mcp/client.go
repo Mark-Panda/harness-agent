@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -144,12 +145,16 @@ type Client struct {
 	http *http.Client
 	// allowPrivate 允许连接内网 MCP 端点；仅管理员显式配置时开启。
 	allowPrivate bool
-	// mu 串行化初始化与请求编号，避免会话状态竞争。
+	// mu 仅保护内存状态读写，不跨网络 I/O 持有，避免阻塞并发协程与上下文取消。
 	mu sync.Mutex
 	// initialized 是否已完成 initialize 握手。
 	initialized bool
+	// initCh 并发 Initialize 协调通道；非空表示已有协程正在执行握手。
+	initCh chan struct{}
 	// sessionID 服务端返回的 MCP 会话 ID。
 	sessionID string
+	// protocolVersion 握手协商后的 MCP 协议版本（默认 2025-06-18）。
+	protocolVersion string
 	// nextID JSON-RPC 请求编号。
 	nextID int64
 }
@@ -392,67 +397,143 @@ type CallResult struct {
 	StructuredContent map[string]any `json:"structuredContent,omitempty"`
 }
 
-// Initialize 执行 initialize 握手并发送 initialized 通知；重复调用幂等。
+const defaultMCPProtocolVersion = "2025-06-18"
+
+// Initialize 执行 initialize 握手并发送 initialized 通知；重复调用幂等，且网络往返期间不持锁，
+// 并发等待方支持立即响应 ctx 取消，避免慢握手阻塞其他协程。
 func (c *Client) Initialize(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.initialized {
+	for {
+		c.mu.Lock()
+		if c.initialized {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.initCh != nil {
+			waitCh := c.initCh
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-waitCh:
+				continue
+			}
+		}
+		initCh := make(chan struct{})
+		c.initCh = initCh
+		c.nextID++
+		id := c.nextID
+		c.mu.Unlock()
+
+		completed := false
+		defer func() {
+			if !completed {
+				c.mu.Lock()
+				if c.initCh == initCh {
+					c.initCh = nil
+					close(initCh)
+				}
+				c.mu.Unlock()
+			}
+		}()
+
+		params := map[string]any{
+			"protocolVersion": defaultMCPProtocolVersion,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "harness-agent", "version": "1.0"},
+		}
+		response, session, err := c.roundTrip(ctx, id, "", defaultMCPProtocolVersion, "initialize", params, true)
+		if err != nil {
+			return err
+		}
+		var result struct {
+			// ProtocolVersion 服务端协议版本。
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if err := json.Unmarshal(response.Result, &result); err != nil {
+			return fmt.Errorf("%w: decode initialize result", ErrTransport)
+		}
+		negotiated := strings.TrimSpace(result.ProtocolVersion)
+		if negotiated == "" {
+			negotiated = defaultMCPProtocolVersion
+		}
+		if len(session) > 256 {
+			session = ""
+		}
+		// initialized 通知失败不影响后续工具调用，部分服务允许省略。
+		_ = c.notifyDirect(ctx, session, negotiated, "notifications/initialized", map[string]any{})
+
+		c.mu.Lock()
+		c.sessionID = session
+		c.protocolVersion = negotiated
+		c.initialized = true
+		c.initCh = nil
+		completed = true
+		close(initCh)
+		c.mu.Unlock()
 		return nil
 	}
-	params := map[string]any{
-		"protocolVersion": "2025-06-18",
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "harness-agent", "version": "1.0"},
-	}
-	response, err := c.callLocked(ctx, "initialize", params, true)
-	if err != nil {
-		return err
-	}
-	var result struct {
-		// ProtocolVersion 服务端协议版本。
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	if err := json.Unmarshal(response.Result, &result); err != nil {
-		return fmt.Errorf("%w: decode initialize result", ErrTransport)
-	}
-	// initialized 通知失败不影响后续工具调用，部分服务允许省略。
-	_ = c.notifyLocked(ctx, "notifications/initialized", map[string]any{})
-	c.initialized = true
-	return nil
 }
 
-// ListTools 读取全部工具定义，按 cursor 分页最多 10 页。
-func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
+// ensureSession 完成初始化并原子快照当前会话 ID 与协议版本，
+// 避免并发重置会话在 Initialize 与发包之间清空 c.sessionID 导致发出空 Mcp-Session-Id 收到不可重试的 404。
+func (c *Client) ensureSession(ctx context.Context) (string, string, error) {
 	if err := c.Initialize(ctx); err != nil {
-		return nil, err
+		return "", "", err
 	}
-	var tools []Tool
-	cursor := ""
-	for page := 0; page < 10; page++ {
-		params := map[string]any{}
-		if cursor != "" {
-			params["cursor"] = cursor
-		}
-		response, err := c.call(ctx, "tools/list", params, false)
+	c.mu.Lock()
+	sessionID := c.sessionID
+	protocolVersion := c.protocolVersion
+	if protocolVersion == "" {
+		protocolVersion = defaultMCPProtocolVersion
+	}
+	c.mu.Unlock()
+	return sessionID, protocolVersion, nil
+}
+
+// ListTools 读取全部工具定义，按 cursor 分页最多 10 页；遇到 404 会话过期自动重建会话重试一次。
+func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		sessionBefore, protocolVersion, err := c.ensureSession(ctx)
 		if err != nil {
 			return nil, err
 		}
-		var result struct {
-			// Tools 工具列表。
-			Tools []Tool `json:"tools"`
-			// NextCursor 下一页游标。
-			NextCursor string `json:"nextCursor"`
+		var tools []Tool
+		cursor := ""
+		expired := false
+		for page := 0; page < 10; page++ {
+			params := map[string]any{}
+			if cursor != "" {
+				params["cursor"] = cursor
+			}
+			response, err := c.callWithSession(ctx, sessionBefore, protocolVersion, "tools/list", params, false)
+			if err != nil {
+				if attempt == 0 && retryableCallError(err) {
+					c.resetSessionIfMatch(sessionBefore)
+					expired = true
+					break
+				}
+				return nil, err
+			}
+			var result struct {
+				// Tools 工具列表。
+				Tools []Tool `json:"tools"`
+				// NextCursor 下一页游标。
+				NextCursor string `json:"nextCursor"`
+			}
+			if err := json.Unmarshal(response.Result, &result); err != nil {
+				return nil, fmt.Errorf("%w: decode tools/list result", ErrTransport)
+			}
+			tools = append(tools, result.Tools...)
+			if result.NextCursor == "" {
+				break
+			}
+			cursor = result.NextCursor
 		}
-		if err := json.Unmarshal(response.Result, &result); err != nil {
-			return nil, fmt.Errorf("%w: decode tools/list result", ErrTransport)
+		if !expired {
+			return tools, nil
 		}
-		tools = append(tools, result.Tools...)
-		if result.NextCursor == "" {
-			break
-		}
-		cursor = result.NextCursor
 	}
-	return tools, nil
+	return nil, ErrSessionExpired
 }
 
 // CallTool 调用指定工具；结果中的内容由执行层视为不可信数据。
@@ -463,20 +544,22 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments json.RawMe
 // CallToolWithMeta 调用指定工具并通过 MCP _meta 传递幂等键等调用元数据。
 // meta 只允许非敏感元数据，凭证仍只放在请求头中。
 func (c *Client) CallToolWithMeta(ctx context.Context, name string, arguments json.RawMessage, meta map[string]any) (CallResult, error) {
-	if err := c.Initialize(ctx); err != nil {
+	sessionBefore, protocolVersion, err := c.ensureSession(ctx)
+	if err != nil {
 		return CallResult{}, err
 	}
-	result, err := c.callTool(ctx, name, arguments, meta)
+	result, err := c.callToolWithSession(ctx, sessionBefore, protocolVersion, name, arguments, meta)
 	if !retryableCallError(err) {
 		return result, err
 	}
 	// 缓存复用的客户端可能持有已被服务端回收的会话，部分网关也会用 400/405 表示会话失效；
-	// 这些状态证明请求未被派发，重置会话后重新握手并重试一次是安全的。
-	c.resetSession()
-	if initErr := c.Initialize(ctx); initErr != nil {
+	// 使用 CAS 按调用前会话 ID 重置，避免并发协程误清刚刚重建好的新会话。
+	c.resetSessionIfMatch(sessionBefore)
+	retrySession, retryVersion, initErr := c.ensureSession(ctx)
+	if initErr != nil {
 		return CallResult{}, initErr
 	}
-	return c.callTool(ctx, name, arguments, meta)
+	return c.callToolWithSession(ctx, retrySession, retryVersion, name, arguments, meta)
 }
 
 // retryableCallError 判断 tools/call 失败能否在重置会话后安全重试一次。
@@ -497,6 +580,14 @@ func retryableCallError(err error) bool {
 
 // callTool 执行一次 tools/call，供会话重置后的重试复用。
 func (c *Client) callTool(ctx context.Context, name string, arguments json.RawMessage, meta map[string]any) (CallResult, error) {
+	sessionID, protocolVersion, err := c.ensureSession(ctx)
+	if err != nil {
+		return CallResult{}, err
+	}
+	return c.callToolWithSession(ctx, sessionID, protocolVersion, name, arguments, meta)
+}
+
+func (c *Client) callToolWithSession(ctx context.Context, sessionID, protocolVersion, name string, arguments json.RawMessage, meta map[string]any) (CallResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CallResult{}, err
 	}
@@ -507,7 +598,7 @@ func (c *Client) callTool(ctx context.Context, name string, arguments json.RawMe
 	if len(meta) > 0 {
 		params["_meta"] = meta
 	}
-	response, err := c.call(ctx, "tools/call", params, false)
+	response, err := c.callWithSession(ctx, sessionID, protocolVersion, "tools/call", params, false)
 	if err != nil {
 		if errors.Is(err, ErrTransport) {
 			err = errors.Join(ErrToolOutcomeUnknown, err)
@@ -524,6 +615,22 @@ func (c *Client) callTool(ctx context.Context, name string, arguments json.RawMe
 	return result, nil
 }
 
+func (c *Client) currentSessionID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionID
+}
+
+// resetSessionIfMatch 仅当当前会话仍等于 expectedSessionID 时清空状态，防止并发重置覆盖刚重建的新会话。
+func (c *Client) resetSessionIfMatch(expectedSessionID string) {
+	c.mu.Lock()
+	if c.sessionID == expectedSessionID {
+		c.sessionID = ""
+		c.initialized = false
+	}
+	c.mu.Unlock()
+}
+
 // resetSession 清空会话状态，使下一次 Initialize 重新执行完整握手。
 func (c *Client) resetSession() {
 	c.mu.Lock()
@@ -532,15 +639,20 @@ func (c *Client) resetSession() {
 	c.mu.Unlock()
 }
 
-// notify 发送无编号 JSON-RPC 通知。
+// notify 发送无编号 JSON-RPC 通知（仅在读取会话状态时持锁，网络 I/O 期间不持锁）。
 func (c *Client) notify(ctx context.Context, method string, params any) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.notifyLocked(ctx, method, params)
+	sessionID := c.sessionID
+	protocolVersion := c.protocolVersion
+	if protocolVersion == "" {
+		protocolVersion = defaultMCPProtocolVersion
+	}
+	c.mu.Unlock()
+	return c.notifyDirect(ctx, sessionID, protocolVersion, method, params)
 }
 
-// notifyLocked 在已持有锁时发送通知。
-func (c *Client) notifyLocked(ctx context.Context, method string, params any) error {
+// notifyDirect 在不持有锁的情况下发送无编号 JSON-RPC 通知。
+func (c *Client) notifyDirect(ctx context.Context, sessionID, protocolVersion, method string, params any) error {
 	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 	if err != nil {
 		return err
@@ -551,9 +663,12 @@ func (c *Client) notifyLocked(ctx context.Context, method string, params any) er
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
+	if protocolVersion != "" {
+		request.Header.Set("MCP-Protocol-Version", protocolVersion)
+	}
 	c.applyAuth(request)
-	if c.sessionID != "" {
-		request.Header.Set("Mcp-Session-Id", c.sessionID)
+	if sessionID != "" {
+		request.Header.Set("Mcp-Session-Id", sessionID)
 	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(request.Header))
 	response, err := c.http.Do(request)
@@ -574,11 +689,24 @@ func (c *Client) notifyLocked(ctx context.Context, method string, params any) er
 // 仅在生成请求编号与读写会话 ID 时持锁，网络往返期间不阻塞其他并发工具调用。
 func (c *Client) call(ctx context.Context, method string, params any, requireSession bool) (rpcResponse, error) {
 	c.mu.Lock()
+	sessionID := c.sessionID
+	protocolVersion := c.protocolVersion
+	if protocolVersion == "" {
+		protocolVersion = defaultMCPProtocolVersion
+	}
+	c.mu.Unlock()
+	return c.callWithSession(ctx, sessionID, protocolVersion, method, params, requireSession)
+}
+
+func (c *Client) callWithSession(ctx context.Context, sessionID, protocolVersion, method string, params any, requireSession bool) (rpcResponse, error) {
+	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
-	sessionID := c.sessionID
+	if protocolVersion == "" {
+		protocolVersion = defaultMCPProtocolVersion
+	}
 	c.mu.Unlock()
-	response, session, err := c.roundTrip(ctx, id, sessionID, method, params, requireSession)
+	response, session, err := c.roundTrip(ctx, id, sessionID, protocolVersion, method, params, requireSession)
 	if err != nil {
 		return rpcResponse{}, err
 	}
@@ -590,22 +718,8 @@ func (c *Client) call(ctx context.Context, method string, params any, requireSes
 	return response, nil
 }
 
-// callLocked 在已持有锁时执行 JSON-RPC 请求，仅用于初始化握手等必须串行的阶段。
-func (c *Client) callLocked(ctx context.Context, method string, params any, requireSession bool) (rpcResponse, error) {
-	c.nextID++
-	id := c.nextID
-	response, session, err := c.roundTrip(ctx, id, c.sessionID, method, params, requireSession)
-	if err != nil {
-		return rpcResponse{}, err
-	}
-	if session != "" && len(session) <= 256 {
-		c.sessionID = session
-	}
-	return response, nil
-}
-
 // roundTrip 发送单次请求并解码响应；返回服务端会话 ID 供调用方按需回写。
-func (c *Client) roundTrip(ctx context.Context, id int64, sessionID, method string, params any, requireSession bool) (rpcResponse, string, error) {
+func (c *Client) roundTrip(ctx context.Context, id int64, sessionID, protocolVersion, method string, params any, requireSession bool) (rpcResponse, string, error) {
 	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err != nil {
 		return rpcResponse{}, "", err
@@ -616,6 +730,9 @@ func (c *Client) roundTrip(ctx context.Context, id int64, sessionID, method stri
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
+	if protocolVersion != "" {
+		request.Header.Set("MCP-Protocol-Version", protocolVersion)
+	}
 	c.applyAuth(request)
 	if sessionID != "" {
 		request.Header.Set("Mcp-Session-Id", sessionID)
@@ -638,7 +755,7 @@ func (c *Client) roundTrip(ctx context.Context, id int64, sessionID, method stri
 		if response.StatusCode == http.StatusNotFound && sessionID != "" {
 			return rpcResponse{}, "", fmt.Errorf("%w: status %d", ErrSessionExpired, response.StatusCode)
 		}
-		return rpcResponse{}, "", classifyHTTPStatus(response)
+		return rpcResponse{}, "", c.classifyHTTPStatus(response)
 	}
 	session := ""
 	if requireSession {
@@ -678,12 +795,10 @@ func (c *Client) applyAuth(request *http.Request) {
 	}
 }
 
-// classifyHTTPStatus 把非 200 响应映射为可判断"是否已派发"的错误。
-// 4xx 表示服务端在派发前拒绝请求，可安全重试或回填模型；5xx 与超时才可能是结果未知。
-// 客户端禁止跟随重定向，因此 3xx 同样属于未派发。
-func classifyHTTPStatus(response *http.Response) error {
+// classifyHTTPStatus 把非 200 响应映射为可判断"是否已派发"的错误，并脱敏可能回显的凭证。
+func (c *Client) classifyHTTPStatus(response *http.Response) error {
 	status := response.StatusCode
-	detail := rejectionDetail(response)
+	detail := c.rejectionDetail(response)
 	switch {
 	case status == http.StatusTooManyRequests:
 		return &statusError{status: status, kind: ErrRateLimited, detail: detail}
@@ -698,9 +813,8 @@ func classifyHTTPStatus(response *http.Response) error {
 	}
 }
 
-// rejectionDetail 汇总响应头与响应体摘要，为 405 等拒绝提供可定位的排查线索。
-// 响应体只保留前缀且去除非法 UTF-8，避免超长或二进制内容污染错误文本与数据库。
-func rejectionDetail(response *http.Response) string {
+// rejectionDetail 汇总响应头与响应体摘要，先脱敏凭证再截断，避免远端 4xx 回显鉴权密钥进入日志与数据库。
+func (c *Client) rejectionDetail(response *http.Response) string {
 	parts := make([]string, 0, 4)
 	if allow := strings.TrimSpace(response.Header.Get("Allow")); allow != "" {
 		parts = append(parts, "allow="+truncate(allow, 64))
@@ -711,9 +825,25 @@ func rejectionDetail(response *http.Response) string {
 	if correlation := strings.TrimSpace(response.Header.Get("x-correlation-id")); correlation != "" {
 		parts = append(parts, "correlation_id="+truncate(correlation, 64))
 	}
-	payload, err := io.ReadAll(io.LimitReader(response.Body, 256))
+	// 读取最多 4KB 先做全量凭证脱敏再截断到 256 字节，防止跨截断边界泄露密钥前缀。
+	payload, err := io.ReadAll(io.LimitReader(response.Body, 4096))
 	if err == nil || len(payload) > 0 {
-		if body := sanitizeErrorBody(string(payload)); body != "" {
+		raw := string(payload)
+		if c != nil {
+			for _, values := range c.authHeaders {
+				for _, secret := range values {
+					trimmed := strings.TrimSpace(secret)
+					if trimmed == "" {
+						continue
+					}
+					raw = strings.ReplaceAll(raw, trimmed, "[REDACTED]")
+					if parts := strings.Fields(trimmed); len(parts) == 2 && len(parts[1]) >= 4 {
+						raw = strings.ReplaceAll(raw, parts[1], "[REDACTED]")
+					}
+				}
+			}
+		}
+		if body := sanitizeErrorBody(raw); body != "" {
 			parts = append(parts, "body="+body)
 		}
 	}
@@ -835,12 +965,19 @@ func stringContainsFold(value, part string) bool {
 	return strings.Contains(strings.ToLower(value), strings.ToLower(part))
 }
 
-// truncate 截断错误信息，避免服务端超长内容进入日志。
+// truncate 截断错误信息并保持合法 UTF-8，避免切断多字节字符后写入日志或 PostgreSQL 报错。
 func truncate(value string, maximum int) string {
+	if maximum <= 0 {
+		return ""
+	}
 	if len(value) <= maximum {
 		return value
 	}
-	return value[:maximum]
+	cut := maximum
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
 }
 
 // ParseRetryAfter 解析 Retry-After 头，供上层统一退避；保留与模型适配器一致的语义。

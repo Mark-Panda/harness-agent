@@ -43,19 +43,33 @@ func TestBuiltinToolIdentityRoundTrip(t *testing.T) {
 	}
 }
 
-// TestBuiltinRegistryExposesTools 验证启用后全部工具都进入注册表且风险等级正确。
+// TestBuiltinRegistryExposesTools 验证启用后按沙箱可用性正确暴露内置工具且风险等级正确。
 func TestBuiltinRegistryExposesTools(t *testing.T) {
-	registry := newBuiltinToolRegistry(BuiltinToolConfig{
+	cfg := BuiltinToolConfig{
 		Shell: BuiltinShellConfig{Enabled: true, AllowLocalExecution: true},
 		HTTP:  BuiltinHTTPConfig{Enabled: true, AllowLocalExecution: true},
 		Files: BuiltinFilesConfig{Enabled: true, AllowLocalExecution: true},
-	}, nil)
-	if registry == nil || len(registry.List()) != 8 {
-		t.Fatalf("registry = %#v", registry)
+	}
+	// 无沙箱（本地开发模式）时不得暴露必须依赖沙箱的 shell_bg_* 工具。
+	localRegistry := newBuiltinToolRegistry(cfg, nil, false)
+	if localRegistry == nil || len(localRegistry.List()) != 8 {
+		t.Fatalf("local registry = %#v (want 8 tools without shell_bg_*)", localRegistry)
+	}
+	if _, ok := localRegistry.Lookup(builtinToolShellBGStart); ok {
+		t.Fatal("shell_bg_start must not be exposed when sandbox is unavailable")
+	}
+
+	// 沙箱可用时完整暴露 11 个内置工具（含 shell_bg_* 三件套）。
+	registry := newBuiltinToolRegistry(cfg, nil, true)
+	if registry == nil || len(registry.List()) != 11 {
+		t.Fatalf("sandbox registry = %#v (want 11 tools)", registry)
 	}
 	shell, ok := registry.Lookup(builtinToolShell)
 	if !ok || shell.RiskLevel() != "high" {
 		t.Fatalf("shell tool = %#v", shell)
+	}
+	if bgStart, ok := registry.Lookup(builtinToolShellBGStart); !ok || bgStart.RiskLevel() != "high" {
+		t.Fatalf("shell_bg_start = %#v", bgStart)
 	}
 	httpTool, ok := registry.Lookup(builtinToolHTTP)
 	if !ok || httpTool.RiskLevel() != "high" {
@@ -385,14 +399,24 @@ func TestPrepareBuiltinToolsHonorsAgentBinding(t *testing.T) {
 	}); registry != nil {
 		t.Fatalf("explicit empty binding = %#v", registry)
 	}
-	// 字段缺失或为 null 时继承平台全部启用工具。
+	// 字段缺失或为 null 时继承平台全部启用工具：无沙箱时不含 shell_bg_*（7 个），注入沙箱后完整暴露（10 个）。
 	for name, config := range map[string]map[string]any{
 		"missing": {},
 		"null":    snapshot(nil),
 	} {
 		registry := worker.prepareBuiltinTools(Run{ID: uuid.New(), UserID: userID, ConfigSnapshot: config})
 		if registry == nil || len(registry.List()) != 7 {
-			t.Fatalf("%s binding registry = %#v", name, registry)
+			t.Fatalf("%s binding registry (no sandbox) = %#v (want 7)", name, registry)
+		}
+	}
+	worker.sandbox = &stubBGCleaner{}
+	for name, config := range map[string]map[string]any{
+		"missing": {},
+		"null":    snapshot(nil),
+	} {
+		registry := worker.prepareBuiltinTools(Run{ID: uuid.New(), UserID: userID, ConfigSnapshot: config})
+		if registry == nil || len(registry.List()) != 10 {
+			t.Fatalf("%s binding registry (with sandbox) = %#v (want 10)", name, registry)
 		}
 	}
 }

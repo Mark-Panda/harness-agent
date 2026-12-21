@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
@@ -33,6 +34,27 @@ func NewHTTPServer(cfg config.ServerConfig, assets fs.FS, authService AuthApplic
 	return NewHTTPServerWithLimits(cfg, assets, authService, limiter, APILimiters{}, platform...)
 }
 
+type rawClientContextKey struct{}
+
+// withRawClientContext 保存 Kratos 全局超时包装之前的原始 net/http 请求上下文，
+// 使长连接 SSE 在超过 15s 全局 HTTP Timeout 后仍能即时感知 HTTP/2 客户端断开。
+func withRawClientContext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), rawClientContextKey{}, r.Context())
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func rawClientContext(r *http.Request) context.Context {
+	if r == nil {
+		return context.Background()
+	}
+	if raw, ok := r.Context().Value(rawClientContextKey{}).(context.Context); ok && raw != nil {
+		return raw
+	}
+	return r.Context()
+}
+
 // NewHTTPServerWithLimits 构造带多维限流的 HTTP Server。
 func NewHTTPServerWithLimits(cfg config.ServerConfig, assets fs.FS, authService AuthApplication, limiter AuthRateLimiter, apiLimits APILimiters, platform ...*service.PlatformService) (*kratoshttp.Server, error) {
 	// SSE 容量与写入超时来自配置，避免慢消费者无限占用实例资源。
@@ -41,6 +63,7 @@ func NewHTTPServerWithLimits(cfg config.ServerConfig, assets fs.FS, authService 
 	options := []kratoshttp.ServerOption{
 		kratoshttp.Address(cfg.HTTP.Address),
 		kratoshttp.Timeout(cfg.HTTP.Timeout.Duration),
+		kratoshttp.Filter(withRawClientContext),
 	}
 	if cfg.HTTP.TLS.Enabled {
 		certificate, err := tls.LoadX509KeyPair(cfg.HTTP.TLS.CertFile, cfg.HTTP.TLS.KeyFile)

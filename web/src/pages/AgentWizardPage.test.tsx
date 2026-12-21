@@ -93,9 +93,16 @@ describe("AgentWizardPage approval_mode", () => {
     fireEvent.click(autoRadio);
     expect(autoRadio).toBeChecked();
 
+    const standardProfileRadio = screen.getByRole("radio", { name: "标准对话档位" });
+    const longRunningRadio = screen.getByRole("radio", { name: "长程工程任务档位" });
+    expect(standardProfileRadio).toBeChecked();
+    fireEvent.click(longRunningRadio);
+    expect(longRunningRadio).toBeChecked();
+
     fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
     await waitFor(() => expect(submittedBodies.length).toBe(1));
     expect(submittedBodies[0].approval_mode).toBe("auto");
+    expect(submittedBodies[0].execution_profile).toBe("long_running");
   });
 
   it("loads existing auto approval_mode when editing and allows switching back to require_approval", async () => {

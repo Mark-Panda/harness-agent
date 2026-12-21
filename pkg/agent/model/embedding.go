@@ -8,6 +8,9 @@ import (
 	"io"
 	"net/http"
 	"sort"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // EmbeddingRequest 是一次 OpenAI-compatible Embeddings 调用入参。
@@ -57,6 +60,7 @@ func (c *Client) Embed(ctx context.Context, request EmbeddingRequest) (Embedding
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+c.apiKey)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
 
 	response, err := c.http.Do(httpRequest)
 	if err != nil {
@@ -72,8 +76,9 @@ func (c *Client) Embed(ctx context.Context, request EmbeddingRequest) (Embedding
 	}
 
 	var payload struct {
-		ID   string `json:"id"`
-		Data []struct {
+		ID    string          `json:"id"`
+		Error json.RawMessage `json:"error"`
+		Data  []struct {
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
@@ -84,6 +89,9 @@ func (c *Client) Embed(ctx context.Context, request EmbeddingRequest) (Embedding
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&payload); err != nil {
 		return EmbeddingResponse{}, fmt.Errorf("%w: decode embedding response: %v", ErrRetryable, err)
+	}
+	if hasProviderBodyError(payload.Error) {
+		return EmbeddingResponse{}, providerBodyError(response, payload.Error)
 	}
 	if len(payload.Data) != len(request.Inputs) {
 		return EmbeddingResponse{}, fmt.Errorf("%w: embedding count %d does not match input count %d", ErrRetryable, len(payload.Data), len(request.Inputs))

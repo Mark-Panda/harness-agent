@@ -8,7 +8,7 @@ import { useRemote } from "../lib/hooks";
 import { MultiSelect } from "../components/MultiSelect";
 import { Icon } from "../components/Icon";
 import { useToast } from "../components/Toast";
-import type { Agent, AgentApprovalMode, AgentInput, AgentMode, BuiltinTool, MCP, ModelPolicy, Page, Skill, UserSkill } from "../lib/types";
+import type { Agent, AgentApprovalMode, AgentExecutionProfile, AgentInput, AgentMode, BuiltinTool, MCP, ModelPolicy, Page, Skill, UserSkill } from "../lib/types";
 import { Badge, Button, Callout, Card, ChoiceCard, ConfirmDialog, ErrorBanner, Field, Input, LoadingState, PageHeader, Select, Textarea, cn } from "../components/ui";
 
 const modes: Array<{ value: AgentMode; title: string; description: string; badge?: string }> = [
@@ -43,11 +43,37 @@ const approvalModes: Array<{
   },
 ];
 
+const executionProfiles: Array<{
+  value: AgentExecutionProfile;
+  title: string;
+  description: string;
+  badge: string;
+  badgeTone: "info" | "warning";
+}> = [
+  {
+    value: "standard",
+    title: "标准对话档位",
+    description: "适合日常问答与常规多步工具调用（默认 15 分钟 / 30 步上限），快速收敛、成本可控。",
+    badge: "默认",
+    badgeTone: "info",
+  },
+  {
+    value: "long_running",
+    title: "长程工程任务档位",
+    description: "适合跨小时复杂排查与自动化开发（默认 2 小时 / 200 步上限），开启独立并发槽位、自动上下文压缩与任务清单。",
+    badge: "长程",
+    badgeTone: "warning",
+  },
+];
+
 const stepTitles = ["基本信息", "工作方式", "模型与能力", "检查与发布"];
 
 // 平台内置工具的兜底清单；正常以 /api/v1/builtin-tools 返回的目录为准。
 const fallbackBuiltinTools: Array<{ id: string; label: string; risk: string }> = [
   { id: "shell_exec", label: "命令执行", risk: "high" },
+  { id: "shell_bg_start", label: "后台命令启动", risk: "high" },
+  { id: "shell_bg_poll", label: "后台命令轮询", risk: "low" },
+  { id: "shell_bg_kill", label: "后台命令终止", risk: "medium" },
   { id: "http_request", label: "HTTP 请求", risk: "high" },
   { id: "fs_read_file", label: "读取文件", risk: "low" },
   { id: "fs_write_file", label: "写入文件", risk: "medium" },
@@ -55,6 +81,8 @@ const fallbackBuiltinTools: Array<{ id: string; label: string; risk: string }> =
   { id: "fs_list_dir", label: "列举目录", risk: "low" },
   { id: "fs_glob", label: "文件查找", risk: "low" },
   { id: "fs_grep", label: "内容检索", risk: "low" },
+  { id: "todo_write", label: "任务清单", risk: "low" },
+  { id: "subagent_research", label: "只读研究子代理", risk: "low" },
 ];
 const fallbackBuiltinToolIDs = fallbackBuiltinTools.map((tool) => tool.id);
 
@@ -94,6 +122,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
   const [description, setDescription] = useState("");
   const [mode, setMode] = useState<AgentMode>("react");
   const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>("require_approval");
+  const [executionProfile, setExecutionProfile] = useState<AgentExecutionProfile>("standard");
   const [policyID, setPolicyID] = useState("");
   const [skillIDs, setSkillIDs] = useState<string[]>([]);
   const [userSkillIDs, setUserSkillIDs] = useState<string[]>([]);
@@ -143,6 +172,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
   const selectedPolicy = publishedPolicies.find((policy) => policy.id === policyID) ?? null;
   const selectedMode = modes.find((item) => item.value === mode) ?? modes[0];
   const selectedApprovalMode = approvalModes.find((item) => item.value === approvalMode) ?? approvalModes[0];
+  const selectedExecutionProfile = executionProfiles.find((item) => item.value === executionProfile) ?? executionProfiles[0];
 
   // 编辑草稿时只在首次加载后回填，避免用户输入被轮询覆盖。
   useEffect(() => {
@@ -153,6 +183,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
     setDescription(editing.data.description);
     setMode(editing.data.mode);
     setApprovalMode(editing.data.approval_mode ?? "require_approval");
+    setExecutionProfile(editing.data.execution_profile ?? "standard");
     setPolicyID(editing.data.model_policy_id ?? "");
     setSkillIDs(editing.data.skill_ids ?? []);
     setUserSkillIDs(editing.data.user_skill_ids ?? []);
@@ -181,7 +212,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
   const canLeaveModel = selectedPolicy !== null;
   // 有未保存内容时，关闭浏览器和返回列表前都先确认，避免整页填写白费。
   const defaultPolicyID = publishedPolicies[0]?.id ?? "";
-  const draftSignature = JSON.stringify([name.trim(), description.trim(), mode, approvalMode, policyID, [...skillIDs].sort(), [...userSkillIDs].sort(), [...excludedInherited].sort(), [...mcpIDs].sort(), [...builtinTools].sort()]);
+  const draftSignature = JSON.stringify([name.trim(), description.trim(), mode, approvalMode, executionProfile, policyID, [...skillIDs].sort(), [...userSkillIDs].sort(), [...excludedInherited].sort(), [...mcpIDs].sort(), [...builtinTools].sort()]);
   const dirty = useMemo(() => {
     if (savedDraft?.signature === draftSignature) return false;
     if (isEditing && editing.data) {
@@ -190,6 +221,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
         || description !== editing.data.description
         || mode !== editing.data.mode
         || approvalMode !== (editing.data.approval_mode ?? "require_approval")
+        || executionProfile !== (editing.data.execution_profile ?? "standard")
         || policyID !== (editing.data.model_policy_id ?? "")
         || !sameIDs(skillIDs, editing.data.skill_ids ?? [])
         || !sameIDs(userSkillIDs, editing.data.user_skill_ids ?? [])
@@ -201,13 +233,14 @@ function AgentWizard({ agentId }: { agentId?: string }) {
       || description.trim().length > 0
       || mode !== "react"
       || approvalMode !== "require_approval"
+      || executionProfile !== "standard"
       || policyID !== defaultPolicyID
       || skillIDs.length > 0
       || userSkillIDs.length > 0
       || mcpIDs.length > 0
       || excludedInherited.length > 0
       || [...builtinTools].sort().join() !== [...defaultBuiltinToolIDs].sort().join();
-  }, [isEditing, editing.data, name, description, mode, approvalMode, policyID, defaultPolicyID, skillIDs, userSkillIDs, excludedInherited, mcpIDs, builtinTools, defaultBuiltinKey, draftSignature, savedDraft]);
+  }, [isEditing, editing.data, name, description, mode, approvalMode, executionProfile, policyID, defaultPolicyID, skillIDs, userSkillIDs, excludedInherited, mcpIDs, builtinTools, defaultBuiltinKey, draftSignature, savedDraft]);
 
   const blocker = useBlocker(({ currentLocation, nextLocation }) =>
     !allowNavigation.current && dirty && currentLocation.pathname !== nextLocation.pathname,
@@ -257,6 +290,7 @@ function AgentWizard({ agentId }: { agentId?: string }) {
         description: description.trim(),
         mode,
         approval_mode: approvalMode,
+        execution_profile: executionProfile,
         model_policy_id: selectedPolicy.id,
         model_policy_version: selectedPolicy.version,
         skill_ids: skillIDs,
@@ -399,6 +433,21 @@ function AgentWizard({ agentId }: { agentId?: string }) {
                   description={item.description}
                   badge={<Badge tone={item.badgeTone}>{item.badge}</Badge>}
                   onSelect={() => setApprovalMode(item.value)}
+                />
+              ))}
+            </div>
+          </Card>
+          <Card title="执行时长与预算档位" description="按任务复杂度选择标准短对话或长程工程任务预算档位。">
+            <div className="grid gap-3 md:grid-cols-2" role="radiogroup" aria-label="选择执行预算档位">
+              {executionProfiles.map((item) => (
+                <ChoiceCard
+                  key={item.value}
+                  name="agent-execution-profile"
+                  selected={executionProfile === item.value}
+                  title={item.title}
+                  description={item.description}
+                  badge={<Badge tone={item.badgeTone}>{item.badge}</Badge>}
+                  onSelect={() => setExecutionProfile(item.value)}
                 />
               ))}
             </div>
@@ -551,6 +600,14 @@ function AgentWizard({ agentId }: { agentId?: string }) {
                 <Badge tone={selectedApprovalMode.badgeTone}>{selectedApprovalMode.badge}</Badge>
               </dd>
               <dd className="mt-1 text-xs leading-5 text-muted">{selectedApprovalMode.description}</dd>
+            </div>
+            <div className="rounded-lg border border-line bg-paper-raised p-4">
+              <dt className="text-[11px] tracking-wide text-muted">执行预算档位</dt>
+              <dd className="mt-1 flex flex-wrap items-center gap-2 text-lg text-ink">
+                <span>{selectedExecutionProfile.title}</span>
+                <Badge tone={selectedExecutionProfile.badgeTone}>{selectedExecutionProfile.badge}</Badge>
+              </dd>
+              <dd className="mt-1 text-xs leading-5 text-muted">{selectedExecutionProfile.description}</dd>
             </div>
             <div className="rounded-lg border border-line bg-paper-raised p-4">
               <dt className="text-[11px] tracking-wide text-muted">选模规则</dt>

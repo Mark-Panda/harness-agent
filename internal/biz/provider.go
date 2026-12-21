@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -297,6 +298,9 @@ func validateProviderInput(id uuid.UUID, input ProviderInput) (Provider, error) 
 	if err != nil || baseURL.Scheme != "https" || baseURL.Host == "" || baseURL.User != nil || baseURL.RawQuery != "" || baseURL.Fragment != "" {
 		return Provider{}, invalid("provider base URL must be an HTTPS endpoint without credentials, query or fragment")
 	}
+	if isBlockedProviderHost(baseURL.Hostname()) {
+		return Provider{}, invalid("provider base URL targets a disallowed metadata or link-local address")
+	}
 	status := input.Status
 	if status == "" {
 		status = ProviderEnabled
@@ -308,4 +312,28 @@ func validateProviderInput(id uuid.UUID, input ProviderInput) (Provider, error) 
 		return Provider{}, invalid("provider data region is too long")
 	}
 	return Provider{ID: id, Name: name, ProviderType: "openai_compatible", BaseURL: strings.TrimRight(baseURL.String(), "/"), Status: status, DataRegion: strings.TrimSpace(input.DataRegion)}, nil
+}
+
+var awsIPv6IMDSPrefix = func() *net.IPNet {
+	_, network, _ := net.ParseCIDR("fd00:ec2::/32")
+	return network
+}()
+
+// isBlockedProviderHost 拦截指向云元数据、链路本地、组播或未指定地址的供应商基址。
+func isBlockedProviderHost(host string) bool {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if trimmed == "" || trimmed == "metadata.google.internal" || trimmed == "metadata" {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	if ip == nil {
+		return false
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+		return true
+	}
+	if ip.Equal(net.ParseIP("100.100.100.200")) {
+		return true
+	}
+	return awsIPv6IMDSPrefix != nil && awsIPv6IMDSPrefix.Contains(ip)
 }

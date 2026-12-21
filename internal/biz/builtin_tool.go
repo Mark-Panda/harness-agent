@@ -72,11 +72,20 @@ var ErrBuiltinIdentityMissing = errors.New("builtin tool requires run identity")
 // BuiltinToolNames 返回平台支持的内置工具名称清单。
 func BuiltinToolNames() []string {
 	return []string{
-		builtinToolShell, builtinToolHTTP,
+		builtinToolShell, builtinToolShellBGStart, builtinToolShellBGPoll, builtinToolShellBGKill,
+		builtinToolHTTP,
 		builtinToolReadFile, builtinToolWriteFile, builtinToolEditFile,
 		builtinToolListDir, builtinToolGlob, builtinToolGrep,
+		builtinToolTodoWrite, builtinToolSubagentResearch,
 	}
 }
+
+// isInProcessBuiltinTool 判断是否为纯控制面进程内工具（无 OS/网络/文件副作用，不路由至沙箱）。
+func isInProcessBuiltinTool(name string) bool {
+	return name == builtinToolTodoWrite || name == builtinToolSubagentResearch
+}
+
+const builtinToolSubagentResearch = "subagent_research"
 
 // builtinToolNameSet 用于 Agent 绑定校验，拒绝未知工具名。
 var builtinToolNameSet = func() map[string]struct{} {
@@ -187,7 +196,12 @@ type builtinToolRegistry struct {
 }
 
 // newBuiltinToolRegistry 按配置注册内置工具；全部关闭时返回 nil。
-func newBuiltinToolRegistry(config BuiltinToolConfig, shellSem chan struct{}) react.Registry {
+// 后台异步命令工具（shell_bg_*）仅在沙箱可用时注册，避免本地开发模式下暴露必败工具。
+func newBuiltinToolRegistry(config BuiltinToolConfig, shellSem chan struct{}, sandboxAvailable ...bool) react.Registry {
+	hasSandbox := false
+	if len(sandboxAvailable) > 0 {
+		hasSandbox = sandboxAvailable[0]
+	}
 	registry := &builtinToolRegistry{bindings: map[string]react.Tool{}}
 	add := func(tool react.Tool) {
 		registry.bindings[tool.Spec().Name] = tool
@@ -198,6 +212,11 @@ func newBuiltinToolRegistry(config BuiltinToolConfig, shellSem chan struct{}) re
 			ensureBuiltinWorkdir(config.Shell.WorkDir)
 		}
 		add(&shellExecTool{config: config.Shell.normalize(), sem: shellSem, shell: resolveShellBinary(config.Shell.ShellPath)})
+		if hasSandbox {
+			add(&shellBGTool{name: builtinToolShellBGStart})
+			add(&shellBGTool{name: builtinToolShellBGPoll})
+			add(&shellBGTool{name: builtinToolShellBGKill})
+		}
 	}
 	if config.HTTP.Enabled {
 		add(&httpRequestTool{config: config.HTTP.normalize()})
@@ -243,6 +262,12 @@ func (r *builtinToolRegistry) List() []react.ToolSpec {
 // prepareBuiltinTools 按 Worker 配置注册内置工具。
 // 本机执行时按用户派生独立工作区，禁止不同用户共享同一目录。
 func (w *ExecutionWorker) prepareBuiltinTools(run Run) react.Registry {
+	return w.prepareBuiltinToolsWithControlTools(run, nil, nil)
+}
+
+// prepareBuiltinToolsWithControlTools 注册平台内置工具及 Run 级控制面工具（如 todo_write、subagent_research）。
+// 规则：控制面工具在 Agent 显式绑定时始终可用；未限制内置工具（builtin_tools=null）且为 long_running 档位时自动注入。
+func (w *ExecutionWorker) prepareBuiltinToolsWithControlTools(run Run, todoState *RunTodoState, extraControlTools []react.Tool) react.Registry {
 	if run.UserID == uuid.Nil {
 		return nil
 	}
@@ -253,13 +278,95 @@ func (w *ExecutionWorker) prepareBuiltinTools(run Run) react.Registry {
 	if config.Shell.AllowLocalExecution {
 		config.Shell.WorkDir = builtinUserWorkspace(config.Shell.WorkDir, run.UserID)
 	}
-	registry := newBuiltinToolRegistry(config, w.builtinExecSem)
+	baseRegistry := newBuiltinToolRegistry(config, w.builtinExecSem, w.sandbox != nil)
 	allowed, restricted := snapshotBuiltinTools(run)
-	if !restricted {
-		// 历史 Agent 快照没有 builtin_tools 字段，继承平台全部启用工具。
-		return registry
+
+	controlTools := make([]react.Tool, 0, len(extraControlTools)+1)
+	if todoState != nil {
+		controlTools = append(controlTools, newTodoWriteTool(todoState))
 	}
-	return filterBuiltinRegistry(registry, allowed)
+	controlTools = append(controlTools, extraControlTools...)
+
+	if !restricted {
+		if len(controlTools) == 0 || runExecutionProfile(run) != AgentExecutionLongRunning {
+			return baseRegistry
+		}
+		return combineToolRegistries(baseRegistry, newStaticToolRegistry(controlTools))
+	}
+	// Agent 显式绑定列表可包含控制面工具（即使 Shell/HTTP/Files 全部关闭）。
+	full := combineToolRegistries(baseRegistry, newStaticToolRegistry(controlTools))
+	return filterBuiltinRegistry(full, allowed)
+}
+
+// prepareReadOnlyWorkspaceTools 为只读研究子代理构造独立的工作区只读文件工具集，
+// 只要平台启用了文件工具即自动可用，不要求主 Agent 的 builtin_tools 显式同时勾选全部 fs_*。
+// 所有子代理文件工具统一经由 w.invokeTool 路由（与主 Agent 保持一致的 OpenSandbox/本地隔离语义），
+// 但不创建父 Run 的 ExecutionStep，避免误触发父 Run 恢复对账。
+func (w *ExecutionWorker) prepareReadOnlyWorkspaceTools(run Run) react.Registry {
+	if run.UserID == uuid.Nil || !w.config.BuiltinTools.Files.Enabled {
+		return nil
+	}
+	filesConfig := w.config.BuiltinTools.Files
+	if filesConfig.AllowLocalExecution {
+		filesConfig.Root = builtinUserWorkspace(filesConfig.Root, run.UserID)
+		ensureBuiltinWorkdir(filesConfig.Root)
+	}
+	normalized := filesConfig.normalize()
+	rawTools := []react.Tool{
+		&fileTool{name: builtinToolReadFile, config: normalized},
+		&fileTool{name: builtinToolListDir, config: normalized},
+		&fileTool{name: builtinToolGlob, config: normalized},
+		&fileTool{name: builtinToolGrep, config: normalized},
+	}
+	tools := make([]react.Tool, 0, len(rawTools))
+	for _, inner := range rawTools {
+		tools = append(tools, &subagentRoutedTool{worker: w, run: run, inner: inner})
+	}
+	return newStaticToolRegistry(tools)
+}
+
+// subagentRoutedTool 让只读研究子代理的文件工具走与主 Agent 相同的沙箱路由（w.invokeTool），
+// 既保证纯沙箱模式可用、混合模式看到同一 OpenSandbox /workspace，又严格遵守沙箱隔离约束。
+type subagentRoutedTool struct {
+	worker *ExecutionWorker
+	run    Run
+	inner  react.Tool
+}
+
+func (t *subagentRoutedTool) Spec() react.ToolSpec { return t.inner.Spec() }
+
+func (t *subagentRoutedTool) RiskLevel() string { return t.inner.RiskLevel() }
+
+func (t *subagentRoutedTool) MCPIdentity() mcp.ToolIdentity { return mcp.IdentityOf(t.inner) }
+
+func (t *subagentRoutedTool) Invoke(ctx context.Context, arguments json.RawMessage) (json.RawMessage, error) {
+	if t.worker == nil {
+		return t.inner.Invoke(ctx, arguments)
+	}
+	return t.worker.invokeTool(withRunToolIdentity(ctx, t.run), t.inner, arguments)
+}
+
+func newStaticToolRegistry(tools []react.Tool) react.Registry {
+	if len(tools) == 0 {
+		return nil
+	}
+	bindings := make(map[string]react.Tool, len(tools))
+	specs := make([]react.ToolSpec, 0, len(tools))
+	for _, tool := range tools {
+		if tool == nil {
+			continue
+		}
+		spec := tool.Spec()
+		if _, exists := bindings[spec.Name]; exists {
+			continue
+		}
+		bindings[spec.Name] = tool
+		specs = append(specs, spec)
+	}
+	if len(specs) == 0 {
+		return nil
+	}
+	return &builtinToolRegistry{bindings: bindings, specs: specs}
 }
 
 // snapshotBuiltinTools 读取 Agent 发布快照中的内置工具绑定。
@@ -598,12 +705,12 @@ func (t *httpRequestTool) Invoke(ctx context.Context, arguments json.RawMessage)
 	}
 	client := &http.Client{
 		Timeout: timeout, Transport: builtinHTTPTransport(),
-		// 限制重定向次数；跨主机重定向时剥离敏感认证头，防止自定义 API Key / Authorization 泄露给跳转目标。
+		// 限制重定向次数；跨源（含同主机 HTTPS 降级至 HTTP 或跨端口）重定向时剥离敏感认证头，防止凭证明文泄露。
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= t.config.MaxRedirects {
 				return http.ErrUseLastResponse
 			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			if len(via) > 0 && !sameHTTPOrigin(req.URL, via[0].URL) {
 				req.Header.Del("Authorization")
 				req.Header.Del("Proxy-Authorization")
 				req.Header.Del("Cookie")
@@ -719,4 +826,30 @@ func blockedBuiltinAddress(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// sameHTTPOrigin 判断两个 URL 是否同源（协议、主机名与归一化端口均一致），
+// 防止同主机 HTTPS→HTTP 降级或跨端口重定向泄漏认证头。
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA != schemeB {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	portOf := func(u *url.URL, scheme string) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return portOf(a, schemeA) == portOf(b, schemeB)
 }

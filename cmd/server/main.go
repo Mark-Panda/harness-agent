@@ -436,6 +436,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	agentService.WithLongRunningAdminOnly(cfg.Agent.Worker.LongRunning.AdminOnly)
 	// 飞书机器人注册与助手绑定：机器人与绑定关系均按归属用户隔离。
 	feishuBotRepository := data.NewFeishuBotRepository(appDB)
 	feishuBotService, err := biz.NewFeishuBotService(feishuBotRepository, credentialKeys, credentialKeys)
@@ -455,7 +456,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	summaryRepository := data.NewSummaryRepository(appDB)
+	summaryRepository := data.NewSummaryRepository(appDB).WithSummaryCache(redisClient, 30*time.Minute)
 	jobRepository := data.NewJobRepository(appDB)
 	memoryRepository := data.NewMemoryRepository(appDB)
 	factRepository := data.NewFactRepository(appDB)
@@ -549,10 +550,8 @@ func run() error {
 		}()
 		sessionOptions = append(sessionOptions, biz.WithSessionSandboxReleaser(sandboxLifecycle))
 	}
-	// 飞书启用时阻止群聊话题被改为私有记忆，避免个人画像与长期记忆注入共享上下文。
-	if cfg.Feishu.Enabled {
-		sessionOptions = append(sessionOptions, biz.WithSharedSessionDetector(data.NewFeishuConversationRepository(appDB)))
-	}
+	// 始终挂载 SharedSessionDetector：即使后续关闭 cfg.Feishu.Enabled，历史飞书群聊绑定也绝不能被切回 private 记忆策略。
+	sessionOptions = append(sessionOptions, biz.WithSharedSessionDetector(data.NewFeishuConversationRepository(appDB)))
 	sessionService, err := biz.NewSessionService(sessionRepository, quotaLimits, sessionOptions...)
 	if err != nil {
 		return err
@@ -601,6 +600,7 @@ func run() error {
 		biz.WithBudgets(budgetService),
 		biz.WithModelCalls(data.NewModelCallRepository(appDB)),
 		biz.WithRunDeadline(cfg.Agent.Worker.RunDeadline.Duration),
+		biz.WithLongRunningRunDeadline(cfg.Agent.Worker.LongRunning.Enabled, cfg.Agent.Worker.LongRunning.RunDeadline.Duration),
 	)
 	if err != nil {
 		return err
@@ -610,15 +610,21 @@ func run() error {
 		return err
 	}
 	filesEnabled := cfg.Agent.Tools.Files.Enabled
+	shellBGEnabled := cfg.Agent.Tools.Shell.Enabled && sandboxRunner != nil
 	platformService.BuiltinTools = service.BuiltinToolCatalog(map[string]bool{
-		"shell_exec":    cfg.Agent.Tools.Shell.Enabled,
-		"http_request":  cfg.Agent.Tools.HTTP.Enabled,
-		"fs_read_file":  filesEnabled,
-		"fs_write_file": filesEnabled,
-		"fs_edit_file":  filesEnabled,
-		"fs_list_dir":   filesEnabled,
-		"fs_glob":       filesEnabled,
-		"fs_grep":       filesEnabled,
+		"shell_exec":        cfg.Agent.Tools.Shell.Enabled,
+		"shell_bg_start":    shellBGEnabled,
+		"shell_bg_poll":     shellBGEnabled,
+		"shell_bg_kill":     shellBGEnabled,
+		"http_request":      cfg.Agent.Tools.HTTP.Enabled,
+		"fs_read_file":      filesEnabled,
+		"fs_write_file":     filesEnabled,
+		"fs_edit_file":      filesEnabled,
+		"fs_list_dir":       filesEnabled,
+		"fs_glob":           filesEnabled,
+		"fs_grep":           filesEnabled,
+		"todo_write":        true,
+		"subagent_research": filesEnabled,
 	})
 	userSkillService, err := biz.NewUserSkillService(userSkillRepository)
 	if err != nil {
@@ -919,6 +925,21 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		var longRunningGlobalLimiter, longRunningUserLimiter model.ConcurrencyLimiter
+		if cfg.Agent.Worker.LongRunning.Enabled {
+			if cfg.Agent.Worker.LongRunning.GlobalConcurrency > 0 {
+				longRunningGlobalLimiter, err = data.NewRedisConcurrencyLimiter(redisClient, cfg.Agent.Worker.LongRunning.GlobalConcurrency, cfg.Agent.Worker.ConcurrencyLease.Duration, 100*time.Millisecond)
+				if err != nil {
+					return err
+				}
+			}
+			if cfg.Agent.Worker.LongRunning.PerUserConcurrency > 0 {
+				longRunningUserLimiter, err = data.NewRedisConcurrencyLimiter(redisClient, cfg.Agent.Worker.LongRunning.PerUserConcurrency, cfg.Agent.Worker.ConcurrencyLease.Duration, 100*time.Millisecond)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		workerDeps := biz.ExecutionWorkerDependencies{
 			Jobs: jobRepository, Runs: runRepository, Sessions: sessionRepository,
 			SessionPolicies: sessionRepository,
@@ -930,6 +951,7 @@ func run() error {
 			Attachments:   attachmentRepository,
 			SkillBundles:  skillBundleRepository,
 			GlobalLimiter: globalLimiter, UserLimiter: userLimiter,
+			LongRunningGlobalLimiter: longRunningGlobalLimiter, LongRunningUserLimiter: longRunningUserLimiter,
 			Health: routeHealth, LoopGuard: data.NewRedisLoopGuardFactory(redisClient, 24*time.Hour), Sandbox: sandboxRunner,
 		}
 		// 仅在非 nil 时赋给接口字段，避免 Go typed-nil 接口导致关闭某记忆模块后出现空指针 Panic。
@@ -948,8 +970,8 @@ func run() error {
 		if factIndexer != nil {
 			workerDeps.FactTrigger = factIndexer
 		}
-		executionWorker, err := biz.NewExecutionWorker(workerDeps, biz.WorkerConfig{
-			WorkerID: workerID, Concurrency: cfg.Agent.Worker.Concurrency,
+		workerCfg := biz.WorkerConfig{
+			WorkerID: workerID, JobType: biz.JobTypeAgentRun, Concurrency: cfg.Agent.Worker.Concurrency,
 			PollInterval: cfg.Agent.Worker.PollInterval.Duration, Lease: cfg.Agent.Worker.Lease.Duration,
 			Heartbeat: cfg.Agent.Worker.Heartbeat.Duration, CancelPoll: cfg.Agent.Worker.CancelPoll.Duration,
 			MaxPayloadBytes:           cfg.Agent.ExecutionRecords.MaxInlinePayloadBytes,
@@ -997,6 +1019,27 @@ func run() error {
 			ReserveOutputTokens:    int(cfg.Agent.ModelRouting.ReserveOutputTokens),
 			SafetyMarginTokens:     int(cfg.Agent.ModelRouting.SafetyMarginTokens),
 			HistoryLimit:           cfg.Agent.Memory.HotWindowMessages,
+			LongRunning: biz.LongRunningConfig{
+				Enabled:             cfg.Agent.Worker.LongRunning.Enabled,
+				RunDeadline:         cfg.Agent.Worker.LongRunning.RunDeadline.Duration,
+				ReactMaxSteps:       cfg.Agent.Worker.LongRunning.ReactMaxSteps,
+				MaxAttemptsPerRun:   cfg.Agent.Worker.LongRunning.MaxAttemptsPerRun,
+				ReactMaxTotalTokens: cfg.Agent.Worker.LongRunning.ReactMaxTotalTokens,
+				ReactMaxCost:        cfg.Agent.Worker.LongRunning.ReactMaxCost,
+			},
+			Compaction: biz.InRunCompactionConfig{
+				Enabled:              cfg.Agent.Worker.Compaction.Enabled,
+				ThresholdRatio:       cfg.Agent.Worker.Compaction.ThresholdRatio,
+				KeepRecentMessages:   cfg.Agent.Worker.Compaction.KeepRecentMessages,
+				MaxOutputTokens:      cfg.Agent.Worker.Compaction.MaxOutputTokens,
+				RequestTimeout:       cfg.Agent.Worker.Compaction.RequestTimeout.Duration,
+				MaxCompactionsPerRun: cfg.Agent.Worker.Compaction.MaxCompactionsPerRun,
+			},
+			StallGuard: biz.StallGuardConfig{
+				Enabled:   cfg.Agent.Worker.StallGuard.Enabled,
+				WarnSteps: cfg.Agent.Worker.StallGuard.WarnSteps,
+				StopSteps: cfg.Agent.Worker.StallGuard.StopSteps,
+			},
 			Routing: model.RouterConfig{
 				MinContextTokens:    cfg.Agent.ModelRouting.MinContextTokens,
 				MaxAttemptsPerModel: cfg.Agent.ModelRouting.MaxAttemptsPerModel,
@@ -1010,7 +1053,8 @@ func run() error {
 				Temperature:         cfg.Agent.Worker.Temperature,
 				Limiter:             providerLimiter,
 			},
-		})
+		}
+		executionWorker, err := biz.NewExecutionWorker(workerDeps, workerCfg)
 		if err != nil {
 			return err
 		}
@@ -1019,6 +1063,30 @@ func run() error {
 			defer workers.Done()
 			executionWorker.Start(workerContext)
 		}()
+		// 长程任务使用独立的队列（agent.run.long_running）与独立 Worker 协程池，
+		// 彻底避免长任务占满普通短对话协程导致短请求饿死。
+		if cfg.Agent.Worker.LongRunning.Enabled {
+			lrCfg := workerCfg
+			lrCfg.WorkerID = workerID + "-long-running"
+			lrCfg.JobType = biz.JobTypeAgentRunLongRunning
+			lrConcurrency := cfg.Agent.Worker.Concurrency
+			if lrConcurrency < 1 {
+				lrConcurrency = 1
+			}
+			if cfg.Agent.Worker.LongRunning.GlobalConcurrency > 0 && cfg.Agent.Worker.LongRunning.GlobalConcurrency < lrConcurrency {
+				lrConcurrency = cfg.Agent.Worker.LongRunning.GlobalConcurrency
+			}
+			lrCfg.Concurrency = lrConcurrency
+			longRunningWorker, err := biz.NewExecutionWorker(workerDeps, lrCfg)
+			if err != nil {
+				return err
+			}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				longRunningWorker.Start(workerContext)
+			}()
+		}
 	}
 	if cfg.Agent.Memory.Summary.Enabled {
 		// 摘要 Worker 复用 Run 的模型候选与凭证解密能力，并受统一供应商并发舱壁约束。
@@ -1191,7 +1259,8 @@ func run() error {
 	if cfg.Agent.Worker.Enabled {
 		// 删除 Worker 与执行 Worker 同进程运行，清理任务使用独立租约与重试预算。
 		deletionExecutor := data.NewDeletionExecutor(appDB, hotMessages).
-			WithLoopGuard(data.NewRedisLoopGuardFactory(redisClient, 24*time.Hour))
+			WithLoopGuard(data.NewRedisLoopGuardFactory(redisClient, 24*time.Hour)).
+			WithSummaries(summaryRepository)
 		deletionDeps := biz.DeletionWorkerDependencies{
 			Requests: deletionRepository, Executor: deletionExecutor, Logger: slog.Default(),
 		}

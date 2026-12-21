@@ -53,8 +53,9 @@ agent:
 ```
 
 关键特性：
-- **多用户会话隔离**：按 `(user_id, session_id)` 分配独立沙箱实例，通过 Redis 映射与分布式创建锁确保多副本下同一会话只创建一个实例；会话归档、删除会话与注销账号时均主动销毁关联沙箱，空闲后按 TTL 自动回收。
-- **内置工具全覆盖**：`shell_exec`、`http_request`、`fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_glob`、`fs_grep` 全部路由到沙箱内 `/workspace` 执行。
+- **多用户会话隔离与长任务保活**：按 `(user_id, session_id)` 分配独立沙箱实例，通过 Redis 映射与分布式创建锁确保多副本下同一会话只创建一个实例；审批等待期自动按 `TTL/3` 节流续期防止工作区丢失；会话归档、删除会话与注销账号时均主动销毁关联沙箱，空闲后按 TTL 自动回收。
+- **内置工具全覆盖**：`shell_exec`、`shell_bg_start`、`shell_bg_poll`、`shell_bg_kill`、`http_request`、`fs_read_file`、`fs_write_file`、`fs_edit_file`、`fs_list_dir`、`fs_glob`、`fs_grep` 全部路由到沙箱内 `/workspace` 执行；Run 结束或取消时自动清理该 Run 在容器 `/tmp/.harness-bg/` 启动的残留后台进程组。
+- **长程任务档位与护栏**：Agent 支持 `execution_profile`（`standard` 默认 15m/30 步，`long_running` 默认 2h/200 步并走独立并发舱壁，可通过 `agent.worker.long_running.admin_only` 控制权限），配套 Run 内两级自动压缩（`InRunCompactor`）、结构化任务清单（`todo_write`）、只读研究子代理（`subagent_research`）及持久化停滞守卫（`StallGuard`）。
 - **技能脚本沙箱执行**：`skill_run_script` 每次执行前先清空 `/workspace/.skills/<skill_id>/` 再上传完整技能包，以 `Argv` 方式隔离执行（无 Shell 拼接注入），同时继续受助手的 `approval_mode`（需要审批 / 全自动）约束。
 - **高风险 MCP 职责分离**：高风险 MCP 走独立 `opensandbox.mcp_proxy_endpoint`（仓库内置 `cmd/sandbox-runner` 实现 `/execute/mcp` 契约）；未配置时失败关闭，绝不回退到应用进程内执行。
 
@@ -66,9 +67,11 @@ agent:
 
 支持接口：
 - `GET /health`：存活检查，返回 `{"status":"ok"}`。
-- `POST /execute`：执行内置工具与技能包脚本（后端连接 OpenSandbox）。
+- `POST /execute`：执行内置工具（含 `shell_bg_start` / `shell_bg_poll` / `shell_bg_kill`）与技能包脚本（后端连接 OpenSandbox）。
 - `POST /execute/mcp`：按 `server_id` 读取实时 MCP 记录与加密凭据，核验 `status=enabled` 与端点 SHA-256 指纹后通过安全 MCP 客户端执行 `original_name`。
 - `POST /release`：按 `{user_id, session_id}` 销毁会话沙箱，或省略 `session_id` 销毁该用户全部沙箱。
+- `POST /cleanup-bg`：按 `{user_id, session_id, run_id}` 清理指定 Run 在沙箱内拉起的残留后台进程组。
+- `POST /renew`：按 `{user_id, session_id}` 为等待审批中的已有会话沙箱续期 TTL（绝不新建容器）。
 
 应用通过 `pkg/sandbox` 客户端调用独立 Sandbox Runner，契约如下：
 

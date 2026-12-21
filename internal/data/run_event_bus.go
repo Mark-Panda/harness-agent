@@ -21,6 +21,10 @@ const runEventReconnectDelay = time.Second
 type RunEventBus struct {
 	// client Redis 客户端，支持单机与集群。
 	client redis.UniversalClient
+	// instanceID 本进程唯一标识，用于过滤自发自收的 Redis 广播，避免本地 fanout + PSUBSCRIBE 双倍查库。
+	instanceID string
+	// pubCh 异步有界发布队列，防止 Redis 抖动时 1s 同步 Publish 阻塞 ExecutionWorker 流式写入。
+	pubCh chan uuid.UUID
 	// mu 保护 subscribers 与 activePubSub。
 	mu sync.Mutex
 	// subscribers Run ID 到等待者集合。
@@ -32,11 +36,13 @@ type RunEventBus struct {
 	cancel context.CancelFunc
 	// stop 关闭信号。
 	stop chan struct{}
+	// wg 追踪 publishLoop 与 subscribeLoop，保证 Close 返回后所有后台协程已完全退出。
+	wg sync.WaitGroup
 	// once 保证 Close 幂等。
 	once sync.Once
 }
 
-// NewRunEventBus 构造事件总线并启动订阅协程；client 为空时返回 nil，调用方按无通知模式降级。
+// NewRunEventBus 构造事件总线并启动订阅与异步发布协程；client 为空时返回 nil，调用方按无通知模式降级。
 func NewRunEventBus(client redis.UniversalClient) *RunEventBus {
 	if client == nil {
 		return nil
@@ -44,25 +50,67 @@ func NewRunEventBus(client redis.UniversalClient) *RunEventBus {
 	ctx, cancel := context.WithCancel(context.Background())
 	bus := &RunEventBus{
 		client:      client,
+		instanceID:  uuid.NewString(),
+		pubCh:       make(chan uuid.UUID, 1024),
 		subscribers: map[uuid.UUID]map[chan struct{}]struct{}{},
 		ctx:         ctx,
 		cancel:      cancel,
 		stop:        make(chan struct{}),
 	}
+	bus.wg.Add(2)
+	go bus.publishLoop()
 	go bus.subscribeLoop()
 	return bus
 }
 
-// Publish 通知指定 Run 有新事件；先本地扇出保证同实例即时可见，再尽力广播到其他实例。
-// 失败不返回错误：通知是加速手段，SSE 兜底轮询仍能发现漏掉的事件。
-func (b *RunEventBus) Publish(ctx context.Context, runID uuid.UUID) {
+// Publish 通知指定 Run 有新事件；先本地扇出保证同实例即时可见，再非阻塞入队异步广播到其他实例。
+// 队列满或 Redis 抖动时静默丢弃加速信号，绝不阻塞 ExecutionWorker，SSE 3 秒兜底轮询仍可覆盖。
+func (b *RunEventBus) Publish(_ context.Context, runID uuid.UUID) {
 	if b == nil || runID == uuid.Nil {
 		return
 	}
 	b.fanout(runID)
-	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	_ = b.client.Publish(pubCtx, runEventChannelPrefix+runID.String(), "1").Err()
+	select {
+	case b.pubCh <- runID:
+	default:
+	}
+}
+
+// publishLoop 异步消费发布队列并批量合并不重复的 Run 通知，通过单次 Pipeline 广播隔离 Redis 延迟。
+func (b *RunEventBus) publishLoop() {
+	defer b.wg.Done()
+	for {
+		select {
+		case <-b.stop:
+			return
+		case runID := <-b.pubCh:
+			select {
+			case <-b.stop:
+				return
+			default:
+			}
+			// 合并队列中短时间内堆积的同 Run 信号，降低高频 256B delta 下的 Redis 压力。
+			batch := map[uuid.UUID]struct{}{runID: {}}
+		drain:
+			for len(batch) < 64 {
+				select {
+				case <-b.stop:
+					return
+				case nextID := <-b.pubCh:
+					batch[nextID] = struct{}{}
+				default:
+					break drain
+				}
+			}
+			pubCtx, cancel := context.WithTimeout(b.ctx, time.Second)
+			pipe := b.client.Pipeline()
+			for id := range batch {
+				pipe.Publish(pubCtx, runEventChannelPrefix+id.String(), b.instanceID)
+			}
+			_, _ = pipe.Exec(pubCtx)
+			cancel()
+		}
+	}
 }
 
 // Subscribe 订阅指定 Run 的通知；返回信号通道与退订函数。
@@ -94,7 +142,7 @@ func (b *RunEventBus) Subscribe(runID uuid.UUID) (<-chan struct{}, func()) {
 	}
 }
 
-// Close 停止订阅协程并关闭活跃 PubSub 连接；重复调用安全。
+// Close 停止订阅与发布协程、关闭活跃 PubSub 连接并等待全部后台协程退出；重复调用安全。
 func (b *RunEventBus) Close() {
 	if b == nil {
 		return
@@ -111,6 +159,7 @@ func (b *RunEventBus) Close() {
 		if active != nil {
 			_ = active.Close()
 		}
+		b.wg.Wait()
 	})
 }
 
@@ -128,6 +177,7 @@ func (b *RunEventBus) fanout(runID uuid.UUID) {
 
 // subscribeLoop 维护 Redis 订阅；连接断开后按固定间隔重连，直到总线关闭。
 func (b *RunEventBus) subscribeLoop() {
+	defer b.wg.Done()
 	for {
 		select {
 		case <-b.stop:
@@ -168,6 +218,10 @@ func (b *RunEventBus) subscribeLoop() {
 			case message, ok := <-channels:
 				if !ok {
 					break loop
+				}
+				// 忽略本实例自己发出的通知（Publish 已执行过本地 fanout），避免单事件触发双倍 PG 查库。
+				if message.Payload == b.instanceID {
+					continue
 				}
 				runID := strings.TrimPrefix(message.Channel, runEventChannelPrefix)
 				if parsed, parseErr := uuid.Parse(runID); parseErr == nil {

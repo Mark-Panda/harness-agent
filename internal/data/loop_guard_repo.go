@@ -43,6 +43,19 @@ func (f *RedisLoopGuardFactory) ForRun(userID, sessionID, runID uuid.UUID) einoe
 	}
 }
 
+// ForRunStall 返回绑定到同一用户、会话与 Run 的停滞守卫存储；
+// 复用 loop_guard:* 键前缀，在会话删除与账号注销时与循环守卫一起自动清理。
+func (f *RedisLoopGuardFactory) ForRunStall(userID, sessionID, runID uuid.UUID) einoext.StallGuardStore {
+	if f == nil || f.client == nil || userID == uuid.Nil || sessionID == uuid.Nil || runID == uuid.Nil {
+		return nil
+	}
+	return &redisStallGuardStore{
+		client: f.client,
+		key:    fmt.Sprintf("session:%s:%s:loop_guard:%s:stall", userID.String(), sessionID.String(), runID.String()),
+		ttl:    f.ttl,
+	}
+}
+
 // DeleteSession 清理指定用户与会话下的全部 loop_guard Redis 键（使用 SCAN 避免阻塞 Redis）。
 func (f *RedisLoopGuardFactory) DeleteSession(ctx context.Context, userID, sessionID uuid.UUID) error {
 	if f == nil || f.client == nil || userID == uuid.Nil || sessionID == uuid.Nil {
@@ -109,6 +122,47 @@ func (s *redisLoopGuardStore) Load(ctx context.Context) (einoext.LoopGuardSnapsh
 }
 
 func (s *redisLoopGuardStore) Save(ctx context.Context, snapshot einoext.LoopGuardSnapshot) error {
+	if s == nil || s.client == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	return s.client.Set(ctx, s.key, encoded, s.ttl).Err()
+}
+
+type redisStallGuardStore struct {
+	client *redis.Client
+	key    string
+	ttl    time.Duration
+}
+
+func (s *redisStallGuardStore) Load(ctx context.Context) (einoext.StallGuardSnapshot, bool, error) {
+	if s == nil || s.client == nil {
+		return einoext.StallGuardSnapshot{}, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, err := s.client.Get(ctx, s.key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return einoext.StallGuardSnapshot{}, false, nil
+	}
+	if err != nil {
+		return einoext.StallGuardSnapshot{}, false, err
+	}
+	var snapshot einoext.StallGuardSnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return einoext.StallGuardSnapshot{}, false, err
+	}
+	return snapshot, true, nil
+}
+
+func (s *redisStallGuardStore) Save(ctx context.Context, snapshot einoext.StallGuardSnapshot) error {
 	if s == nil || s.client == nil {
 		return nil
 	}

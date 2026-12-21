@@ -3,13 +3,16 @@ package data
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Mark-Panda/harness-agent/internal/biz"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -120,9 +123,11 @@ type sessionSummaryModel struct {
 // TableName 指定摘要表名。
 func (sessionSummaryModel) TableName() string { return "session_summaries" }
 
-// SummaryRepository 是摘要版本的 GORM 实现，所有查询与写入均强制 user_id。
+// SummaryRepository 是摘要版本的 GORM + 可选 Redis 缓存实现，所有查询与写入均强制 user_id。
 type SummaryRepository struct {
-	db *gorm.DB
+	db       *gorm.DB
+	cache    *redis.Client
+	cacheTTL time.Duration
 }
 
 // NewSummaryRepository 构造摘要版本仓库。
@@ -130,10 +135,219 @@ func NewSummaryRepository(db *gorm.DB) *SummaryRepository {
 	return &SummaryRepository{db: db}
 }
 
-// GetActiveSummary 读取当前生效摘要；来源边界之前消息数不一致时标记失效并返回未命中。
+// WithSummaryCache 启用按 (user_id, session_id) 隔离的滚动摘要 Redis 缓存（遵循 AGENTS.md §三.1/§三.2）。
+func (r *SummaryRepository) WithSummaryCache(client *redis.Client, ttl time.Duration) *SummaryRepository {
+	if r == nil || client == nil {
+		return r
+	}
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	r.cache = client
+	r.cacheTTL = ttl
+	return r
+}
+
+func summaryCacheKey(userID, sessionID uuid.UUID) string {
+	return fmt.Sprintf("session:%s:%s:summary", userID, sessionID)
+}
+
+func summaryUserEpochKey(userID uuid.UUID) string {
+	return fmt.Sprintf("session:%s:summary_epoch", userID)
+}
+
+// summaryLoadScript 原子读取会话摘要缓存载荷、会话 epoch 与用户级清理 epoch。
+// 即使缓存未命中也返回当前 epoch，供回源 PG 后的回填执行 CAS 校验。
+var summaryLoadScript = redis.NewScript(`
+local epoch = tonumber(redis.call('HGET', KEYS[1], 'epoch')) or 0
+local userEpoch = tonumber(redis.call('GET', KEYS[2])) or 0
+local payload = redis.call('HGET', KEYS[1], 'payload') or ''
+return {tostring(epoch), tostring(userEpoch), payload}
+`)
+
+// summarySaveScript 仅在 epoch 未被并发失效/清空推进且新版本不旧于缓存版本时写入摘要。
+var summarySaveScript = redis.NewScript(`
+local expectedEpoch = tonumber(ARGV[1]) or -1
+local expectedUserEpoch = tonumber(ARGV[2]) or -1
+local newVersion = tonumber(ARGV[3]) or 0
+local payload = ARGV[4]
+local ttl = tonumber(ARGV[5]) or 1800
+local curEpoch = tonumber(redis.call('HGET', KEYS[1], 'epoch')) or 0
+local curUserEpoch = tonumber(redis.call('GET', KEYS[2])) or 0
+local curVersion = tonumber(redis.call('HGET', KEYS[1], 'version')) or 0
+if expectedUserEpoch >= 0 and curUserEpoch ~= expectedUserEpoch then
+  return 0
+end
+if expectedEpoch >= 0 and curEpoch ~= expectedEpoch then
+  return 0
+end
+if curVersion > newVersion then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'epoch', curEpoch + 1, 'version', newVersion, 'payload', payload)
+redis.call('EXPIRE', KEYS[1], ttl)
+return 1
+`)
+
+// summaryInvalidateScript 删除载荷与版本号但递增并保留 epoch 围栏，阻止并发旧快照写回。
+var summaryInvalidateScript = redis.NewScript(`
+local ttl = tonumber(ARGV[1]) or 1800
+local curEpoch = tonumber(redis.call('HGET', KEYS[1], 'epoch')) or 0
+redis.call('HDEL', KEYS[1], 'payload', 'version')
+redis.call('HSET', KEYS[1], 'epoch', curEpoch + 1)
+redis.call('EXPIRE', KEYS[1], ttl)
+return 1
+`)
+
+func (r *SummaryRepository) summaryCacheTTLSeconds() int64 {
+	seconds := int64(r.cacheTTL.Seconds())
+	if seconds <= 0 {
+		return 1800
+	}
+	return seconds
+}
+
+func (r *SummaryRepository) snapshotSummaryUserEpoch(ctx context.Context, userID uuid.UUID) (int64, bool) {
+	if r == nil || r.cache == nil || userID == uuid.Nil {
+		return -1, false
+	}
+	raw, err := r.cache.Get(ctx, summaryUserEpochKey(userID)).Result()
+	if errors.Is(err, redis.Nil) {
+		return 0, true
+	}
+	if err != nil {
+		return -1, false
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, true
+	}
+	return v, true
+}
+
+func (r *SummaryRepository) loadSummaryCache(ctx context.Context, userID, sessionID uuid.UUID) (biz.SessionSummary, int64, int64, bool) {
+	if r == nil || r.cache == nil {
+		return biz.SessionSummary{}, -1, -1, false
+	}
+	values, err := summaryLoadScript.Run(ctx, r.cache,
+		[]string{summaryCacheKey(userID, sessionID), summaryUserEpochKey(userID)}).StringSlice()
+	if err != nil || len(values) < 3 {
+		return biz.SessionSummary{}, -1, -1, false
+	}
+	epoch, _ := strconv.ParseInt(values[0], 10, 64)
+	userEpoch, _ := strconv.ParseInt(values[1], 10, 64)
+	raw := values[2]
+	if raw == "" {
+		return biz.SessionSummary{}, epoch, userEpoch, false
+	}
+	var cached biz.SessionSummary
+	if err := json.Unmarshal([]byte(raw), &cached); err != nil {
+		return biz.SessionSummary{}, epoch, userEpoch, false
+	}
+	if cached.UserID != userID || cached.SessionID != sessionID || cached.Status != biz.SummaryActive ||
+		cached.SourceEndMessageID == nil || cached.SourceEndAt == nil {
+		return biz.SessionSummary{}, epoch, userEpoch, false
+	}
+	return cached, epoch, userEpoch, true
+}
+
+func (r *SummaryRepository) saveSummaryCache(ctx context.Context, summary biz.SessionSummary, expectedEpoch, expectedUserEpoch int64) {
+	if r == nil || r.cache == nil || summary.UserID == uuid.Nil || summary.SessionID == uuid.Nil {
+		return
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		return
+	}
+	_ = summarySaveScript.Run(ctx, r.cache,
+		[]string{summaryCacheKey(summary.UserID, summary.SessionID), summaryUserEpochKey(summary.UserID)},
+		expectedEpoch, expectedUserEpoch, summary.Version, string(encoded), r.summaryCacheTTLSeconds()).Err()
+}
+
+// InvalidateSessionCache 清理单个会话的滚动摘要 Redis 缓存并递增 epoch 围栏，阻止并发旧读回写。
+func (r *SummaryRepository) InvalidateSessionCache(ctx context.Context, userID, sessionID uuid.UUID) error {
+	if r == nil || r.cache == nil || userID == uuid.Nil || sessionID == uuid.Nil {
+		return nil
+	}
+	return summaryInvalidateScript.Run(ctx, r.cache,
+		[]string{summaryCacheKey(userID, sessionID)}, r.summaryCacheTTLSeconds()).Err()
+}
+
+// DeleteUserCache 推进用户级摘要清理 epoch 并批量清理该用户全部会话的滚动摘要缓存，
+// 确保并发在途的 GetActiveSummary/SaveSummary 绝不能复活已被清空的记忆。
+func (r *SummaryRepository) DeleteUserCache(ctx context.Context, userID uuid.UUID) error {
+	if r == nil || r.cache == nil || userID == uuid.Nil {
+		return nil
+	}
+	pipe := r.cache.TxPipeline()
+	pipe.Incr(ctx, summaryUserEpochKey(userID))
+	pipe.Expire(ctx, summaryUserEpochKey(userID), 24*time.Hour)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+	pattern := fmt.Sprintf("session:%s:*:summary", userID)
+	var cursor uint64
+	for {
+		keys, next, err := r.cache.Scan(ctx, cursor, pattern, 200).Result()
+		if err != nil {
+			return err
+		}
+		if len(keys) > 0 {
+			if err := r.cache.Unlink(ctx, keys...).Err(); err != nil {
+				return err
+			}
+		}
+		cursor = next
+		if cursor == 0 {
+			return nil
+		}
+	}
+}
+
+// verifyCachedSummaryIntegrity 对 Redis 命中的摘要做轻量索引计数核验，
+// 确保来源消息未被软删且未晚于用户记忆清理水位，严格维护仓库契约。
+func (r *SummaryRepository) verifyCachedSummaryIntegrity(ctx context.Context, cached biz.SessionSummary) (bool, error) {
+	if cached.SourceEndMessageID == nil || cached.SourceEndAt == nil {
+		return false, nil
+	}
+	valid := false
+	err := WithScope(ctx, r.db, Scope{UserID: cached.UserID}, func(tx *gorm.DB) error {
+		var count int64
+		if err := tx.Model(&messageModel{}).
+			Where("user_id = ? AND session_id = ? AND deleted_at IS NULL AND (created_at < ? OR (created_at = ? AND id <= ?))",
+				cached.UserID, cached.SessionID, *cached.SourceEndAt, *cached.SourceEndAt, *cached.SourceEndMessageID).
+			Where(memoryClearedFilter, cached.UserID).
+			Count(&count).Error; err != nil {
+			return err
+		}
+		if count == int64(cached.CoveredMessageCount) {
+			valid = true
+			return nil
+		}
+		return tx.Model(&sessionSummaryModel{}).
+			Where("id = ? AND user_id = ? AND status = ?", cached.ID, cached.UserID, biz.SummaryActive).
+			Updates(map[string]any{"status": biz.SummaryInvalidated, "updated_at": time.Now().UTC()}).Error
+	})
+	return valid, catalogError("verify cached summary", err)
+}
+
+// GetActiveSummary 读取当前生效摘要；优先命中按用户隔离且带 epoch 围栏的 Redis 缓存并做轻量来源完整性核验，
+// 未命中时回源 PG 并按 epoch CAS 回填缓存。
 func (r *SummaryRepository) GetActiveSummary(ctx context.Context, userID, sessionID uuid.UUID) (biz.SessionSummary, bool, error) {
 	if userID == uuid.Nil || sessionID == uuid.Nil {
 		return biz.SessionSummary{}, false, fmt.Errorf("%w: user and session ids are required", biz.ErrInvalidConfig)
+	}
+	cached, epoch, userEpoch, hit := r.loadSummaryCache(ctx, userID, sessionID)
+	if hit {
+		intact, verifyErr := r.verifyCachedSummaryIntegrity(ctx, cached)
+		if verifyErr != nil {
+			return biz.SessionSummary{}, false, verifyErr
+		}
+		if intact {
+			return cached, true, nil
+		}
+		_ = r.InvalidateSessionCache(ctx, userID, sessionID)
+		return biz.SessionSummary{}, false, nil
 	}
 	var record sessionSummaryModel
 	found := false
@@ -174,12 +388,14 @@ func (r *SummaryRepository) GetActiveSummary(ctx context.Context, userID, sessio
 		return biz.SessionSummary{}, false, catalogError("get active summary", err)
 	}
 	if !found || invalid {
+		_ = r.InvalidateSessionCache(ctx, userID, sessionID)
 		return biz.SessionSummary{}, false, nil
 	}
 	summary, err := toBizSummary(record)
 	if err != nil {
 		return biz.SessionSummary{}, false, err
 	}
+	r.saveSummaryCache(ctx, summary, epoch, userEpoch)
 	return summary, true, nil
 }
 
@@ -226,6 +442,7 @@ func (r *SummaryRepository) SaveSummary(ctx context.Context, summary biz.Session
 	}
 	applied := false
 	conflict := false
+	userEpoch, _ := r.snapshotSummaryUserEpoch(ctx, summary.UserID)
 	err := WithScope(ctx, r.db, Scope{UserID: summary.UserID}, func(tx *gorm.DB) error {
 		// Hold the policy row through the summary and outbox write.
 		var eligible bool
@@ -314,16 +531,20 @@ func (r *SummaryRepository) SaveSummary(ctx context.Context, summary biz.Session
 	})
 	if err != nil {
 		if conflict {
+			_ = r.InvalidateSessionCache(ctx, summary.UserID, summary.SessionID)
 			return biz.SessionSummary{}, false, nil
 		}
 		return biz.SessionSummary{}, false, catalogError("save summary", err)
 	}
 	if !applied {
+		// PG 已推进到更新版本或活动父版本不匹配：立即失效 Redis 缓存，防止陈旧 v1 阻塞摘要推进 30 分钟。
+		_ = r.InvalidateSessionCache(ctx, summary.UserID, summary.SessionID)
 		return biz.SessionSummary{}, false, nil
 	}
 	summary.Status = biz.SummaryActive
 	summary.CreatedAt = now
 	summary.UpdatedAt = now
+	r.saveSummaryCache(ctx, summary, -1, userEpoch)
 	return summary, true, nil
 }
 
@@ -354,6 +575,9 @@ func (r *SummaryRepository) InvalidateActive(ctx context.Context, userID, sessio
 			Where("user_id = ? AND session_id = ? AND status = ?", userID, sessionID, biz.SummaryActive).
 			Updates(map[string]any{"status": biz.SummaryInvalidated, "updated_at": now}).Error
 	})
+	if err == nil {
+		_ = r.InvalidateSessionCache(ctx, userID, sessionID)
+	}
 	return catalogError("invalidate summary", err)
 }
 

@@ -698,10 +698,22 @@ func (w *FactExtractionWorker) handle(ctx context.Context, job Job) {
 	extractCtx := WithFactBillingUser(runCtx, task.Owner())
 	candidates, err := w.extractor.Extract(extractCtx, task.UserID, task.SessionID, messages)
 	if err != nil {
-		if errors.Is(err, ErrFactExtractionUnavailable) || errors.Is(err, ErrFactPermanent) ||
-			errors.Is(err, ErrSummaryModelUnavailable) || errors.Is(err, ErrBudgetExceeded) {
-			w.logger.Warn("fact extraction is not retryable; completing job", "job_id", job.ID, "error", err)
+		if errors.Is(err, ErrFactPermanent) {
+			w.logger.Warn("fact extraction permanently failed; completing job", "job_id", job.ID, "error", err)
 			complete()
+			return
+		}
+		if errors.Is(err, ErrFactExtractionUnavailable) || errors.Is(err, ErrSummaryModelUnavailable) || errors.Is(err, ErrBudgetExceeded) {
+			w.logger.Warn("fact extraction temporarily unavailable; deferring job", "job_id", job.ID, "error", err)
+			reason := "deferred:fact_model_unavailable"
+			if errors.Is(err, ErrBudgetExceeded) {
+				reason = "deferred:budget_exceeded"
+			}
+			if dc, ok := w.jobs.(DeferredJobCompleter); ok {
+				_ = dc.CompleteWithReason(context.WithoutCancel(ctx), job.ID, w.config.WorkerID, job.FencingToken, reason)
+			} else {
+				complete()
+			}
 			return
 		}
 		fail(err)

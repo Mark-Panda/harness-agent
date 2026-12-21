@@ -9,6 +9,8 @@ import (
 	"math/rand"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mark-Panda/harness-agent/pkg/agent/react"
@@ -52,6 +54,12 @@ type HealthStore interface {
 	RecordSuccess(ctx context.Context, providerID, modelID string) error
 	// RecordFailure 记录一次失败，达到阈值后打开熔断。
 	RecordFailure(ctx context.Context, providerID, modelID string) error
+}
+
+// HealthProber 提供只读熔断探测，供上下文窗口预判等非派发路径使用，
+// 避免提前占用半开探测令牌导致紧随其后的真实选路失败。
+type HealthProber interface {
+	CanAllow(ctx context.Context, providerID, modelID string) (bool, error)
 }
 
 // AttemptRecord 是一次模型调用的持久化事实，对应 model_calls 表。
@@ -213,20 +221,24 @@ func WithJitter(jitter func(time.Duration) time.Duration) RouterOption {
 }
 
 // Router 在一次 ReAct 执行内保持模型粘性，并按确定性规则重试与切换。
-// 同一个 Router 实例不跨 Run 复用，内部状态只服务于单次执行。
+// 同一个 Router 实例不跨 Run 复用，但可能在同一 Run 内被多个并发子代理（如并行 subagent_research）同时调用，
+// 因此所有内部可变状态均受 mu 保护且不在持有锁时发起网络或存储调用。
 type Router struct {
-	candidates []Candidate
-	health     HealthStore
-	config     RouterConfig
-	observer   AttemptObserver
-	clients    map[string]*Client
-	current    int
-	attempts   int
-	total      int
-	switches   int
-	excluded   map[int]string
-	sleep      func(context.Context, time.Duration) error
-	jitter     func(time.Duration) time.Duration
+	mu                sync.Mutex
+	candidates        []Candidate
+	health            HealthStore
+	config            RouterConfig
+	observer          AttemptObserver
+	clients           map[string]*Client
+	current           int
+	attempts          int
+	candidateAttempts map[int]int
+	total             int
+	attemptSeq        *atomic.Int64
+	switches          int
+	excluded          map[int]string
+	sleep             func(context.Context, time.Duration) error
+	jitter            func(time.Duration) time.Duration
 }
 
 // NewRouter 构造路由模型；候选按显式优先级排序，至少需要一个候选。
@@ -239,9 +251,13 @@ func NewRouter(candidates []Candidate, health HealthStore, config RouterConfig, 
 			return nil, errors.New("router candidate requires provider, model, base URL and API key")
 		}
 	}
+	normalized := config.normalize()
+	seq := &atomic.Int64{}
+	seq.Store(int64(normalized.InitialAttemptNo))
 	router := &Router{
-		candidates: candidates, health: health, config: config.normalize(), observer: observer,
-		clients: make(map[string]*Client, len(candidates)), current: -1, excluded: make(map[int]string),
+		candidates: candidates, health: health, config: normalized, observer: observer,
+		clients: make(map[string]*Client, len(candidates)), current: -1,
+		candidateAttempts: make(map[int]int), attemptSeq: seq, excluded: make(map[int]string),
 		sleep:  func(ctx context.Context, duration time.Duration) error { return sleepWithContext(ctx, duration) },
 		jitter: defaultJitter,
 	}
@@ -249,6 +265,51 @@ func NewRouter(candidates []Candidate, health HealthStore, config RouterConfig, 
 		option(router)
 	}
 	return router, nil
+}
+
+// CloneForSubagent 克隆独立路由状态供子代理或辅助任务（如上下文压缩）使用：
+// 共享候选集、健康追踪、客户端缓存、限流器、Run 级共享预算、AttemptObserver 与单调 attemptSeq，
+// 确保子调用同样受每日预算校验、落库 model_calls/usage_counters 计费审计并上报指标；
+// 同时隔离 MaxAttemptsPerRun、当前候选切换与排除列表，避免并发子代理挤占父 Run 尝试上限。
+func (r *Router) CloneForSubagent(maxAttempts int) *Router {
+	if r == nil {
+		return nil
+	}
+	cfg := r.config
+	cfg.InitialAttemptNo = 0
+	if maxAttempts > 0 {
+		cfg.MaxAttemptsPerRun = maxAttempts
+	}
+	candidatesCopy := append([]Candidate(nil), r.candidates...)
+	r.mu.Lock()
+	clientsCopy := make(map[string]*Client, len(r.clients))
+	for k, v := range r.clients {
+		clientsCopy[k] = v
+	}
+	r.mu.Unlock()
+	return &Router{
+		candidates:        candidatesCopy,
+		health:            r.health,
+		config:            cfg,
+		observer:          r.observer,
+		clients:           clientsCopy,
+		current:           -1,
+		candidateAttempts: make(map[int]int),
+		attemptSeq:        r.attemptSeq,
+		excluded:          make(map[int]string),
+		sleep:             r.sleep,
+		jitter:            r.jitter,
+	}
+}
+
+// hasToolCandidateLocked 判断候选集中是否存在支持工具调用的模型（调用方需持有 r.mu）。
+func (r *Router) hasToolCandidateLocked() bool {
+	for _, c := range r.candidates {
+		if c.Ref.Tools {
+			return true
+		}
+	}
+	return false
 }
 
 // MinContextWindow 返回候选集中声明的最小上下文窗口；全部未声明时返回 0。
@@ -304,19 +365,50 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 		if err := ctx.Err(); err != nil {
 			return react.Completion{}, err
 		}
-		// 总尝试预算按历史已落库序号累计，崩溃恢复后仍然受限。
+		// 检查总尝试上限并确定当前候选；锁内只做状态读取，不执行网络/存储调用。
+		r.mu.Lock()
 		if r.config.InitialAttemptNo+r.total >= r.config.MaxAttemptsPerRun {
+			r.mu.Unlock()
 			return react.Completion{}, newAttemptLimitError(lastErr)
 		}
-		if r.current < 0 {
+		currentIdx := r.current
+		wasSticky := currentIdx >= 0
+		r.mu.Unlock()
+
+		if currentIdx < 0 {
 			index := r.pick(ctx, inputTokens, requiresTools, -1)
 			if index < 0 {
 				return react.Completion{}, r.noCandidateError(lastErr)
 			}
-			r.current, r.attempts = index, 0
+			r.mu.Lock()
+			// 若候选集中存在支持工具的模型，无工具调用选到无工具模型时不覆写共享 r.current，避免干扰并发工具调用。
+			if r.current < 0 && (requiresTools || r.candidates[index].Ref.Tools || !r.hasToolCandidateLocked()) {
+				r.current, r.attempts = index, 0
+				currentIdx = r.current
+				wasSticky = true
+			} else if r.current >= 0 {
+				currentIdx = r.current
+				wasSticky = true
+			} else {
+				currentIdx = index
+				wasSticky = false
+			}
+			r.mu.Unlock()
+		} else if requiresTools && !r.candidates[currentIdx].Ref.Tools {
+			// 并发无工具调用选中的候选不支持工具时，按能力重选本地候选，不误报 ErrCapability 排除模型。
+			index := r.pick(ctx, inputTokens, true, -1)
+			if index < 0 {
+				return react.Completion{}, r.noCandidateError(lastErr)
+			}
+			currentIdx = index
+			wasSticky = false
 		}
-		candidate := r.candidates[r.current]
-		outputBudget := r.budgetWithinWindowWithContext(ctx, candidate, inputTokens, requiresTools, r.outputBudget(candidate))
+		candidate := r.candidates[currentIdx]
+		baseBudget := r.outputBudget(candidate)
+		if ctxCap := maxOutputTokensFromContext(ctx); ctxCap > 0 && ctxCap < baseBudget {
+			baseBudget = ctxCap
+		}
+		outputBudget := r.budgetWithinWindowForCandidate(ctx, currentIdx, candidate, inputTokens, requiresTools, baseBudget)
 
 		client, err := r.client(candidate)
 		if err != nil {
@@ -343,9 +435,26 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 				return react.Completion{}, err
 			}
 		}
+		// 在调用 observer.AttemptStarted 前原子分配唯一 AttemptNo，确保父 Run、并行子代理与压缩调用绝不撞号。
+		r.mu.Lock()
+		if r.config.InitialAttemptNo+r.total >= r.config.MaxAttemptsPerRun {
+			r.mu.Unlock()
+			_ = settle(nil)
+			release()
+			return react.Completion{}, newAttemptLimitError(lastErr)
+		}
+		r.total++
+		var attemptNo int
+		if r.attemptSeq != nil {
+			attemptNo = int(r.attemptSeq.Add(1))
+		} else {
+			attemptNo = r.config.InitialAttemptNo + r.total
+		}
+		r.mu.Unlock()
+
 		started := time.Now()
 		record := AttemptRecord{
-			AttemptNo: r.config.InitialAttemptNo + r.total + 1,
+			AttemptNo: attemptNo,
 			ModelID:   candidate.Ref.ModelID, ProviderID: candidate.Ref.ProviderID,
 			RemoteModelName: candidate.Ref.RemoteModelName, StartedAt: started,
 			Status: "running", RequestHash: requestHash, InputTokens: int(inputTokens),
@@ -382,8 +491,6 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 		}
 		release()
 		record.Duration = time.Since(started)
-		r.total++
-		r.attempts++
 
 		if callErr == nil {
 			record.Status = "succeeded"
@@ -410,7 +517,12 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			budgetErr := settle(&record)
 			// attempts 只统计当前模型连续失败的尝试次数；成功即结束本轮失败序列，
 			// 否则 ReAct 多轮调用会把历史成功次数累加，导致一次瞬时 429 被误判为重试超限。
-			r.attempts = 0
+			r.mu.Lock()
+			r.candidateAttempts[currentIdx] = 0
+			if r.current == currentIdx {
+				r.attempts = 0
+			}
+			r.mu.Unlock()
 			// 健康状态写入失败不应抹掉已成功的模型结果，仅影响后续熔断统计。
 			r.recordSuccess(ctx, candidate)
 			if err := r.finished(ctx, record); err != nil {
@@ -428,6 +540,14 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			}, nil
 		}
 
+		r.mu.Lock()
+		r.candidateAttempts[currentIdx]++
+		failedAttempts := r.candidateAttempts[currentIdx]
+		if r.current == currentIdx {
+			r.attempts = failedAttempts
+		}
+		r.mu.Unlock()
+
 		if response.InputTokens > 0 || response.OutputTokens > 0 {
 			// An interrupted stream can still have billable input and partial output.
 			if response.InputTokens > 0 {
@@ -440,12 +560,14 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			record.OutputTokens = 0
 		}
 		record.EstimatedCost = estimateCost(candidate, record.InputTokens, record.OutputTokens)
-		// 429/503/401/能力或上下文前置拒绝在未吐出任何增量且无供应商用量时属于未计费拒绝，
-		// 结算时退还单 Run 预算预留并清零本轮记账，避免连续限流/故障切换误耗尽预算或虚增用量指标。
-		unbilledRejection := !streamed && response.InputTokens == 0 && response.OutputTokens == 0 &&
+		ctxErr := ctx.Err()
+		// 429/503/401/能力或上下文前置拒绝，以及未产生任何输出前的取消，均属于未计费拒绝，
+		// 结算时退还单 Run 预算预留并清零本轮记账，保证 totalUsage、model_calls 与 AttemptBudget 口径一致。
+		unbilledCancel := ctxErr != nil && !streamed && response.InputTokens == 0 && response.OutputTokens == 0
+		unbilledRejection := unbilledCancel || (!streamed && response.InputTokens == 0 && response.OutputTokens == 0 &&
 			(errors.Is(callErr, ErrRateLimited) || errors.Is(callErr, ErrAuthentication) ||
 				errors.Is(callErr, ErrRetryable) || errors.Is(callErr, ErrCapability) ||
-				errors.Is(callErr, ErrContextExceeded))
+				errors.Is(callErr, ErrContextExceeded)))
 		if unbilledRejection {
 			record.InputTokens = 0
 			record.OutputTokens = 0
@@ -458,20 +580,16 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			}
 			_ = settle(&record)
 		}
-		// 与 Attempt/settle 共用同一份最终明细；未计费拒绝已清零，Provider 未给 usage 的其他失败沿用估算口径。
+		// 与 Attempt/settle 共用同一份最终明细；未计费拒绝与零输出取消均已清零。
 		totalUsage.InputTokens += record.InputTokens
 		totalUsage.OutputTokens += record.OutputTokens
 		totalCost += record.EstimatedCost
 		// 用户取消与 Deadline 是控制流错误，不进入重试/切换决策。
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr != nil {
 			record.Status = "cancelled"
 			record.ErrorClass = classOf(ctxErr)
 			record.ErrorMessage = sanitizedMessage(ctxErr)
-			if !streamed && response.InputTokens == 0 && response.OutputTokens == 0 {
-				_ = settle(nil)
-			} else {
-				_ = settle(&record)
-			}
+			settleAttempt()
 			_ = r.finished(context.WithoutCancel(ctx), record)
 			return react.Completion{}, ctxErr
 		}
@@ -493,7 +611,7 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 			}
 			return react.Completion{}, callErr
 		}
-		action, wait, reason := r.decide(ctx, callErr, candidate, inputTokens, requiresTools)
+		action, wait, reason := r.decideForCandidate(ctx, callErr, currentIdx, candidate, inputTokens, requiresTools, failedAttempts)
 		// 切换原因随 Attempt 事实一并落库，执行树无需从后续事件反推。
 		if action == routeSwitch {
 			record.SwitchReason = reason
@@ -514,23 +632,48 @@ func (r *Router) complete(ctx context.Context, messages []react.Message, tools [
 				return react.Completion{}, err
 			}
 		case routeSwitch:
+			r.mu.Lock()
+			if wasSticky && r.current >= 0 && r.current != currentIdx {
+				// 并发调用期间其他协程已完成对同一粘性候选的切换，直接改用新候选继续执行，避免重复消耗 switches 配额。
+				r.mu.Unlock()
+				continue
+			}
 			if r.switches >= r.config.MaxSwitchesPerRun {
+				r.mu.Unlock()
 				return react.Completion{}, newSwitchLimitError(lastErr)
 			}
-			index := r.pick(ctx, inputTokens, requiresTools, r.current)
+			r.mu.Unlock()
+
+			index := r.pick(ctx, inputTokens, requiresTools, currentIdx)
 			if index < 0 {
 				// 没有可切换候选时区分两种原因：总尝试预算耗尽，或候选已被硬过滤/熔断排除。
-				if r.config.InitialAttemptNo+r.total >= r.config.MaxAttemptsPerRun {
+				r.mu.Lock()
+				exhausted := r.config.InitialAttemptNo+r.total >= r.config.MaxAttemptsPerRun
+				r.mu.Unlock()
+				if exhausted {
 					return react.Completion{}, newAttemptLimitError(lastErr)
 				}
 				return react.Completion{}, r.noCandidateError(lastErr)
 			}
+			r.mu.Lock()
+			if wasSticky && r.current != currentIdx {
+				r.mu.Unlock()
+				continue
+			}
+			if r.switches >= r.config.MaxSwitchesPerRun {
+				r.mu.Unlock()
+				return react.Completion{}, newSwitchLimitError(lastErr)
+			}
+			r.excluded[currentIdx] = reason
+			r.switches++
+			r.candidateAttempts[index] = 0
+			if wasSticky || (r.current < 0 && (requiresTools || r.candidates[index].Ref.Tools || !r.hasToolCandidateLocked())) {
+				r.current, r.attempts = index, 0
+			}
+			r.mu.Unlock()
 			if err := r.notifySwitch(ctx, candidate, r.candidates[index], reason); err != nil {
 				return react.Completion{}, err
 			}
-			r.excluded[r.current] = reason
-			r.switches++
-			r.current, r.attempts = index, 0
 		}
 	}
 }
@@ -549,11 +692,20 @@ const (
 
 // decide 根据错误分类、尝试次数与上下文适配返回确定性路由动作。
 func (r *Router) decide(ctx context.Context, err error, candidate Candidate, inputTokens int64, requiresTools bool) (routeAction, time.Duration, string) {
+	r.mu.Lock()
+	attempts := r.attempts
+	current := r.current
+	r.mu.Unlock()
+	return r.decideForCandidate(ctx, err, current, candidate, inputTokens, requiresTools, attempts)
+}
+
+// decideForCandidate 使用调用方快照的候选序号与连续失败次数做确定性路由决策。
+func (r *Router) decideForCandidate(ctx context.Context, err error, currentIdx int, candidate Candidate, inputTokens int64, requiresTools bool, attempts int) (routeAction, time.Duration, string) {
 	var responseErr *ResponseError
 	_ = errors.As(err, &responseErr)
 	switch {
 	case errors.Is(err, ErrContextExceeded):
-		if r.hasSwitchableLargerCandidate(ctx, inputTokens, requiresTools) {
+		if r.hasSwitchableLargerCandidateFor(ctx, currentIdx, inputTokens, requiresTools) {
 			return routeSwitch, 0, "context_window"
 		}
 		return routeFail, 0, ""
@@ -566,15 +718,15 @@ func (r *Router) decide(ctx context.Context, err error, candidate Candidate, inp
 		if wait > r.config.MaxRetryAfter {
 			return routeSwitch, 0, "rate_limited"
 		}
-		if r.attempts >= r.config.MaxAttemptsPerModel {
+		if attempts >= r.config.MaxAttemptsPerModel {
 			return routeSwitch, 0, "rate_limited"
 		}
 		return routeRetry, wait, "rate_limited"
 	case errors.Is(err, ErrRetryable):
-		if r.attempts >= r.config.MaxAttemptsPerModel {
+		if attempts >= r.config.MaxAttemptsPerModel {
 			return routeSwitch, 0, "retryable_failure"
 		}
-		return routeRetry, r.backoff(r.attempts), "retryable_failure"
+		return routeRetry, r.backoff(attempts), "retryable_failure"
 	case errors.Is(err, ErrAuthentication):
 		// 当前 Endpoint 凭证失效：熔断由失败计数完成，随后立即切换其他合规供应商。
 		return routeSwitch, 0, "auth_failed"
@@ -588,13 +740,27 @@ func (r *Router) decide(ctx context.Context, err error, candidate Candidate, inp
 	}
 }
 
+// isExcluded 检查候选是否已被临时排除。
+func (r *Router) isExcluded(index int) bool {
+	r.mu.Lock()
+	_, excluded := r.excluded[index]
+	r.mu.Unlock()
+	return excluded
+}
+
+func (r *Router) markExcluded(index int, reason string) {
+	r.mu.Lock()
+	r.excluded[index] = reason
+	r.mu.Unlock()
+}
+
 // pick 按优先级选择首个通过硬过滤且未熔断的候选；after 用于切换时跳过当前项。
 func (r *Router) pick(ctx context.Context, inputTokens int64, requiresTools bool, after int) int {
 	for index, candidate := range r.candidates {
 		if index == after {
 			continue
 		}
-		if _, excluded := r.excluded[index]; excluded {
+		if r.isExcluded(index) {
 			continue
 		}
 		if !r.fits(candidate, inputTokens, requiresTools) {
@@ -604,7 +770,7 @@ func (r *Router) pick(ctx context.Context, inputTokens int64, requiresTools bool
 			allowed, err := r.health.Allow(ctx, candidate.Ref.ProviderID, candidate.Ref.ModelID)
 			// 健康缓存不可用时退化为静态候选顺序，但仍保留 1M+ 与能力硬过滤。
 			if err == nil && !allowed {
-				r.excluded[index] = "circuit_open"
+				r.markExcluded(index, "circuit_open")
 				continue
 			}
 		}
@@ -626,28 +792,49 @@ func (r *Router) fits(candidate Candidate, inputTokens int64, requiresTools bool
 
 // hasLargerCandidate 判断除当前候选外是否还有能容纳完整请求的候选，避免以切换绕过上下文限制。
 func (r *Router) hasLargerCandidate(inputTokens int64, requiresTools bool) bool {
-	return r.hasSwitchableLargerCandidate(context.Background(), inputTokens, requiresTools)
+	r.mu.Lock()
+	current := r.current
+	r.mu.Unlock()
+	return r.hasSwitchableLargerCandidateFor(context.Background(), current, inputTokens, requiresTools)
 }
 
-// hasSwitchableLargerCandidate 同时校验切换配额与健康熔断，避免误判存在可切换候选而放弃收紧当前输出预算。
+// hasSwitchableLargerCandidate 同时校验切换配额与健康熔断（优先使用无副作用只读探测，避免双重消耗半开探测令牌）。
 func (r *Router) hasSwitchableLargerCandidate(ctx context.Context, inputTokens int64, requiresTools bool) bool {
-	if r.switches >= r.config.MaxSwitchesPerRun {
+	r.mu.Lock()
+	current := r.current
+	r.mu.Unlock()
+	return r.hasSwitchableLargerCandidateFor(ctx, current, inputTokens, requiresTools)
+}
+
+func (r *Router) hasSwitchableLargerCandidateFor(ctx context.Context, excludeIdx int, inputTokens int64, requiresTools bool) bool {
+	r.mu.Lock()
+	switches := r.switches
+	r.mu.Unlock()
+	if switches >= r.config.MaxSwitchesPerRun {
 		return false
 	}
+	prober, hasProber := r.health.(HealthProber)
 	for index, candidate := range r.candidates {
-		if index == r.current {
+		if index == excludeIdx {
 			continue
 		}
-		if _, excluded := r.excluded[index]; excluded {
+		if r.isExcluded(index) {
 			continue
 		}
 		if !r.fits(candidate, inputTokens, requiresTools) {
 			continue
 		}
 		if r.health != nil {
-			allowed, err := r.health.Allow(ctx, candidate.Ref.ProviderID, candidate.Ref.ModelID)
+			var (
+				allowed bool
+				err     error
+			)
+			if hasProber {
+				allowed, err = prober.CanAllow(ctx, candidate.Ref.ProviderID, candidate.Ref.ModelID)
+			} else {
+				allowed, err = r.health.Allow(ctx, candidate.Ref.ProviderID, candidate.Ref.ModelID)
+			}
 			if err == nil && !allowed {
-				r.excluded[index] = "circuit_open"
 				continue
 			}
 		}
@@ -675,8 +862,15 @@ func (r *Router) budgetWithinWindow(candidate Candidate, inputTokens int64, requ
 }
 
 func (r *Router) budgetWithinWindowWithContext(ctx context.Context, candidate Candidate, inputTokens int64, requiresTools bool, budget int) int {
+	r.mu.Lock()
+	current := r.current
+	r.mu.Unlock()
+	return r.budgetWithinWindowForCandidate(ctx, current, candidate, inputTokens, requiresTools, budget)
+}
+
+func (r *Router) budgetWithinWindowForCandidate(ctx context.Context, currentIdx int, candidate Candidate, inputTokens int64, requiresTools bool, budget int) int {
 	window := candidate.Ref.ContextWindowTokens
-	if window <= 0 || inputTokens+int64(budget) <= window || r.hasSwitchableLargerCandidate(ctx, inputTokens, requiresTools) {
+	if window <= 0 || inputTokens+int64(budget) <= window || r.hasSwitchableLargerCandidateFor(ctx, currentIdx, inputTokens, requiresTools) {
 		return budget
 	}
 	if remaining := int(window - inputTokens); remaining > 0 {
@@ -687,14 +881,23 @@ func (r *Router) budgetWithinWindowWithContext(ctx context.Context, candidate Ca
 
 // client 懒加载并缓存供应商客户端；同一 Run 内复用连接避免重复凭证解密。
 func (r *Router) client(candidate Candidate) (*Client, error) {
+	r.mu.Lock()
 	if client, exists := r.clients[candidate.Ref.ModelID]; exists {
+		r.mu.Unlock()
 		return client, nil
 	}
+	r.mu.Unlock()
 	client, err := NewClient(candidate.BaseURL, candidate.APIKey, r.config.RequestTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("build model client for %s: %w", candidate.Ref.ModelID, err)
 	}
+	r.mu.Lock()
+	if existing, exists := r.clients[candidate.Ref.ModelID]; exists {
+		r.mu.Unlock()
+		return existing, nil
+	}
 	r.clients[candidate.Ref.ModelID] = client
+	r.mu.Unlock()
 	return client, nil
 }
 
@@ -829,6 +1032,8 @@ func ClassifyError(err error) string {
 		return "retryable_failure"
 	case errors.Is(err, ErrPermanent):
 		return "request_rejected"
+	case errors.Is(err, react.ErrContentFiltered):
+		return "content_filtered"
 	case errors.Is(err, ErrNoCandidates), errors.Is(err, ErrAttemptLimit), errors.Is(err, ErrSwitchLimit):
 		return "routing_exhausted"
 	default:
@@ -876,11 +1081,11 @@ func hashRequest(messages []ChatMessage, tools []ToolDefinition) []byte {
 	return digest[:]
 }
 
-// toChatMessages 把执行器消息转换为协议消息，工具调用原样回放。
+// toChatMessages 把执行器消息转换为协议消息，工具调用与工具名原样回放。
 func toChatMessages(messages []react.Message) []ChatMessage {
 	converted := make([]ChatMessage, 0, len(messages))
 	for _, message := range messages {
-		item := ChatMessage{Role: string(message.Role), Content: message.Content, ToolCallID: message.ToolCallID}
+		item := ChatMessage{Role: string(message.Role), Name: message.Name, Content: message.Content, ToolCallID: message.ToolCallID}
 		for _, call := range message.ToolCalls {
 			item.ToolCalls = append(item.ToolCalls, ChatToolCall{
 				ID: call.ID, Type: "function", Function: ChatFunction{Name: call.Name, Arguments: string(call.Arguments)},

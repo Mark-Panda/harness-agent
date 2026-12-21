@@ -191,6 +191,36 @@ func (r *AttachmentRepository) ListTextContexts(ctx context.Context, userID, ses
 	return items, nil
 }
 
+// ListTextContextsForMessages 仅按指定消息 ID 集合读取附件抽取文本，避免每轮上下文组装全量拉取会话最多 200 个附件正文。
+func (r *AttachmentRepository) ListTextContextsForMessages(ctx context.Context, userID, sessionID uuid.UUID, messageIDs []uuid.UUID) ([]biz.AttachmentText, error) {
+	if len(messageIDs) == 0 {
+		return nil, nil
+	}
+	type row struct {
+		MessageID   uuid.UUID
+		FileName    string
+		TextContent string
+	}
+	var rows []row
+	err := WithScope(ctx, r.db, Scope{UserID: userID}, func(tx *gorm.DB) error {
+		return tx.Table("attachments").
+			Select("attachments.message_id, attachments.file_name, attachment_contents.text_content").
+			Joins("JOIN attachment_contents ON attachment_contents.attachment_id = attachments.id").
+			Where("attachments.user_id = ? AND attachments.session_id = ? AND attachments.message_id IN ?", userID, sessionID, messageIDs).
+			Where("attachment_contents.text_content <> ''").
+			Order("attachments.created_at DESC, attachments.id DESC").
+			Scan(&rows).Error
+	})
+	if err != nil {
+		return nil, catalogError("list attachment texts for messages", err)
+	}
+	items := make([]biz.AttachmentText, 0, len(rows))
+	for _, item := range rows {
+		items = append(items, biz.AttachmentText{MessageID: item.MessageID, FileName: item.FileName, Text: item.TextContent})
+	}
+	return items, nil
+}
+
 // Validate 校验附件归属、会话与未绑定状态。
 func (r *AttachmentRepository) Validate(ctx context.Context, userID, sessionID uuid.UUID, attachmentIDs []uuid.UUID) error {
 	if len(attachmentIDs) == 0 {

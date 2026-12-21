@@ -29,6 +29,8 @@ type agentModel struct {
 	Mode string
 	// ApprovalMode 工具审批模式：require_approval（默认）或 auto（全自动，无需审批）。
 	ApprovalMode string
+	// ExecutionProfile 执行档位：standard（默认）或 long_running（长程任务扩展预算）。
+	ExecutionProfile string
 	// ModelPolicyID 引用的模型策略 ID。
 	ModelPolicyID *uuid.UUID `gorm:"type:uuid"`
 	// ModelPolicyVersion 引用的策略版本，与 ID 一起构成外键。
@@ -226,7 +228,8 @@ func (r *AgentRepository) UpdateAgent(ctx context.Context, agent biz.Agent, even
 		}
 		result := query.Updates(map[string]any{
 			"description": record.Description, "mode": record.Mode, "approval_mode": record.ApprovalMode,
-			"model_policy_id": record.ModelPolicyID, "model_policy_version": record.ModelPolicyVersion,
+			"execution_profile": record.ExecutionProfile,
+			"model_policy_id":   record.ModelPolicyID, "model_policy_version": record.ModelPolicyVersion,
 			"config_snapshot": record.ConfigSnapshot, "builtin_tools": record.BuiltinTools,
 			"status": record.Status, "updated_at": time.Now().UTC(),
 		})
@@ -540,9 +543,15 @@ func (r *AgentRepository) RestoreAgentSnapshot(ctx context.Context, userID, agen
 		if err := insertAgentSnapshotRevision(tx, userID, agentID, record.Version, record.ConfigSnapshot, "snapshot_restored"); err != nil {
 			return err
 		}
+		restoredProfile := string(biz.AgentExecutionStandard)
+		if isLongRunningSnapshot(snapshot) {
+			restoredProfile = string(biz.AgentExecutionLongRunning)
+		}
 		if err := tx.Model(&agentModel{}).Where("id = ? AND user_id = ?", agentID, userID).
 			Updates(map[string]any{
-				"config_snapshot": datatypes.JSON(encoded), "updated_at": time.Now().UTC(),
+				"config_snapshot":   datatypes.JSON(encoded),
+				"execution_profile": restoredProfile,
+				"updated_at":        time.Now().UTC(),
 			}).Error; err != nil {
 			return err
 		}
@@ -970,9 +979,13 @@ func fromBizAgent(agent biz.Agent) (agentModel, []agentSkillModel, []agentUserSk
 	if approvalMode == "" {
 		approvalMode = string(biz.AgentApprovalRequired)
 	}
+	executionProfile := string(agent.ExecutionProfile)
+	if executionProfile == "" {
+		executionProfile = string(biz.AgentExecutionStandard)
+	}
 	return agentModel{
 		ID: agent.ID, UserID: agent.UserID, Name: agent.Name, Description: agent.Description, Mode: string(agent.Mode),
-		ApprovalMode: approvalMode, ModelPolicyID: agent.ModelPolicyID, ModelPolicyVersion: agent.ModelPolicyVersion,
+		ApprovalMode: approvalMode, ExecutionProfile: executionProfile, ModelPolicyID: agent.ModelPolicyID, ModelPolicyVersion: agent.ModelPolicyVersion,
 		Version: agent.Version, ConfigSnapshot: datatypes.JSON(snapshot), BuiltinTools: builtinTools, Status: string(agent.Status),
 	}, skills, userSkills, mcps, nil
 }
@@ -1135,9 +1148,13 @@ func toBizAgent(record agentModel, skillIDs, userSkillIDs, mcpIDs []uuid.UUID) (
 	if approvalMode == "" {
 		approvalMode = biz.AgentApprovalRequired
 	}
+	executionProfile := biz.AgentExecutionProfile(record.ExecutionProfile)
+	if executionProfile == "" {
+		executionProfile = biz.AgentExecutionStandard
+	}
 	return biz.Agent{
 		ID: record.ID, UserID: record.UserID, Name: record.Name, Description: record.Description, Mode: biz.AgentMode(record.Mode),
-		ApprovalMode: approvalMode, ModelPolicyID: record.ModelPolicyID, ModelPolicyVersion: record.ModelPolicyVersion,
+		ApprovalMode: approvalMode, ExecutionProfile: executionProfile, ModelPolicyID: record.ModelPolicyID, ModelPolicyVersion: record.ModelPolicyVersion,
 		Version: record.Version, ConfigSnapshot: snapshot, SkillIDs: skillIDs, UserSkillIDs: userSkillIDs,
 		MCPIDs: mcpIDs, BuiltinTools: builtinTools, Status: biz.AgentStatus(record.Status),
 		CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,

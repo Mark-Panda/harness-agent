@@ -287,6 +287,28 @@ func (w *FeishuEventWorker) handle(ctx context.Context, job Job) {
 	finishJob := beginJob()
 	jobOutcome := "success"
 	defer func() { finishJob(jobOutcome) }()
+	heartbeat := w.config.Lease / 3
+	if heartbeat < 5*time.Second {
+		heartbeat = 5 * time.Second
+	}
+	runCtx, lease := beginJobLease(ctx, w.jobs, job, w.config.WorkerID, w.config.Lease, heartbeat, w.clock)
+	leaseStopped := false
+	stopLease := func() bool {
+		if leaseStopped {
+			return lease.check() != nil
+		}
+		leaseStopped = true
+		if err := lease.stop(); err != nil {
+			w.logger.Warn("feishu event job lease lost; aborting settlement", "job_id", job.ID, "error", err)
+			return true
+		}
+		return false
+	}
+	defer func() {
+		if !leaseStopped {
+			_ = lease.stop()
+		}
+	}()
 	// 单次 panic 不得终止进程：把任务退回重试（耗尽预算后进入死信），避免事件停留在租约中。
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -313,27 +335,42 @@ func (w *FeishuEventWorker) handle(ctx context.Context, job Job) {
 		}
 		return
 	}
-	record, err := w.events.GetEvent(ctx, eventID)
+	record, err := w.events.GetEvent(runCtx, eventID)
 	if err != nil {
 		jobOutcome = "failure"
+		if stopLease() {
+			return
+		}
 		w.failJob(ctx, job, eventID, err)
 		return
 	}
 	if record.Status == FeishuEventProcessed || record.Status == FeishuEventIgnored || record.Status == FeishuEventDead {
-		_ = w.jobs.Complete(context.WithoutCancel(ctx), job.ID, w.config.WorkerID, job.FencingToken)
+		if !stopLease() {
+			_ = w.jobs.Complete(context.WithoutCancel(ctx), job.ID, w.config.WorkerID, job.FencingToken)
+		}
 		return
 	}
-	if err := w.events.MarkEventStatus(ctx, eventID, FeishuEventProcessing, "", w.clock()); err != nil {
+	if err := w.events.MarkEventStatus(runCtx, eventID, FeishuEventProcessing, "", w.clock()); err != nil {
 		// 状态未落库时继续处理会在后续写入失败时丢失进度，交给任务重试。
 		jobOutcome = "failure"
+		if stopLease() {
+			return
+		}
 		w.failJob(ctx, job, eventID, err)
 		return
 	}
 
-	outcome, err := w.process(ctx, record)
+	outcome, err := w.process(runCtx, record)
 	if err != nil {
 		jobOutcome = "failure"
+		if stopLease() {
+			return
+		}
 		w.failJob(ctx, job, eventID, err)
+		return
+	}
+	if stopLease() {
+		jobOutcome = "failure"
 		return
 	}
 	if outcome != "" {
@@ -361,23 +398,11 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 	case feishu.EventTypeMessageRecalled, feishu.EventTypeMessageUpdated:
 		// 撤回与编辑不作为新的对话输入，避免重复触发 Run 或产生乱序上下文。
 		return FeishuEventIgnored, nil
-	case feishu.EventTypeCardAction:
-		return w.processCardAction(ctx, record, envelope)
-	case feishu.EventTypeMessageReceive:
+	case feishu.EventTypeCardAction, feishu.EventTypeMessageReceive:
 	default:
 		return FeishuEventIgnored, nil
 	}
-	messageEvent, err := feishu.ParseMessageEvent(envelope.Event)
-	if err != nil {
-		return "", err
-	}
-	if messageEvent.SenderType != "" && messageEvent.SenderType != "user" {
-		return FeishuEventIgnored, nil
-	}
-	if messageEvent.SenderOpenID == "" {
-		return FeishuEventIgnored, nil
-	}
-	// 使用验签后的回执路由。注册机器人被删除或重建后，旧事件不能由其他机器人执行。
+	// 使用验签后的回执路由。注册机器人被停用、删除或重建后，包括卡片审批回调在内的所有旧事件都不得继续执行。
 	if envelope.Header.AppID != "" && envelope.Header.AppID != record.AppID {
 		return FeishuEventIgnored, nil
 	}
@@ -401,6 +426,19 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 		botOpenID = bot.BotOpenID
 		botName = bot.Name
 	} else if !defaultRoute || record.AppID != w.config.DefaultAppID {
+		return FeishuEventIgnored, nil
+	}
+	if envelope.Header.EventType == feishu.EventTypeCardAction {
+		return w.processCardAction(ctx, record, envelope)
+	}
+	messageEvent, err := feishu.ParseMessageEvent(envelope.Event)
+	if err != nil {
+		return "", err
+	}
+	if messageEvent.SenderType != "" && messageEvent.SenderType != "user" {
+		return FeishuEventIgnored, nil
+	}
+	if messageEvent.SenderOpenID == "" {
 		return FeishuEventIgnored, nil
 	}
 	botID := uuid.Nil
@@ -432,17 +470,7 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 		w.sendNotice(ctx, record, messageEvent, threadID, botID, feishuUnsupportedNotice(messageEvent))
 		return FeishuEventIgnored, nil
 	}
-	identity, err := w.identities.Resolve(ctx, record.TenantKey, messageEvent.SenderOpenID)
-	if err != nil {
-		if errors.Is(err, ErrForbidden) && groupPolicyID != uuid.Nil {
-			return FeishuEventIgnored, nil
-		}
-		return "", err
-	}
-	// 回填事件归属用户；账号删除据此清理可能包含正文的原始事件载荷。
-	if err := w.events.BindUser(ctx, record.EventID, identity.UserID); err != nil {
-		return "", err
-	}
+	// 先校验机器人绑定与属主资格，再决定是否解析/自动建号，防止未授权用户给私有/未绑定机器人发消息静默创建垃圾用户。
 	var routeAgentID *uuid.UUID
 	var routeAgentVersion *int
 	var routeOwnerID uuid.UUID
@@ -452,14 +480,7 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 		if err != nil {
 			return "", err
 		}
-		if !found {
-			return FeishuEventIgnored, nil
-		}
-		if groupPolicyID == uuid.Nil && binding.UserID != identity.UserID {
-			return FeishuEventIgnored, nil
-		}
-		// 助手取消发布或归档后绑定会被解除；此处兜底避免旧绑定继续执行。
-		if binding.AgentStatus != AgentPublished {
+		if !found || binding.AgentStatus != AgentPublished {
 			return FeishuEventIgnored, nil
 		}
 		agentID, agentVersion := binding.AgentID, binding.AgentVersion
@@ -467,16 +488,51 @@ func (w *FeishuEventWorker) process(ctx context.Context, record FeishuEventRecor
 		routeMode = binding.AgentMode
 		routeOwnerID = binding.UserID
 	} else {
-		if w.config.DefaultAgentID == nil || w.config.DefaultAgentVersion == nil {
-			// 未登记机器人且未配置默认助手时直接忽略，避免事件无限重试进入死信。
-			return FeishuEventIgnored, nil
-		}
-		// 默认助手只对属主开放，授权共享群聊使用独立的模型策略。
-		if w.config.DefaultAgentOwnerID == nil || (groupPolicyID == uuid.Nil && *w.config.DefaultAgentOwnerID != identity.UserID) {
+		if w.config.DefaultAgentID == nil || w.config.DefaultAgentVersion == nil || w.config.DefaultAgentOwnerID == nil {
+			// 未登记机器人且未配置默认助手或属主时直接忽略，避免事件无限重试或未授权建号。
 			return FeishuEventIgnored, nil
 		}
 		routeAgentID, routeAgentVersion = w.config.DefaultAgentID, w.config.DefaultAgentVersion
 		routeOwnerID = *w.config.DefaultAgentOwnerID
+	}
+	var identity FeishuIdentity
+	if groupPolicyID == uuid.Nil {
+		// 非授权共享群聊仅允许既有属主触发：优先使用只读 Find，未注册或非属主直接忽略，绝不自动建号。
+		if finder, ok := w.identities.(FeishuIdentityFinder); ok {
+			foundIdentity, found, findErr := finder.Find(ctx, record.TenantKey, messageEvent.SenderOpenID)
+			if findErr != nil {
+				if errors.Is(findErr, ErrForbidden) {
+					return FeishuEventIgnored, nil
+				}
+				return "", findErr
+			}
+			if !found || foundIdentity.UserID != routeOwnerID {
+				return FeishuEventIgnored, nil
+			}
+			identity = foundIdentity
+		} else {
+			resolved, resolveErr := w.identities.Resolve(ctx, record.TenantKey, messageEvent.SenderOpenID)
+			if resolveErr != nil {
+				return "", resolveErr
+			}
+			if resolved.UserID != routeOwnerID {
+				return FeishuEventIgnored, nil
+			}
+			identity = resolved
+		}
+	} else {
+		resolved, resolveErr := w.identities.Resolve(ctx, record.TenantKey, messageEvent.SenderOpenID)
+		if resolveErr != nil {
+			if errors.Is(resolveErr, ErrForbidden) {
+				return FeishuEventIgnored, nil
+			}
+			return "", resolveErr
+		}
+		identity = resolved
+	}
+	// 鉴权通过后再回填事件归属用户；账号删除据此清理可能包含正文的原始事件载荷。
+	if err := w.events.BindUser(ctx, record.EventID, identity.UserID); err != nil {
+		return "", err
 	}
 	if routeAgentID == nil || routeAgentVersion == nil {
 		return FeishuEventIgnored, nil

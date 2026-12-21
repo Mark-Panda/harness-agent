@@ -154,6 +154,8 @@ func registerPlatformRoutes(mux *http.ServeMux, auth *authHTTPHandler, platform 
 	handle("GET /api/v1/sessions/{id}/runs", handler.listRuns)
 	handle("GET /api/v1/runs/{id}", handler.getRun)
 	handleWrite("POST /api/v1/runs/{id}/cancel", "run", handler.cancelRun)
+	// 运行中人工纠偏：允许用户在长任务执行或审批暂停期间追加引导指令，不中断现有工作区与上下文。
+	handleWrite("POST /api/v1/runs/{id}/steer", "run", handler.steerRun)
 	// 人工重放：恢复 Job 入队失败或死信且尚未终结的 Run。
 	handleWrite("POST /api/v1/runs/{id}/replay", "run", handler.replayRun)
 	// 人工对账：未知副作用的 Run 必须由所有者书面结案，禁止自动重试。
@@ -293,6 +295,8 @@ type agentRequest struct {
 	Mode biz.AgentMode `json:"mode"`
 	// ApprovalMode 工具审批模式：require_approval（默认）或 auto（全自动，无需审批）。
 	ApprovalMode biz.AgentApprovalMode `json:"approval_mode"`
+	// ExecutionProfile 执行档位：standard（默认）或 long_running（长程任务扩展预算）。
+	ExecutionProfile biz.AgentExecutionProfile `json:"execution_profile"`
 	// ModelPolicyID 策略 ID，与版本成对出现。
 	ModelPolicyID *uuid.UUID `json:"model_policy_id"`
 	// ModelPolicyVersion 策略版本。
@@ -866,9 +870,9 @@ func (h *platformHTTPHandler) listModels(w http.ResponseWriter, r *http.Request)
 	writePlatformResult(w, http.StatusOK, map[string]any{"items": mapItems(models, modelResponse)}, err)
 }
 
-// vectorStatus 处理 GET /api/v1/memory/vector-status：返回向量模型是否配置并生效。
+// vectorStatus 处理 GET /api/v1/memory/vector-status：返回向量模型是否配置并生效（按调用者身份隔离向量计数）。
 func (h *platformHTTPHandler) vectorStatus(w http.ResponseWriter, r *http.Request) {
-	status, err := h.service.Vectors.Status(r.Context())
+	status, err := h.service.Vectors.StatusForPrincipal(r.Context(), requestPrincipal(r))
 	writePlatformResult(w, http.StatusOK, status, err)
 }
 
@@ -1243,18 +1247,18 @@ func (h *platformHTTPHandler) appendMessage(w http.ResponseWriter, r *http.Reque
 			writeErrorCode(w, http.StatusBadRequest, "attachments_unavailable")
 			return
 		}
-		// 先校验归属与未绑定状态，避免消息落库后才发现附件不可用。
+		// 先校验归属与未绑定状态，避免无效请求进入写入事务。
 		if err := h.service.Attachments.ValidateForMessage(r.Context(), principal, id, request.AttachmentIDs); err != nil {
 			writePlatformError(w, err)
 			return
 		}
 	}
-	message, err := h.service.Sessions.AppendMessage(r.Context(), principal, biz.Message{SessionID: id, Content: request.Content})
+	message, bound, err := h.service.Sessions.AppendMessageWithAttachments(r.Context(), principal, biz.Message{SessionID: id, Content: request.Content}, request.AttachmentIDs)
 	if err != nil {
 		writePlatformResult(w, http.StatusCreated, messageResponse(message), err)
 		return
 	}
-	if len(request.AttachmentIDs) > 0 {
+	if len(request.AttachmentIDs) > 0 && !bound {
 		if err := h.service.Attachments.AttachToMessage(r.Context(), principal, id, message.ID, request.AttachmentIDs); err != nil {
 			writePlatformError(w, err)
 			return
@@ -1471,6 +1475,10 @@ func writePlatformError(w http.ResponseWriter, err error) {
 		writeErrorCode(w, http.StatusNotFound, "resource_not_found")
 	case errors.Is(err, biz.ErrResourceConflict):
 		writeErrorCode(w, http.StatusConflict, "resource_conflict")
+	case errors.Is(err, biz.ErrIdempotencyConflict):
+		writeErrorCode(w, http.StatusConflict, "idempotency_conflict")
+	case errors.Is(err, biz.ErrUserSkillStatusConflict):
+		writeErrorCode(w, http.StatusConflict, "user_skill_status_conflict")
 	case errors.Is(err, biz.ErrSkillSynthesisDisabled):
 		writeErrorCode(w, http.StatusConflict, "synthesis_disabled")
 	case errors.Is(err, biz.ErrSkillSynthesisInProgress):
@@ -1515,7 +1523,7 @@ func policyInput(request policyRequest) biz.ModelPolicy {
 
 // agentInput 将 HTTP 请求体转换为 Agent 领域实体（user_id 不来自客户端）。
 func agentInput(request agentRequest) biz.Agent {
-	agent := biz.Agent{Name: request.Name, Description: request.Description, Mode: request.Mode, ApprovalMode: request.ApprovalMode, ModelPolicyID: request.ModelPolicyID, ModelPolicyVersion: request.ModelPolicyVersion, SkillIDs: request.SkillIDs, UserSkillIDs: request.UserSkillIDs, UserSkillOptOuts: request.UserSkillOptOuts, MCPIDs: request.MCPIDs, BuiltinTools: request.BuiltinTools}
+	agent := biz.Agent{Name: request.Name, Description: request.Description, Mode: request.Mode, ApprovalMode: request.ApprovalMode, ExecutionProfile: request.ExecutionProfile, ModelPolicyID: request.ModelPolicyID, ModelPolicyVersion: request.ModelPolicyVersion, SkillIDs: request.SkillIDs, UserSkillIDs: request.UserSkillIDs, UserSkillOptOuts: request.UserSkillOptOuts, MCPIDs: request.MCPIDs, BuiltinTools: request.BuiltinTools}
 	if request.UpdatedAt != nil {
 		agent.UpdatedAt = *request.UpdatedAt
 	}
@@ -1634,9 +1642,13 @@ func agentResponse(agent biz.Agent) map[string]any {
 	if approvalMode == "" {
 		approvalMode = biz.AgentApprovalRequired
 	}
+	executionProfile := agent.ExecutionProfile
+	if executionProfile == "" {
+		executionProfile = biz.AgentExecutionStandard
+	}
 	return map[string]any{
 		"id": agent.ID, "user_id": agent.UserID, "name": agent.Name, "description": agent.Description, "mode": agent.Mode,
-		"approval_mode": approvalMode, "model_policy_id": agent.ModelPolicyID, "model_policy_version": agent.ModelPolicyVersion,
+		"approval_mode": approvalMode, "execution_profile": executionProfile, "model_policy_id": agent.ModelPolicyID, "model_policy_version": agent.ModelPolicyVersion,
 		"version": agent.Version, "config_snapshot": agent.ConfigSnapshot, "skill_ids": agent.SkillIDs, "user_skill_ids": agent.UserSkillIDs,
 		"mcp_ids": agent.MCPIDs, "builtin_tools": agent.BuiltinTools, "status": agent.Status,
 		"created_at": agent.CreatedAt, "updated_at": agent.UpdatedAt,
@@ -1650,9 +1662,13 @@ func adminAgentResponse(summary biz.AdminAgent) map[string]any {
 	if approvalMode == "" {
 		approvalMode = biz.AgentApprovalRequired
 	}
+	executionProfile := agent.ExecutionProfile
+	if executionProfile == "" {
+		executionProfile = biz.AgentExecutionStandard
+	}
 	return map[string]any{
 		"id": agent.ID, "user_id": agent.UserID, "username": summary.Username,
-		"name": agent.Name, "description": agent.Description, "mode": agent.Mode, "approval_mode": approvalMode, "status": agent.Status,
+		"name": agent.Name, "description": agent.Description, "mode": agent.Mode, "approval_mode": approvalMode, "execution_profile": executionProfile, "status": agent.Status,
 		"version": agent.Version, "model_policy_id": agent.ModelPolicyID, "model_policy_version": agent.ModelPolicyVersion,
 		"builtin_tools": agent.BuiltinTools,
 		"created_at":    agent.CreatedAt, "updated_at": agent.UpdatedAt,
@@ -2018,6 +2034,7 @@ func (h *platformHTTPHandler) listUserSkillSynthesisRuns(w http.ResponseWriter, 
 			"detail": run.Detail, "sessions_scanned": run.SessionsScanned, "sessions_used": run.SessionsUsed,
 			"messages_used": run.MessagesUsed, "candidate_name": run.CandidateName,
 			"confidence": run.Confidence, "skill_id": run.SkillID, "attempts": run.Attempts,
+			"results":    run.Results,
 			"started_at": run.StartedAt, "finished_at": run.FinishedAt, "updated_at": run.UpdatedAt,
 		})
 	}

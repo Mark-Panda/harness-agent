@@ -35,7 +35,9 @@ const (
 	defaultOpenSandboxMaxRead      = 256 * 1024
 	defaultOpenSandboxMaxWrite     = 256 * 1024
 	defaultOpenSandboxMaxResults   = 200
-	openSandboxMaxReadLines        = 400
+	openSandboxDefaultReadLines    = 400
+	openSandboxMaxReadLines        = 2000
+	openSandboxMaxCachedEntries    = 256
 	openSandboxMaxHTTPHeaders      = 32
 	openSandboxMaxHTTPHeaderBytes  = 16 * 1024
 	openSandboxMaxRedirects        = 5
@@ -105,8 +107,14 @@ type OpenSandboxConfig struct {
 }
 
 type cachedOpenSandbox struct {
-	instance  openSandboxInstance
-	renewedAt time.Time
+	instance   openSandboxInstance
+	renewedAt  time.Time
+	lastUsedAt time.Time
+}
+
+type refCountedMutex struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // OpenSandboxRunner 使用 OpenSandbox 为每个 (user_id, session_id) 提供真正隔离的容器/MicroVM 沙箱。
@@ -116,9 +124,10 @@ type OpenSandboxRunner struct {
 	backend openSandboxBackend
 	clock   func() time.Time
 
-	mu      sync.Mutex
-	entries map[string]*cachedOpenSandbox
-	flight  singleflight.Group
+	mu        sync.Mutex
+	entries   map[string]*cachedOpenSandbox
+	fileLocks map[string]*refCountedMutex
+	flight    singleflight.Group
 }
 
 // NewOpenSandboxRunner 校验配置并构造 OpenSandboxRunner。
@@ -127,15 +136,20 @@ func NewOpenSandboxRunner(cfg OpenSandboxConfig) (*OpenSandboxRunner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newOpenSandboxRunnerWithBackend(normalized, newSDKOpenSandboxBackend(connCfg, normalized.ReadyTimeout)), nil
+	maxStdout := int(normalized.MaxResponseBytes) + 256*1024
+	if normalized.MaxOutputBytes*4 > maxStdout {
+		maxStdout = normalized.MaxOutputBytes * 4
+	}
+	return newOpenSandboxRunnerWithBackend(normalized, newSDKOpenSandboxBackend(connCfg, normalized.ReadyTimeout, maxStdout)), nil
 }
 
 func newOpenSandboxRunnerWithBackend(cfg OpenSandboxConfig, backend openSandboxBackend) *OpenSandboxRunner {
 	return &OpenSandboxRunner{
-		config:  cfg,
-		backend: backend,
-		clock:   time.Now,
-		entries: make(map[string]*cachedOpenSandbox),
+		config:    cfg,
+		backend:   backend,
+		clock:     time.Now,
+		entries:   make(map[string]*cachedOpenSandbox),
+		fileLocks: make(map[string]*refCountedMutex),
 	}
 }
 
@@ -273,11 +287,26 @@ func (r *OpenSandboxRunner) Execute(ctx context.Context, request Request) (Respo
 	}
 
 	timeout := r.effectiveTimeout(request.TimeoutMS)
+	// shell_bg_poll 可能携带 wait_seconds 参数，外层执行上下文需覆盖 wait_seconds + 10s，避免被提前截断。
+	if request.SkillScript == nil && strings.TrimSpace(request.Tool) == "shell_bg_poll" && len(request.Arguments) > 0 {
+		var pollArgs struct {
+			WaitSeconds int `json:"wait_seconds"`
+		}
+		if json.Unmarshal(request.Arguments, &pollArgs) == nil && pollArgs.WaitSeconds > 0 {
+			waitS := pollArgs.WaitSeconds
+			if waitS > maxSandboxBackgroundPollWaitS {
+				waitS = maxSandboxBackgroundPollWaitS
+			}
+			if minBudget := time.Duration(waitS+10) * time.Second; timeout < minBudget {
+				timeout = minBudget
+			}
+		}
+	}
 	userID := *request.UserID
 	for attempt := 0; ; attempt++ {
 		instance, err := r.acquireSandbox(ctx, userID, scopeID)
 		if err != nil {
-			return Response{}, fmt.Errorf("%w: %v", ErrSandboxUnavailable, err)
+			return Response{}, fmt.Errorf("%w: %w: %v", ErrToolNotDispatched, ErrSandboxUnavailable, err)
 		}
 		// 工具执行超时从沙箱就绪后开始计时。
 		execCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -285,7 +314,7 @@ func (r *OpenSandboxRunner) Execute(ctx context.Context, request Request) (Respo
 		if request.SkillScript != nil {
 			resp, err = r.executeSkillScript(execCtx, instance, request.SkillScript, timeout)
 		} else {
-			resp, err = r.executeBuiltinTool(execCtx, instance, request.Tool, request.Arguments, timeout)
+			resp, err = r.executeBuiltinTool(execCtx, instance, request.RunID, request.Tool, request.Arguments, timeout)
 		}
 		cancel()
 		if err == nil || !r.sandboxGone(ctx, instance, err) {
@@ -539,7 +568,14 @@ func (r *OpenSandboxRunner) cachedInstance(ctx context.Context, userID, scopeID 
 		// 其他 Redis 错误：沿用本地缓存，避免 Redis 抖动导致重复创建。
 	}
 	now := r.clock()
-	if now.Sub(existing.renewedAt) < r.config.TTL/3 {
+	r.mu.Lock()
+	renewedAt := existing.renewedAt
+	if current := r.entries[key]; current == existing {
+		current.lastUsedAt = now
+		renewedAt = current.renewedAt
+	}
+	r.mu.Unlock()
+	if now.Sub(renewedAt) < r.config.TTL/3 {
 		return existing.instance
 	}
 	if err := existing.instance.Renew(ctx, r.config.TTL); err != nil {
@@ -552,6 +588,7 @@ func (r *OpenSandboxRunner) cachedInstance(ctx context.Context, userID, scopeID 
 	r.mu.Lock()
 	if current := r.entries[key]; current == existing {
 		current.renewedAt = now
+		current.lastUsedAt = now
 	}
 	r.mu.Unlock()
 	r.saveRedisMapping(ctx, userID, scopeID, existing.instance.ID())
@@ -686,10 +723,124 @@ func (r *OpenSandboxRunner) buildNetworkPolicy() *opensandbox.NetworkPolicy {
 
 func (r *OpenSandboxRunner) storeEntry(ctx context.Context, userID, scopeID uuid.UUID, instance openSandboxInstance) {
 	key := sessionPoolKey(userID, scopeID)
+	now := r.clock()
+	var evicted []openSandboxInstance
 	r.mu.Lock()
-	r.entries[key] = &cachedOpenSandbox{instance: instance, renewedAt: r.clock()}
+	// 回收超过 TTL 未访问的过期本地句柄，防止 entries 无限增长泄漏 Transport 连接池。
+	for k, entry := range r.entries {
+		if k == key {
+			continue
+		}
+		if entry == nil || entry.instance == nil || (!entry.lastUsedAt.IsZero() && now.Sub(entry.lastUsedAt) > r.config.TTL) {
+			if entry != nil && entry.instance != nil {
+				evicted = append(evicted, entry.instance)
+			}
+			delete(r.entries, k)
+		}
+	}
+	if _, exists := r.entries[key]; !exists && len(r.entries) >= openSandboxMaxCachedEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, entry := range r.entries {
+			ts := entry.lastUsedAt
+			if ts.IsZero() {
+				ts = entry.renewedAt
+			}
+			if oldestKey == "" || ts.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ts
+			}
+		}
+		if oldestKey != "" {
+			if old := r.entries[oldestKey]; old != nil && old.instance != nil {
+				evicted = append(evicted, old.instance)
+			}
+			delete(r.entries, oldestKey)
+		}
+	}
+	r.entries[key] = &cachedOpenSandbox{instance: instance, renewedAt: now, lastUsedAt: now}
 	r.mu.Unlock()
+	for _, old := range evicted {
+		_ = old.Close()
+	}
 	r.saveRedisMapping(ctx, userID, scopeID, instance.ID())
+}
+
+// lockSandboxFile 为同一沙箱内同一路径（文件或技能目录）的并发读写/编辑/脚本执行串行化加锁，
+// 使用引用计数自动回收零引用条目，既避免无界增长也绝不在持锁期间替换锁对象。
+func (r *OpenSandboxRunner) lockSandboxFile(instanceID, remotePath string) func() {
+	lockKey := instanceID + "\x00" + remotePath
+	r.mu.Lock()
+	if r.fileLocks == nil {
+		r.fileLocks = make(map[string]*refCountedMutex)
+	}
+	entry, ok := r.fileLocks[lockKey]
+	if !ok {
+		entry = &refCountedMutex{}
+		r.fileLocks[lockKey] = entry
+	}
+	entry.refs++
+	r.mu.Unlock()
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			r.mu.Lock()
+			entry.refs--
+			if entry.refs == 0 && r.fileLocks[lockKey] == entry {
+				delete(r.fileLocks, lockKey)
+			}
+			r.mu.Unlock()
+		})
+	}
+}
+
+// rejectWorkspaceSymlink 拒绝把工作区内指向外部路径的符号链接作为读写目标。
+func rejectWorkspaceSymlink(info opensandbox.FileInfo) error {
+	kind := strings.ToLower(strings.TrimSpace(info.Type))
+	if kind == "symlink" || kind == "link" {
+		return fmt.Errorf("symlink access is not allowed")
+	}
+	return nil
+}
+
+// inspectWorkspacePath 逐级检查工作区内父目录与目标路径是否存在符号链接；
+// 非 404 的底层错误失败关闭，避免元数据查询故障静默绕过符号链接校验。
+func (r *OpenSandboxRunner) inspectWorkspacePath(ctx context.Context, instance openSandboxInstance, remote string) (opensandbox.FileInfo, bool, error) {
+	ws := strings.TrimRight(r.config.WorkspaceDir, "/")
+	rel := strings.TrimPrefix(remote, ws)
+	rel = strings.TrimPrefix(rel, "/")
+	if rel == "" {
+		return opensandbox.FileInfo{}, false, nil
+	}
+	parts := strings.Split(rel, "/")
+	cur := ws
+	var leafInfo opensandbox.FileInfo
+	leafFound := false
+	for i, part := range parts {
+		cur = path.Join(cur, part)
+		infoMap, err := instance.GetFileInfo(ctx, cur)
+		if err != nil {
+			if isOpenSandboxNotFound(err) {
+				if i == len(parts)-1 {
+					return opensandbox.FileInfo{}, false, nil
+				}
+				continue
+			}
+			return opensandbox.FileInfo{}, false, fmt.Errorf("%w: %w: inspect workspace path: %w", ErrToolNotDispatched, ErrSandboxUnavailable, err)
+		}
+		if info, ok := infoMap[cur]; ok {
+			if symErr := rejectWorkspaceSymlink(info); symErr != nil {
+				return opensandbox.FileInfo{}, false, symErr
+			}
+			if i == len(parts)-1 {
+				leafInfo = info
+				leafFound = true
+			}
+		}
+	}
+	return leafInfo, leafFound, nil
 }
 
 func (r *OpenSandboxRunner) evict(ctx context.Context, userID, scopeID uuid.UUID, stale openSandboxInstance) {
@@ -735,11 +886,16 @@ func (r *OpenSandboxRunner) deleteRedisMapping(ctx context.Context, userID, scop
 	_ = r.config.Redis.Del(ctx, sessionRedisKey(userID, scopeID)).Err()
 }
 
-
-func (r *OpenSandboxRunner) executeBuiltinTool(ctx context.Context, instance openSandboxInstance, toolName string, arguments json.RawMessage, timeout time.Duration) (Response, error) {
+func (r *OpenSandboxRunner) executeBuiltinTool(ctx context.Context, instance openSandboxInstance, runID *uuid.UUID, toolName string, arguments json.RawMessage, timeout time.Duration) (Response, error) {
 	switch toolName {
 	case "shell_exec":
 		return r.execShell(ctx, instance, arguments, timeout)
+	case "shell_bg_start":
+		return r.execShellBGStart(ctx, instance, runID, arguments, timeout)
+	case "shell_bg_poll":
+		return r.execShellBGPoll(ctx, instance, arguments, timeout)
+	case "shell_bg_kill":
+		return r.execShellBGKill(ctx, instance, arguments, timeout)
 	case "http_request":
 		return r.execHTTP(ctx, instance, arguments, timeout)
 	case "fs_read_file":
@@ -790,10 +946,13 @@ func (r *OpenSandboxRunner) executeSkillScript(ctx context.Context, instance ope
 	if err != nil {
 		return businessError("%v", err), nil
 	}
+	// 同一沙箱内并发执行同一 Skill 时串行化，防止并行调用互相 DeleteDirectory 破坏正在上传或执行的脚本目录。
+	unlockSkill := r.lockSandboxFile(instance.ID(), skillRoot)
+	defer unlockSkill()
 	// 每次执行前清空技能目录后全量重传：模型可通过 shell_exec 在同一沙箱内篡改或植入文件（如同名模块），
 	// 不清理就无法保证执行的是已审核的技能包内容。
 	if err := instance.DeleteDirectory(ctx, skillRoot); err != nil && !isOpenSandboxNotFound(err) {
-		return Response{}, fmt.Errorf("%w: reset skill dir: %w", ErrSandboxUnavailable, err)
+		return Response{}, fmt.Errorf("%w: %w: reset skill dir: %w", ErrToolNotDispatched, ErrSandboxUnavailable, err)
 	} else if err != nil && !r.instanceAlive(ctx, instance) {
 		return Response{}, fmt.Errorf("%w: %w: %w", ErrSandboxUnavailable, errSandboxMissing, err)
 	}
@@ -830,12 +989,12 @@ func (r *OpenSandboxRunner) executeSkillScript(ctx context.Context, instance ope
 	sort.Strings(dirList)
 	for _, dir := range dirList {
 		if err := instance.CreateDirectory(ctx, dir, opensandbox.OctalMode(0o755)); err != nil && !isOpenSandboxAlreadyExists(err) {
-			return Response{}, fmt.Errorf("%w: prepare skill dir: %w", ErrSandboxUnavailable, err)
+			return Response{}, fmt.Errorf("%w: %w: prepare skill dir: %w", ErrToolNotDispatched, ErrSandboxUnavailable, err)
 		}
 	}
 	if len(entries) > 0 {
 		if err := instance.UploadFiles(ctx, entries); err != nil {
-			return Response{}, fmt.Errorf("%w: upload skill bundle: %w", ErrSandboxUnavailable, err)
+			return Response{}, fmt.Errorf("%w: %w: upload skill bundle: %w", ErrToolNotDispatched, ErrSandboxUnavailable, err)
 		}
 	}
 
@@ -873,20 +1032,23 @@ func (r *OpenSandboxRunner) formatCommandResponse(ctx context.Context, execution
 		payload[k] = v
 	}
 
-	// 上下文超时或取消，或者 execd 报出 CommandTimeout / 断流，副作用未知，必须返回 ErrToolOutcomeUnknown 进入对账。
+	// 命令派发后出现非 404 的传输/SSE 断流/execd 5xx/超时/取消，副作用均未知，必须上报 ErrToolOutcomeUnknown 进入对账。
+	// 仅 404 交由上层 sandboxGone 判定是否为沙箱已回收（未执行可重建重试一次）。
 	if runErr != nil {
-		if ctx.Err() != nil || errors.Is(runErr, opensandbox.ErrIncompleteCommand) || isOpenSandboxTimeoutError(runErr) {
-			status := "cancelled"
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) || isOpenSandboxTimeoutError(runErr) {
-				status = "timeout"
-			}
-			payload["status"] = status
-			payload["exit_code"] = -1
-			payload["error"] = runErr.Error()
-			encoded, _ := json.Marshal(payload)
-			return Response{Output: encoded}, fmt.Errorf("%w: %w: %w", ErrToolOutcomeUnknown, ErrSandboxUnavailable, runErr)
+		if isOpenSandboxNotFound(runErr) {
+			return Response{}, fmt.Errorf("%w: %w", ErrSandboxUnavailable, runErr)
 		}
-		return Response{}, fmt.Errorf("%w: %w", ErrSandboxUnavailable, runErr)
+		status := "error"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || isOpenSandboxTimeoutError(runErr) {
+			status = "timeout"
+		} else if ctx.Err() != nil {
+			status = "cancelled"
+		}
+		payload["status"] = status
+		payload["exit_code"] = -1
+		payload["error"] = runErr.Error()
+		encoded, _ := json.Marshal(payload)
+		return Response{Output: encoded}, fmt.Errorf("%w: %w: %w", ErrToolOutcomeUnknown, ErrSandboxUnavailable, runErr)
 	}
 
 	if execution != nil && execution.Error != nil {
@@ -931,6 +1093,15 @@ func (r *OpenSandboxRunner) execReadFile(ctx context.Context, instance openSandb
 	if err != nil {
 		return businessError("%v", err), nil
 	}
+	var sizeBytes int64
+	if info, exists, inspectErr := r.inspectWorkspacePath(ctx, instance, remote); inspectErr != nil {
+		if errors.Is(inspectErr, ErrSandboxUnavailable) {
+			return Response{}, inspectErr
+		}
+		return businessError("%v", inspectErr), nil
+	} else if exists && info.Size > 0 {
+		sizeBytes = info.Size
+	}
 	body, err := instance.DownloadFile(ctx, remote)
 	if err != nil {
 		if isOpenSandboxNotFound(err) {
@@ -942,7 +1113,7 @@ func (r *OpenSandboxRunner) execReadFile(ctx context.Context, instance openSandb
 
 	data, err := io.ReadAll(io.LimitReader(body, int64(r.config.MaxReadBytes)+1))
 	if err != nil {
-		return Response{}, fmt.Errorf("%w: read sandbox file: %v", ErrSandboxUnavailable, err)
+		return Response{}, fmt.Errorf("%w: read sandbox file: %w", ErrSandboxUnavailable, err)
 	}
 	truncated := len(data) > r.config.MaxReadBytes
 	if truncated {
@@ -966,18 +1137,17 @@ func (r *OpenSandboxRunner) execReadFile(ctx context.Context, instance openSandb
 		offset = total
 	}
 	limit := args.Limit
-	if limit <= 0 || limit > openSandboxMaxReadLines {
+	if limit <= 0 {
+		limit = openSandboxDefaultReadLines
+	} else if limit > openSandboxMaxReadLines {
 		limit = openSandboxMaxReadLines
 	}
 	end := offset + limit
 	if end > total {
 		end = total
 	}
-	sizeBytes := int64(len(data))
-	if infoMap, infoErr := instance.GetFileInfo(ctx, remote); infoErr == nil {
-		if info, ok := infoMap[remote]; ok && info.Size > 0 {
-			sizeBytes = info.Size
-		}
+	if sizeBytes == 0 {
+		sizeBytes = int64(len(data))
 	}
 	return marshalResponse(map[string]any{
 		"path": rel, "size_bytes": sizeBytes, "truncated": truncated,
@@ -1004,26 +1174,39 @@ func (r *OpenSandboxRunner) execWriteFile(ctx context.Context, instance openSand
 	if err != nil {
 		return businessError("%v", err), nil
 	}
+	unlock := r.lockSandboxFile(instance.ID(), remote)
+	defer unlock()
+
 	created := true
-	if infoMap, infoErr := instance.GetFileInfo(ctx, remote); infoErr == nil {
-		if _, exists := infoMap[remote]; exists {
-			created = false
+	mode := opensandbox.OctalMode(0o644)
+	if info, exists, inspectErr := r.inspectWorkspacePath(ctx, instance, remote); inspectErr != nil {
+		if errors.Is(inspectErr, ErrSandboxUnavailable) {
+			return Response{}, inspectErr
+		}
+		return businessError("%v", inspectErr), nil
+	} else if exists {
+		created = false
+		if info.Mode > 0 {
+			mode = info.Mode
 		}
 	}
 	parent := path.Dir(remote)
 	if parent != r.config.WorkspaceDir && strings.HasPrefix(parent, r.config.WorkspaceDir+"/") {
 		if err := instance.CreateDirectory(ctx, parent, opensandbox.OctalMode(0o755)); err != nil && !isOpenSandboxAlreadyExists(err) {
-			return Response{}, fmt.Errorf("%w: create parent dir: %v", ErrSandboxUnavailable, err)
+			return Response{}, fmt.Errorf("%w: %w: create parent dir: %w", ErrToolNotDispatched, ErrSandboxUnavailable, err)
 		}
 	}
 	if err := instance.UploadFiles(ctx, []opensandbox.UploadFileEntry{{
 		File: strings.NewReader(args.Content),
 		Options: opensandbox.UploadFileOptions{
 			FileName: path.Base(remote),
-			Metadata: opensandbox.FileMetadata{Path: remote, Mode: opensandbox.OctalMode(0o644)},
+			Metadata: opensandbox.FileMetadata{Path: remote, Mode: mode},
 		},
 	}}); err != nil {
-		return Response{}, fmt.Errorf("%w: write sandbox file: %v", ErrSandboxUnavailable, err)
+		if isOpenSandboxNotFound(err) {
+			return Response{}, fmt.Errorf("%w: write sandbox file: %w", ErrSandboxUnavailable, err)
+		}
+		return Response{}, fmt.Errorf("%w: %w: write sandbox file: %w", ErrToolOutcomeUnknown, ErrSandboxUnavailable, err)
 	}
 	return marshalResponse(map[string]any{
 		"path": rel, "bytes_written": len(args.Content), "created": created,
@@ -1047,6 +1230,18 @@ func (r *OpenSandboxRunner) execEditFile(ctx context.Context, instance openSandb
 	if err != nil {
 		return businessError("%v", err), nil
 	}
+	unlock := r.lockSandboxFile(instance.ID(), remote)
+	defer unlock()
+
+	mode := opensandbox.OctalMode(0o644)
+	if info, exists, inspectErr := r.inspectWorkspacePath(ctx, instance, remote); inspectErr != nil {
+		if errors.Is(inspectErr, ErrSandboxUnavailable) {
+			return Response{}, inspectErr
+		}
+		return businessError("%v", inspectErr), nil
+	} else if exists && info.Mode > 0 {
+		mode = info.Mode
+	}
 	body, err := instance.DownloadFile(ctx, remote)
 	if err != nil {
 		return r.notFoundResult(ctx, instance, err, "edit file: %v", err)
@@ -1055,7 +1250,7 @@ func (r *OpenSandboxRunner) execEditFile(ctx context.Context, instance openSandb
 
 	data, err := io.ReadAll(io.LimitReader(body, int64(r.config.MaxWriteBytes)+1))
 	if err != nil {
-		return Response{}, fmt.Errorf("%w: read sandbox file for edit: %v", ErrSandboxUnavailable, err)
+		return Response{}, fmt.Errorf("%w: read sandbox file for edit: %w", ErrSandboxUnavailable, err)
 	}
 	if len(data) > r.config.MaxWriteBytes {
 		return businessError("file exceeds the edit limit of %d bytes", r.config.MaxWriteBytes), nil
@@ -1081,10 +1276,13 @@ func (r *OpenSandboxRunner) execEditFile(ctx context.Context, instance openSandb
 		File: strings.NewReader(updated),
 		Options: opensandbox.UploadFileOptions{
 			FileName: path.Base(remote),
-			Metadata: opensandbox.FileMetadata{Path: remote, Mode: opensandbox.OctalMode(0o644)},
+			Metadata: opensandbox.FileMetadata{Path: remote, Mode: mode},
 		},
 	}}); err != nil {
-		return Response{}, fmt.Errorf("%w: upload edited file: %v", ErrSandboxUnavailable, err)
+		if isOpenSandboxNotFound(err) {
+			return Response{}, fmt.Errorf("%w: upload edited file: %w", ErrSandboxUnavailable, err)
+		}
+		return Response{}, fmt.Errorf("%w: %w: upload edited file: %w", ErrToolOutcomeUnknown, ErrSandboxUnavailable, err)
 	}
 	return marshalResponse(map[string]any{
 		"path": rel, "replacements": count, "bytes_written": len(updated),
@@ -1172,15 +1370,17 @@ func (r *OpenSandboxRunner) execGlob(ctx context.Context, instance openSandboxIn
 	return marshalResponse(map[string]any{"pattern": pattern, "path": rel, "matches": matches, "truncated": truncated})
 }
 
-const sandboxGrepPythonScript = `import json, os, re, sys
+const sandboxGrepPythonScript = `import fnmatch, json, os, re, sys
 cfg = json.loads(os.environ["HARNESS_GREP_CFG"])
-root = cfg["root"]
+root = os.path.realpath(cfg["root"])
 base = cfg["base"]
 pattern = cfg["pattern"]
+glob_pat = (cfg.get("glob") or "").strip()
 literal = cfg["literal"]
 case_insensitive = cfg["case_insensitive"]
 max_results = cfg["max_results"]
 max_file = cfg["max_file_bytes"]
+ignore_dirs = {".skills", ".git", "node_modules", "vendor", "dist", "build", ".next", "__pycache__"}
 flags = re.IGNORECASE if case_insensitive else 0
 try:
     rx = re.compile(re.escape(pattern) if literal else pattern, flags)
@@ -1189,8 +1389,24 @@ except re.error as exc:
     sys.exit(0)
 matches = []
 truncated = False
+def within_root(fpath):
+    try:
+        real = os.path.realpath(fpath)
+        return real == root or real.startswith(root + os.sep)
+    except OSError:
+        return False
+def matches_glob(fpath, rel):
+    if not glob_pat:
+        return True
+    name = os.path.basename(fpath)
+    return fnmatch.fnmatch(name, glob_pat) or fnmatch.fnmatch(rel, glob_pat)
 def scan_file(fpath):
     global truncated
+    if os.path.islink(fpath) or not within_root(fpath):
+        return
+    rel = os.path.relpath(fpath, root).replace(os.sep, "/")
+    if not matches_glob(fpath, rel):
+        return
     try:
         if os.path.getsize(fpath) > max_file:
             return
@@ -1201,7 +1417,6 @@ def scan_file(fpath):
         text = raw.decode("utf-8", errors="replace")
     except OSError:
         return
-    rel = os.path.relpath(fpath, root).replace(os.sep, "/")
     for idx, line in enumerate(text.splitlines(), 1):
         if rx.search(line):
             matches.append({"path": rel, "line": idx, "text": line[:400]})
@@ -1212,7 +1427,7 @@ if os.path.isfile(base):
     scan_file(base)
 else:
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d != ".skills")
+        dirnames[:] = sorted(d for d in dirnames if d not in ignore_dirs and not os.path.islink(os.path.join(dirpath, d)))
         for fname in sorted(filenames):
             fpath = os.path.join(dirpath, fname)
             if os.path.islink(fpath):
@@ -1228,6 +1443,7 @@ func (r *OpenSandboxRunner) execGrep(ctx context.Context, instance openSandboxIn
 	var args struct {
 		Pattern         string `json:"pattern"`
 		Path            string `json:"path"`
+		Glob            string `json:"glob"`
 		Literal         bool   `json:"literal"`
 		CaseInsensitive bool   `json:"case_insensitive"`
 	}
@@ -1250,6 +1466,7 @@ func (r *OpenSandboxRunner) execGrep(ctx context.Context, instance openSandboxIn
 		"base":             remote,
 		"rel":              rel,
 		"pattern":          args.Pattern,
+		"glob":             strings.TrimSpace(args.Glob),
 		"literal":          args.Literal,
 		"case_insensitive": args.CaseInsensitive,
 		"max_results":      r.config.MaxResults,
@@ -1281,9 +1498,16 @@ func (r *OpenSandboxRunner) execGrep(ctx context.Context, instance openSandboxIn
 	return Response{Output: json.RawMessage(raw)}, nil
 }
 
-const sandboxHTTPPythonScript = `import json, os, time, urllib.request, urllib.error
+const sandboxHTTPPythonScript = `import json, os, socket, sys, time, urllib.parse, urllib.request, urllib.error
 cfg = json.loads(os.environ["HARNESS_HTTP_CFG"])
 started = time.monotonic()
+SENSITIVE_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token"}
+def origin_of(u):
+    p = urllib.parse.urlparse(u)
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").lower()
+    port = p.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
 class LimitedRedirect(urllib.request.HTTPRedirectHandler):
     def __init__(self, limit):
         self.limit = limit
@@ -1292,7 +1516,15 @@ class LimitedRedirect(urllib.request.HTTPRedirectHandler):
         self.count += 1
         if self.count > self.limit:
             raise urllib.error.URLError("too many redirects")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if next_req is not None and origin_of(req.full_url) != origin_of(newurl):
+            for k in list(next_req.headers.keys()):
+                if k.lower() in SENSITIVE_HEADERS:
+                    del next_req.headers[k]
+            for k in list(next_req.unredirected_hdrs.keys()):
+                if k.lower() in SENSITIVE_HEADERS:
+                    del next_req.unredirected_hdrs[k]
+        return next_req
 opener = urllib.request.build_opener(LimitedRedirect(cfg["max_redirects"]))
 data = cfg["body"].encode("utf-8") if cfg["body"] else None
 req = urllib.request.Request(cfg["url"], data=data, method=cfg["method"], headers=cfg["headers"])
@@ -1311,17 +1543,44 @@ except urllib.error.HTTPError as exc:
     final_url = exc.geturl()
     resp_headers = {k: v for k, v in list(exc.headers.items())[:32]}
     raw_body = exc.read(cfg["max_response_bytes"] + 1)
+except (TimeoutError, socket.timeout) as exc:
+    print(json.dumps({"timeout": True, "error": str(exc)}, ensure_ascii=False))
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+        print(json.dumps({"timeout": True, "error": str(reason)}, ensure_ascii=False))
+        sys.exit(0)
+    raise
 truncated = len(raw_body) > cfg["max_response_bytes"]
 if truncated:
     raw_body = raw_body[:cfg["max_response_bytes"]]
-print(json.dumps({
-    "status_code": status_code,
-    "url": final_url,
-    "headers": resp_headers,
-    "body": raw_body.decode("utf-8", errors="replace"),
-    "truncated": truncated,
-    "duration_ms": int((time.monotonic() - started) * 1000),
-}, ensure_ascii=False))`
+body_text = raw_body.decode("utf-8", errors="replace")
+max_json = int(cfg.get("max_json_bytes", 0))
+def encode_payload(text, is_trunc):
+    return json.dumps({
+        "status_code": status_code,
+        "url": final_url,
+        "headers": resp_headers,
+        "body": text,
+        "truncated": is_trunc,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+    }, ensure_ascii=False)
+encoded = encode_payload(body_text, truncated)
+if max_json > 0 and len(encoded.encode("utf-8")) > max_json:
+    truncated = True
+    lo, hi = 0, len(body_text)
+    best = encode_payload("", True)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = encode_payload(body_text[:mid], True)
+        if len(cand.encode("utf-8")) <= max_json:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    encoded = best
+print(encoded)`
 
 func (r *OpenSandboxRunner) execHTTP(ctx context.Context, instance openSandboxInstance, arguments json.RawMessage, timeout time.Duration) (Response, error) {
 	var args struct {
@@ -1363,6 +1622,14 @@ func (r *OpenSandboxRunner) execHTTP(ctx context.Context, instance openSandboxIn
 		return businessError("request headers exceed the size limit"), nil
 	}
 	effective := capTimeoutSeconds(timeout, args.TimeoutSeconds)
+	// 预留 JSON 包装与转义开销，确保输出永不突破 sandboxrunner 1 MiB 响应上限或 1280 KiB stdout 截断导致非法 JSON。
+	maxJSONBytes := int(r.config.MaxResponseBytes) - 64*1024
+	if maxJSONBytes < 64*1024 {
+		maxJSONBytes = int(r.config.MaxResponseBytes)
+	}
+	if maxJSONBytes > 768*1024 {
+		maxJSONBytes = 768 * 1024
+	}
 	cfgJSON, _ := json.Marshal(map[string]any{
 		"method":             method,
 		"url":                parsed.String(),
@@ -1370,6 +1637,7 @@ func (r *OpenSandboxRunner) execHTTP(ctx context.Context, instance openSandboxIn
 		"body":               args.Body,
 		"timeout_seconds":    max(1, int(effective/time.Second)),
 		"max_response_bytes": r.config.MaxResponseBytes,
+		"max_json_bytes":     maxJSONBytes,
 		"max_redirects":      openSandboxMaxRedirects,
 	})
 	execution, err := instance.RunCommand(ctx, opensandbox.RunCommandRequest{
@@ -1378,11 +1646,15 @@ func (r *OpenSandboxRunner) execHTTP(ctx context.Context, instance openSandboxIn
 		Timeout: effective.Milliseconds(),
 		Envs:    map[string]string{"HARNESS_HTTP_CFG": string(cfgJSON)},
 	})
+	readOnlyMethod := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, opensandbox.ErrIncompleteCommand) || isOpenSandboxTimeoutError(err) {
+		if isOpenSandboxNotFound(err) {
+			return Response{}, fmt.Errorf("%w: http request in sandbox: %w", ErrSandboxUnavailable, err)
+		}
+		if !readOnlyMethod {
 			return Response{}, fmt.Errorf("%w: %w: %w", ErrToolOutcomeUnknown, ErrSandboxUnavailable, err)
 		}
-		return Response{}, fmt.Errorf("%w: http request in sandbox: %w", ErrSandboxUnavailable, err)
+		return Response{}, fmt.Errorf("%w: %w: http request in sandbox: %w", ErrToolNotDispatched, ErrSandboxUnavailable, err)
 	}
 	if execution != nil && execution.Error != nil {
 		if strings.EqualFold(execution.Error.Name, "CommandTimeout") {
@@ -1393,6 +1665,13 @@ func (r *OpenSandboxRunner) execHTTP(ctx context.Context, instance openSandboxIn
 	raw := strings.TrimSpace(execution.Text())
 	if !json.Valid([]byte(raw)) {
 		return businessError("http_request returned invalid output: %s", truncateUTF8(collectRawError(execution), 256)), nil
+	}
+	var timeoutProbe struct {
+		Timeout bool `json:"timeout"`
+	}
+	if json.Unmarshal([]byte(raw), &timeoutProbe) == nil && timeoutProbe.Timeout {
+		// Python urllib 读超时代表请求可能已送达服务端产生副作用，必须上报 ErrToolOutcomeUnknown 禁止静默重放。
+		return Response{}, fmt.Errorf("%w: http_request timed out inside sandbox", ErrToolOutcomeUnknown)
 	}
 	return Response{Output: json.RawMessage(raw)}, nil
 }

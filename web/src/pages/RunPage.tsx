@@ -1,5 +1,5 @@
 // Run 执行详情：步骤树、Attempt 切换、脱敏载荷、审批结果与受控导出。
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Badge, Button, Callout, Card, EmptyState, ErrorBanner, Field, LoadingState, PageHeader, Textarea, cn } from "../components/ui";
 import { mutate, requestJSON } from "../lib/api";
@@ -40,6 +40,44 @@ function downloadText(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
+interface RunEventItem {
+  seq: number;
+  event_type: string;
+  payload: Record<string, unknown> | null;
+  occurred_at: string;
+}
+
+interface RunTodoItem {
+  id: string;
+  content: string;
+  status: string;
+  note?: string;
+}
+
+interface RunCompactionRecord {
+  seq: number;
+  compaction_no: number;
+  covered_messages: number;
+  before_tokens: number;
+  after_tokens: number;
+  occurred_at: string;
+}
+
+function runExecutionProfileFromRun(run: Run | null): "standard" | "long_running" {
+  const snap = run?.config_snapshot;
+  if (!snap || typeof snap !== "object") return "standard";
+  const nested = snap["published_snapshot"];
+  const roots = nested && typeof nested === "object" ? [nested as Record<string, unknown>, snap] : [snap];
+  for (const root of roots) {
+    if (root["execution_profile"] === "long_running") return "long_running";
+    const agent = root["agent"];
+    if (agent && typeof agent === "object" && (agent as Record<string, unknown>)["execution_profile"] === "long_running") {
+      return "long_running";
+    }
+  }
+  return "standard";
+}
+
 interface BreakGlassResponse {
   run: Run;
   steps: ExecutionStep[];
@@ -76,10 +114,65 @@ export default function RunPage() {
     () => (isBreakGlass ? Promise.resolve(null) : requestJSON<{ items: ModelAttempt[] }>(`/api/v1/runs/${runId}/attempts`)),
     [runId, isBreakGlass],
   );
+  const runEvents = useRemote(
+    () => (
+      isBreakGlass
+        ? Promise.resolve(null)
+        : requestJSON<{ items: RunEventItem[] }>(
+          `/api/v1/runs/${runId}/events?format=json&types=run.todo_updated,run.compacted,run.stall_warning,run.stall_stopped,run.deadline_wrapup,run.steered,run.steer_applied,subagent.started,subagent.completed`,
+        )
+    ),
+    [runId, isBreakGlass],
+  );
 
   const activeRun = isBreakGlass ? breakGlassData?.run ?? null : run.data ?? null;
   const activeSteps = isBreakGlass ? breakGlassData?.steps ?? [] : steps.data?.steps ?? [];
   const activeAttempts = isBreakGlass ? breakGlassData?.model_calls ?? [] : attempts.data?.items ?? [];
+  const executionProfile = runExecutionProfileFromRun(activeRun);
+
+  const longRunInsights = useMemo(() => {
+    const items = runEvents.data?.items ?? [];
+    let todos: RunTodoItem[] = [];
+    const compactions: RunCompactionRecord[] = [];
+    let stallWarnings = 0;
+    let stallStopped = false;
+    let deadlineWrapup = false;
+    let subagentRuns = 0;
+    let steerCount = 0;
+    for (const ev of items) {
+      const payload = ev.payload ?? {};
+      if (ev.event_type === "run.todo_updated" && Array.isArray(payload.todos)) {
+        todos = payload.todos
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item, idx) => ({
+            id: typeof item.id === "string" && item.id ? item.id : String(idx + 1),
+            content: typeof item.content === "string" ? item.content : "",
+            status: typeof item.status === "string" ? item.status : "pending",
+            note: typeof item.note === "string" ? item.note : undefined,
+          }));
+      } else if (ev.event_type === "run.compacted") {
+        compactions.push({
+          seq: ev.seq,
+          compaction_no: Number(payload.compaction_no ?? compactions.length + 1),
+          covered_messages: Number(payload.covered_messages ?? 0),
+          before_tokens: Number(payload.before_tokens ?? 0),
+          after_tokens: Number(payload.after_tokens ?? 0),
+          occurred_at: ev.occurred_at,
+        });
+      } else if (ev.event_type === "run.stall_warning") {
+        stallWarnings += 1;
+      } else if (ev.event_type === "run.stall_stopped") {
+        stallStopped = true;
+      } else if (ev.event_type === "run.deadline_wrapup") {
+        deadlineWrapup = true;
+      } else if (ev.event_type === "run.steered") {
+        steerCount += 1;
+      } else if (ev.event_type === "subagent.completed") {
+        subagentRuns += 1;
+      }
+    }
+    return { todos, compactions, stallWarnings, stallStopped, deadlineWrapup, subagentRuns, steerCount };
+  }, [runEvents.data]);
 
   const [payloads, setPayloads] = useState<ExecutionPayload[]>([]);
   const [payloadStepID, setPayloadStepID] = useState<string | null>(null);
@@ -94,6 +187,37 @@ export default function RunPage() {
   const [replayError, setReplayError] = useState<string | null>(null);
   const [approvalBusyID, setApprovalBusyID] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+
+  const pendingApprovalsCount = useMemo(
+    () => (approvals.data?.items ?? []).filter((item) => item.status === "pending").length,
+    [approvals.data],
+  );
+
+  // 切换 runId 或 break-glass 目标时重置本地态，避免旧 Run 的审批、载荷或 break-glass 审计数据串入新页面。
+  useEffect(() => {
+    setBreakGlassData(null);
+    setBreakGlassReason("");
+    setBreakGlassError(null);
+    setPayloads([]);
+    setPayloadStepID(null);
+    setPayloadOpen(false);
+    setReason("");
+    setReasonError(null);
+    setReconcileReason("");
+    setReconcileError(null);
+    setReplayError(null);
+    setApprovalBusyID(null);
+    setApprovalError(null);
+    setApprovalsOpen(false);
+  }, [runId, breakGlassUserID]);
+
+  // 审批列表异步晚于 Run 详情到达时，若存在待审批项自动展开审批卡片。
+  useEffect(() => {
+    if (pendingApprovalsCount > 0) {
+      setApprovalsOpen(true);
+    }
+  }, [pendingApprovalsCount]);
 
   const decideRunApproval = async (approval: ToolApproval, decision: "approve" | "deny") => {
     if (!runId || approvalBusyID) return;
@@ -348,9 +472,10 @@ export default function RunPage() {
       {!isBreakGlass && steps.error ? <ErrorBanner message={steps.error} onRetry={steps.reload} /> : null}
       {!isBreakGlass && attempts.error ? <ErrorBanner message={attempts.error} onRetry={attempts.reload} /> : null}
 
-      <div className="grid gap-4 md:grid-cols-4">
+      <div className="grid gap-4 md:grid-cols-5">
         {[
           ["状态", <Badge key="status" tone={statusTone(activeRun.status)}>{statusLabel(activeRun.status)}</Badge>],
+          ["执行档位", <Badge key="profile" tone={executionProfile === "long_running" ? "warning" : "neutral"}>{executionProfile === "long_running" ? "长程任务" : "标准对话"}</Badge>],
           ["尝试次数", String(activeRun.attempt_no)],
           ["当前步骤", String(activeRun.current_step_seq)],
           ["耗时", formatDuration(activeRun.started_at, activeRun.finished_at)],
@@ -361,6 +486,53 @@ export default function RunPage() {
           </div>
         ))}
       </div>
+      {!isBreakGlass && (longRunInsights.todos.length > 0 || longRunInsights.compactions.length > 0 || longRunInsights.stallWarnings > 0 || longRunInsights.subagentRuns > 0 || longRunInsights.deadlineWrapup || longRunInsights.steerCount > 0) ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {longRunInsights.todos.length > 0 ? (
+            <Card
+              title="任务清单进度"
+              description={`已完成 ${longRunInsights.todos.filter((t) => t.status === "completed").length} / ${longRunInsights.todos.length}`}
+            >
+              <ul className="flex flex-col gap-2 text-xs">
+                {longRunInsights.todos.map((item) => (
+                  <li key={`${item.id}-${item.content}`} className="flex items-start justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2">
+                    <div className="min-w-0">
+                      <span className="font-mono text-muted">#{item.id}</span>{" "}
+                      <span className="text-ink">{item.content}</span>
+                      {item.note ? <p className="mt-0.5 text-[11px] text-muted">{item.note}</p> : null}
+                    </div>
+                    <Badge tone={item.status === "completed" ? "success" : item.status === "in_progress" ? "info" : item.status === "cancelled" ? "warning" : "neutral"}>
+                      {item.status === "completed" ? "已完成" : item.status === "in_progress" ? "进行中" : item.status === "cancelled" ? "已取消" : "待开始"}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+          {longRunInsights.compactions.length > 0 || longRunInsights.stallWarnings > 0 || longRunInsights.subagentRuns > 0 || longRunInsights.deadlineWrapup || longRunInsights.steerCount > 0 ? (
+            <Card
+              title="长程上下文与护栏"
+              description={`自动压缩 ${longRunInsights.compactions.length} 次 · 只读子代理 ${longRunInsights.subagentRuns} 次 · 停滞反思 ${longRunInsights.stallWarnings} 次${longRunInsights.steerCount > 0 ? ` · 运行中引导 ${longRunInsights.steerCount} 次` : ""}${longRunInsights.deadlineWrapup ? " · 临近超时优雅收尾" : ""}${longRunInsights.stallStopped ? "（已自动收尾）" : ""}`}
+            >
+              {longRunInsights.compactions.length > 0 ? (
+                <ul className="flex flex-col gap-2 text-xs">
+                  {longRunInsights.compactions.map((item) => (
+                    <li key={item.seq} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2">
+                      <span className="font-medium text-ink">第 {item.compaction_no} 次压缩</span>
+                      <span className="font-mono text-muted">
+                        Token {formatNumber(item.before_tokens)} → {formatNumber(item.after_tokens)} · 折叠 {item.covered_messages} 条
+                      </span>
+                      <span className="text-[11px] text-muted">{formatDateTime(item.occurred_at)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-muted">本次执行尚未触发 L2 自动上下文压缩。</p>
+              )}
+            </Card>
+          ) : null}
+        </div>
+      ) : null}
       {activeRun.error_message ? (
         <ErrorBanner message={`${activeRun.error_code ?? "error"}：${activeRun.error_message}`} />
       ) : null}
@@ -548,8 +720,9 @@ export default function RunPage() {
         <Card
           id="approvals"
           collapsible
-          defaultOpen={Boolean(approvals.data?.items.some((item) => item.status === "pending"))}
-          title="工具审批"
+          open={approvalsOpen}
+          onOpenChange={setApprovalsOpen}
+          title={pendingApprovalsCount > 0 ? `工具审批（待处理 ${pendingApprovalsCount}）` : "工具审批"}
         >
           {approvalError ? <div className="mb-3"><ErrorBanner message={approvalError} /></div> : null}
           {approvals.data && approvals.data.items.length > 0 ? (

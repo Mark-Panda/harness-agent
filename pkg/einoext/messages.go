@@ -11,7 +11,9 @@ import (
 	"github.com/eino-contrib/jsonschema"
 )
 
-// ToReactMessages 把 Eino 消息转换为执行层协议消息。
+const extraMessageIDKey = "harness_message_id"
+
+// ToReactMessages 把 Eino 消息转换为执行层协议消息，并还原持久化消息 ID。
 func ToReactMessages(messages []*schema.Message) []react.Message {
 	result := make([]react.Message, 0, len(messages))
 	for _, message := range messages {
@@ -23,6 +25,11 @@ func ToReactMessages(messages []*schema.Message) []react.Message {
 			Content:    message.Content,
 			ToolCallID: message.ToolCallID,
 			Name:       message.ToolName,
+		}
+		if len(message.Extra) > 0 {
+			if id, ok := message.Extra[extraMessageIDKey].(string); ok && id != "" {
+				converted.ID = id
+			}
 		}
 		for _, call := range message.ToolCalls {
 			converted.ToolCalls = append(converted.ToolCalls, react.ToolCall{
@@ -49,6 +56,9 @@ func ToSchemaMessage(message react.Message) *schema.Message {
 	converted := &schema.Message{
 		Role:    schema.RoleType(message.Role),
 		Content: message.Content,
+	}
+	if message.ID != "" {
+		converted.Extra = map[string]any{extraMessageIDKey: message.ID}
 	}
 	// ToolCallID 与 ToolName 仅对 tool 角色有意义；其他角色透传 Name 会让
 	// Eino 将其误当作工具结果消息，这里只在 tool 角色下设置。

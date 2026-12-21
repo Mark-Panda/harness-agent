@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Mark-Panda/harness-agent/internal/biz"
+	"github.com/Mark-Panda/harness-agent/pkg/agent/model"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -82,6 +83,33 @@ func (s *RouteHealthStore) Allow(ctx context.Context, providerID, modelID string
 	}
 	return acquired, nil
 }
+
+// CanAllow 以只读方式判断当前候选是否可能放行（不占用半开探测令牌），
+// 供 Router.hasSwitchableLargerCandidate 预判使用，避免消耗唯一半开名额。
+func (s *RouteHealthStore) CanAllow(ctx context.Context, providerID, modelID string) (bool, error) {
+	_, openKey, halfOpenKey, wasOpenKey := healthKeys(providerID, modelID)
+	exists, err := s.client.Exists(ctx, openKey).Result()
+	if err != nil {
+		return false, fmt.Errorf("read route breaker: %w", err)
+	}
+	if exists > 0 {
+		return false, nil
+	}
+	wasOpen, err := s.client.Exists(ctx, wasOpenKey).Result()
+	if err != nil {
+		return false, fmt.Errorf("read route breaker history: %w", err)
+	}
+	if wasOpen == 0 {
+		return true, nil
+	}
+	halfOpen, err := s.client.Exists(ctx, halfOpenKey).Result()
+	if err != nil {
+		return false, fmt.Errorf("read half-open probe: %w", err)
+	}
+	return halfOpen == 0, nil
+}
+
+var _ model.HealthProber = (*RouteHealthStore)(nil)
 
 // RecordSuccess 记录成功并关闭熔断，清理失败计数与探测标记。
 func (s *RouteHealthStore) RecordSuccess(ctx context.Context, providerID, modelID string) error {

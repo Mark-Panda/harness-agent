@@ -140,6 +140,34 @@ func (h *platformHTTPHandler) reconcileRun(w http.ResponseWriter, r *http.Reques
 	writePlatformResult(w, http.StatusOK, runResponse(run), err)
 }
 
+// steerRequest 是运行中追加人工引导指令的请求体。
+type steerRequest struct {
+	Instruction string `json:"instruction"`
+}
+
+// steerRun 处理 POST /api/v1/runs/{id}/steer：向活跃 Run 注入用户追加指令。
+func (h *platformHTTPHandler) steerRun(w http.ResponseWriter, r *http.Request) {
+	runID, ok := pathUUID(w, r)
+	if !ok {
+		return
+	}
+	var req steerRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	event, err := h.service.Runs.Steer(r.Context(), requestPrincipal(r), runID, req.Instruction)
+	if err != nil {
+		writePlatformError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"seq":         event.Seq,
+		"event_type":  event.EventType,
+		"payload":     event.Payload,
+		"occurred_at": event.OccurredAt,
+	})
+}
+
 // reconcileRequest 是人工对账结案请求体。
 type reconcileRequest struct {
 	// Outcome 结案结论：completed 或 failed。
@@ -176,8 +204,58 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 		}
 		after = parsed
 	}
-	if _, err := h.service.Runs.Get(r.Context(), requestPrincipal(r), runID); err != nil {
+	runRecord, err := h.service.Runs.Get(r.Context(), requestPrincipal(r), runID)
+	if err != nil {
 		writePlatformError(w, err)
+		return
+	}
+	// format=json 供运行详情页与对话页一次性拉取控制面事件摘要（任务清单、压缩记录、停滞、子代理与纠偏），
+	// 支持通过 ?types=run.todo_updated,run.compacted,... 直接在数据库层过滤，避免海量流式增量事件截断。
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") {
+		var eventTypes []string
+		if rawTypes := strings.TrimSpace(r.URL.Query().Get("types")); rawTypes != "" {
+			for _, part := range strings.Split(rawTypes, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" && len(eventTypes) < 20 {
+					eventTypes = append(eventTypes, trimmed)
+				}
+			}
+		}
+		items := make([]map[string]any, 0, 32)
+		cursor := after
+		maxPages := 5
+		if len(eventTypes) > 0 {
+			maxPages = 10
+		}
+		for page := 0; page < maxPages; page++ {
+			var (
+				batch   []biz.RunEvent
+				listErr error
+			)
+			if len(eventTypes) > 0 {
+				batch, listErr = h.service.Runs.ListEventsByTypes(r.Context(), requestPrincipal(r), runID, cursor, 200, eventTypes)
+			} else {
+				batch, listErr = h.service.Runs.ListEvents(r.Context(), requestPrincipal(r), runID, cursor, 200)
+			}
+			if listErr != nil {
+				writePlatformError(w, listErr)
+				return
+			}
+			for _, ev := range batch {
+				if ev.Seq > cursor {
+					cursor = ev.Seq
+				}
+				items = append(items, map[string]any{
+					"seq":         ev.Seq,
+					"event_type":  ev.EventType,
+					"payload":     ev.Payload,
+					"occurred_at": ev.OccurredAt,
+				})
+			}
+			if len(batch) < 200 {
+				break
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
 	// 连接槽位必须在写入 200 之前占用，超限时返回 503 而不是建立后立刻断开。
@@ -193,37 +271,6 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-
-	// Kratos 的全局 HTTP Timeout（15s）会给请求 Context 加截止时间；
-	// SSE 需要跨越多分钟执行，因此这里脱离该 Deadline，改用每轮查询超时 + 写失败检测。
-	streamCtx := context.WithoutCancel(r.Context())
-	// 长任务的执行可能远超 5 分钟；连接上限应覆盖 Run 的最长执行窗口，
-	// 而不是在任务仍活跃时直接截断事件流。终态检测仍会立即关闭连接。
-	deadline := time.Now().Add(currentSSEStreamTimeout())
-	heartbeat := time.NewTicker(15 * time.Second)
-	defer heartbeat.Stop()
-	// 事件写入会经 Redis 通知立即唤醒；3 秒兜底轮询覆盖 Redis 故障与漏通知。
-	failover := time.NewTicker(3 * time.Second)
-	defer failover.Stop()
-	// 请求 Context 被全局 Timeout 取消（DeadlineExceeded）时不代表客户端断开，但客户端主动断开会以 context.Canceled 取消（兼容 HTTP/2 TLS）；
-	// 同时穿透 ResponseWriter 包装层获取底层 CloseNotifier 兜底 HTTP/1.1 场景。
-	var clientGone <-chan bool
-	if notifier, ok := unwrapCloseNotifier(w); ok {
-		clientGone = notifier.CloseNotify()
-	}
-	clientCanceled := make(chan struct{})
-	stopCancelWatch := make(chan struct{})
-	defer close(stopCancelWatch)
-	go func() {
-		select {
-		case <-r.Context().Done():
-			if errors.Is(r.Context().Err(), context.Canceled) {
-				close(clientCanceled)
-			}
-		case <-stopCancelWatch:
-		}
-	}()
-	shutdownCh := sseShutdownChannel()
 	flushOrFail := func() bool {
 		err := http.NewResponseController(w).Flush()
 		if err == nil {
@@ -235,6 +282,52 @@ func (h *platformHTTPHandler) runEvents(w http.ResponseWriter, r *http.Request) 
 		}
 		return false
 	}
+	// 首包无事件时也立即刷出 200 响应头，避免反向代理或浏览器长时间等待首字节才进入已连接状态。
+	if !flushOrFail() {
+		return
+	}
+
+	// Kratos 的全局 HTTP Timeout（15s）会给请求 Context 加截止时间；
+	// SSE 需要跨越多分钟执行，因此这里脱离该 Deadline，改用每轮查询超时 + 写失败检测。
+	streamCtx := context.WithoutCancel(r.Context())
+	// 长任务的执行可能远超默认流超时；连接上限自动覆盖 Run 的 DeadlineAt（上限 6 小时），
+	// 而不是在长程任务仍活跃时提前截断事件流。终态检测仍会立即关闭连接。
+	now := time.Now()
+	deadline := now.Add(currentSSEStreamTimeout())
+	if runRecord.DeadlineAt != nil {
+		runEnd := runRecord.DeadlineAt.Add(2 * time.Minute)
+		if maxCap := now.Add(6 * time.Hour); runEnd.After(maxCap) {
+			runEnd = maxCap
+		}
+		if runEnd.After(deadline) {
+			deadline = runEnd
+		}
+	}
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	// 事件写入会经 Redis 通知立即唤醒；3 秒兜底轮询覆盖 Redis 故障与漏通知。
+	failover := time.NewTicker(3 * time.Second)
+	defer failover.Stop()
+	// 监听 Kratos 超时包装之前的原始 net/http 请求上下文，避免 15s 全局 Timeout 提前终止断开监听协程；
+	// 同时穿透 ResponseWriter 包装层获取底层 CloseNotifier 兜底 HTTP/1.1 场景。
+	var clientGone <-chan bool
+	if notifier, ok := unwrapCloseNotifier(w); ok {
+		clientGone = notifier.CloseNotify()
+	}
+	clientCtx := rawClientContext(r)
+	clientCanceled := make(chan struct{})
+	stopCancelWatch := make(chan struct{})
+	defer close(stopCancelWatch)
+	go func() {
+		select {
+		case <-clientCtx.Done():
+			if errors.Is(clientCtx.Err(), context.Canceled) {
+				close(clientCanceled)
+			}
+		case <-stopCancelWatch:
+		}
+	}()
+	shutdownCh := sseShutdownChannel()
 
 	// 进入循环前订阅，避免首轮查询与订阅之间的事件通知丢失（漏通知仍由兜底轮询覆盖）。
 	var notify <-chan struct{}
@@ -507,13 +600,15 @@ func (h *platformHTTPHandler) decideApproval(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, approvalResponse(approval))
 }
 
-// approvalResponse 构造工具审批出参；参数与结果均为已脱敏的有限正文。
+// approvalResponse 构造工具审批出参；参数与结果均经脱敏与体积封顶，禁止向前端或日志泄露凭证。
 func approvalResponse(approval biz.ToolApproval) map[string]any {
 	return map[string]any{
 		"id": approval.ID, "run_id": approval.RunID, "step_id": approval.StepID,
 		"tool_call_id": approval.ToolCallID, "tool_name": approval.ToolName, "risk_level": approval.RiskLevel,
-		"status": approval.Status, "arguments": approval.Arguments, "idempotency_key": approval.IdempotencyKey,
-		"result": approval.ResultJSON, "error_code": approval.ErrorCode, "error_message": approval.ErrorMessage,
+		"status": approval.Status, "arguments": biz.RedactApprovalJSON(approval.Arguments, 64*1024),
+		"idempotency_key": approval.IdempotencyKey,
+		"result":          biz.RedactApprovalJSON(approval.ResultJSON, 64*1024),
+		"error_code":      approval.ErrorCode, "error_message": approval.ErrorMessage,
 		"decided_by": approval.DecidedBy, "decided_at": approval.DecidedAt, "delivered_at": approval.DeliveredAt,
 		"created_at": approval.CreatedAt, "updated_at": approval.UpdatedAt,
 	}

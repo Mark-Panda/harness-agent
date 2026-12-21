@@ -575,6 +575,42 @@ type WorkerConfig struct {
 	PerProviderConcurrency int `yaml:"per_provider_concurrency"`
 	// ConcurrencyLease 并发槽位租约，超时后自动回收崩溃实例占用的槽位。
 	ConcurrencyLease Duration `yaml:"concurrency_lease"`
+	// LongRunning 长程任务档位（execution_profile=long_running）独立执行预算。
+	LongRunning LongRunningWorkerConfig `yaml:"long_running"`
+	// Compaction Run 执行中途自动上下文压缩配置。
+	Compaction InRunCompactionConfig `yaml:"compaction"`
+	// StallGuard 长程任务停滞检测与反思熔断配置。
+	StallGuard StallGuardConfig `yaml:"stall_guard"`
+}
+
+// LongRunningWorkerConfig 定义 long_running 档位的独立预算与并发舱壁。
+type LongRunningWorkerConfig struct {
+	Enabled             bool     `yaml:"enabled"`
+	AdminOnly           bool     `yaml:"admin_only"`
+	RunDeadline         Duration `yaml:"run_deadline"`
+	ReactMaxSteps       int      `yaml:"react_max_steps"`
+	MaxAttemptsPerRun   int      `yaml:"max_attempts_per_run"`
+	ReactMaxTotalTokens int      `yaml:"react_max_total_tokens"`
+	ReactMaxCost        float64  `yaml:"react_max_cost"`
+	GlobalConcurrency   int      `yaml:"global_concurrency"`
+	PerUserConcurrency  int      `yaml:"per_user_concurrency"`
+}
+
+// InRunCompactionConfig 定义 Run 执行中途的 L2 语义压缩参数。
+type InRunCompactionConfig struct {
+	Enabled              bool     `yaml:"enabled"`
+	ThresholdRatio       float64  `yaml:"threshold_ratio"`
+	KeepRecentMessages   int      `yaml:"keep_recent_messages"`
+	MaxOutputTokens      int      `yaml:"max_output_tokens"`
+	RequestTimeout       Duration `yaml:"request_timeout"`
+	MaxCompactionsPerRun int      `yaml:"max_compactions_per_run"`
+}
+
+// StallGuardConfig 定义连续无进展检测与反思熔断参数。
+type StallGuardConfig struct {
+	Enabled   bool `yaml:"enabled"`
+	WarnSteps int  `yaml:"warn_steps"`
+	StopSteps int  `yaml:"stop_steps"`
 }
 
 type ModelRoutingConfig struct {
@@ -972,8 +1008,8 @@ func (c Config) Validate() error {
 		if worker.MCPTimeout.Duration <= 0 {
 			return fmt.Errorf("agent.worker.mcp_timeout must be positive")
 		}
-		if worker.ReactMaxSteps < 0 || worker.ReactMaxSteps > 100 {
-			return fmt.Errorf("agent.worker.react_max_steps must be within [0, 100]")
+		if worker.ReactMaxSteps < 0 || worker.ReactMaxSteps > 500 {
+			return fmt.Errorf("agent.worker.react_max_steps must be within [0, 500]")
 		}
 		if worker.RunDeadline.Duration < 0 || (worker.RunDeadline.Duration > 0 && worker.RunDeadline.Duration < time.Minute) {
 			return fmt.Errorf("agent.worker.run_deadline must be positive and at least 1m")
@@ -984,6 +1020,42 @@ func (c Config) Validate() error {
 		// 步数耗尽后的收尾总结也要消耗一次模型尝试，必须预留预算。
 		if worker.ReactMaxSteps > 0 && worker.ReactMaxSteps+1 > routing.MaxAttemptsPerRun {
 			return fmt.Errorf("agent.worker.react_max_steps must leave room in agent.model_routing.max_attempts_per_run for the final summary")
+		}
+		if lr := worker.LongRunning; lr.Enabled {
+			if lr.RunDeadline.Duration < 0 || (lr.RunDeadline.Duration > 0 && lr.RunDeadline.Duration < time.Minute) {
+				return fmt.Errorf("agent.worker.long_running.run_deadline must be positive and at least 1m")
+			}
+			if lr.ReactMaxSteps < 0 || lr.ReactMaxSteps > 500 {
+				return fmt.Errorf("agent.worker.long_running.react_max_steps must be within [0, 500]")
+			}
+			if lr.MaxAttemptsPerRun < 0 {
+				return fmt.Errorf("agent.worker.long_running.max_attempts_per_run must not be negative")
+			}
+			if lr.ReactMaxSteps > 0 && lr.MaxAttemptsPerRun > 0 && lr.ReactMaxSteps+1 > lr.MaxAttemptsPerRun {
+				return fmt.Errorf("agent.worker.long_running.react_max_steps must leave room in max_attempts_per_run for the final summary")
+			}
+			if lr.ReactMaxTotalTokens < 0 || lr.ReactMaxCost < 0 {
+				return fmt.Errorf("agent.worker.long_running token and cost budgets must not be negative")
+			}
+			if lr.GlobalConcurrency < 0 || lr.PerUserConcurrency < 0 {
+				return fmt.Errorf("agent.worker.long_running concurrency limits must not be negative")
+			}
+			if lr.GlobalConcurrency > 0 && lr.PerUserConcurrency > lr.GlobalConcurrency {
+				return fmt.Errorf("agent.worker.long_running.per_user_concurrency cannot exceed global_concurrency")
+			}
+		}
+		if comp := worker.Compaction; comp.Enabled {
+			if comp.ThresholdRatio != 0 && (comp.ThresholdRatio < 0.3 || comp.ThresholdRatio > 0.95) {
+				return fmt.Errorf("agent.worker.compaction.threshold_ratio must be within [0.3, 0.95]")
+			}
+			if comp.KeepRecentMessages < 0 || comp.MaxOutputTokens < 0 || comp.MaxCompactionsPerRun < 0 || comp.RequestTimeout.Duration < 0 {
+				return fmt.Errorf("agent.worker.compaction parameters must not be negative")
+			}
+		}
+		if sg := worker.StallGuard; sg.Enabled {
+			if sg.WarnSteps < 0 || sg.StopSteps < 0 {
+				return fmt.Errorf("agent.worker.stall_guard steps must not be negative")
+			}
 		}
 		if worker.ApprovalPoll.Duration <= 0 {
 			return fmt.Errorf("agent.worker.approval_poll must be positive")

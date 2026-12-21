@@ -136,6 +136,48 @@ agent:
     per_provider_concurrency: 20
     # 并发槽位租约，超时后自动回收崩溃实例占用的槽位；运行期间会自动续租。
     concurrency_lease: 16m
+    # 长程任务档位（execution_profile=long_running）独立预算，避免拉高普通短对话的风险。
+    long_running:
+      # 是否允许使用 long_running 档位。
+      enabled: true
+      # 是否仅管理员可创建/发布 long_running 档位助手；多租户对外运营可设为 true。
+      admin_only: false
+      # 长程任务总执行时长上限（不计人工审批等待）。
+      run_deadline: 2h
+      # 长程任务单次 Run 允许的最大 ReAct 步数（上限 500）。
+      react_max_steps: 200
+      # 长程任务单次 Run 允许的模型总尝试次数（须 >= react_max_steps + 1）。
+      max_attempts_per_run: 260
+      # 长程任务单次 Run 的 Token 上限。
+      react_max_total_tokens: 80000000
+      # 长程任务单次 Run 的估算费用上限。
+      react_max_cost: 100
+      # 跨副本全局长程任务并发上限，与普通短对话隔离。
+      global_concurrency: 10
+      # 单用户同时运行的长程任务上限。
+      per_user_concurrency: 1
+    # Run 执行中途自动上下文压缩配置（In-Run Compaction）。
+    compaction:
+      # 是否启用 Run 内 L2 语义压缩。
+      enabled: true
+      # 触发 L2 压缩的 Prompt Token 占比阈值（相对于 max_prompt_tokens）。
+      threshold_ratio: 0.75
+      # 压缩后保留在尾部的最近完整消息数。
+      keep_recent_messages: 8
+      # 压缩摘要输出 Token 上限。
+      max_output_tokens: 4096
+      # 单次压缩模型调用超时。
+      request_timeout: 60s
+      # 单次 Run 内最多允许自动压缩次数。
+      max_compactions_per_run: 12
+    # 停滞检测与反思熔断（Stall Guard）。
+    stall_guard:
+      # 是否启用停滞检测。
+      enabled: true
+      # 连续无实质进展达到该步数后注入一次反思提示。
+      warn_steps: 6
+      # 注入反思提示后仍连续无进展达到该步数则优雅收尾。
+      stop_steps: 3
   # 标准技能包脚本执行护栏。
   skills:
     # 是否允许在本机进程执行标准技能包内的脚本；仅开发环境允许开启。

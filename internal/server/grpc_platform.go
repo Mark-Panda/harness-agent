@@ -356,8 +356,9 @@ func (s *platformGRPCServer) CreateAgent(ctx context.Context, request *harnessv1
 	}
 	agent, err := s.platform.Agents.Create(ctx, principal, biz.Agent{
 		Name: request.GetName(), Description: request.GetDescription(), Mode: biz.AgentMode(request.GetMode()),
-		ApprovalMode:  biz.AgentApprovalMode(request.GetApprovalMode()),
-		ModelPolicyID: modelPolicyID, ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
+		ApprovalMode:     biz.AgentApprovalMode(request.GetApprovalMode()),
+		ExecutionProfile: biz.AgentExecutionProfile(request.GetExecutionProfile()),
+		ModelPolicyID:    modelPolicyID, ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
 		SkillIDs: skillIDs, UserSkillIDs: userSkillIDs, MCPIDs: mcpIDs,
 		BuiltinTools: request.GetBuiltinTools(),
 	})
@@ -414,10 +415,15 @@ func (s *platformGRPCServer) UpdateAgent(ctx context.Context, request *harnessv1
 	if request.ApprovalMode != nil {
 		approvalMode = biz.AgentApprovalMode(request.GetApprovalMode())
 	}
+	var executionProfile biz.AgentExecutionProfile
+	if request.ExecutionProfile != nil {
+		executionProfile = biz.AgentExecutionProfile(request.GetExecutionProfile())
+	}
 	agent, err := s.platform.Agents.Update(ctx, principal, biz.Agent{
 		ID: agentID, Description: request.GetDescription(), Mode: biz.AgentMode(request.GetMode()),
-		ApprovalMode:  approvalMode,
-		ModelPolicyID: modelPolicyID, ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
+		ApprovalMode:     approvalMode,
+		ExecutionProfile: executionProfile,
+		ModelPolicyID:    modelPolicyID, ModelPolicyVersion: optionalInt(request.ModelPolicyVersion),
 		SkillIDs: skillIDs, UserSkillIDs: userSkillIDs,
 		UserSkillOptOuts: userSkillOptOuts, MCPIDs: mcpIDs,
 		UpdatedAt:    updatedAt,
@@ -837,9 +843,13 @@ func toProtoAgent(agent biz.Agent) *harnessv1.Agent {
 	if approvalMode == "" {
 		approvalMode = biz.AgentApprovalRequired
 	}
+	executionProfile := agent.ExecutionProfile
+	if executionProfile == "" {
+		executionProfile = biz.AgentExecutionStandard
+	}
 	result := &harnessv1.Agent{
 		Id: agent.ID.String(), UserId: agent.UserID.String(), Name: agent.Name, Description: agent.Description,
-		Mode: string(agent.Mode), ApprovalMode: string(approvalMode), Version: clampInt32(agent.Version), ConfigSnapshot: toProtoStruct(agent.ConfigSnapshot),
+		Mode: string(agent.Mode), ApprovalMode: string(approvalMode), ExecutionProfile: string(executionProfile), Version: clampInt32(agent.Version), ConfigSnapshot: toProtoStruct(agent.ConfigSnapshot),
 		SkillIds: uuidStrings(agent.SkillIDs), UserSkillIds: uuidStrings(agent.UserSkillIDs), McpIds: uuidStrings(agent.MCPIDs),
 		BuiltinTools: append([]string(nil), agent.BuiltinTools...), Status: string(agent.Status),
 		CreatedAt: timestamp(agent.CreatedAt), UpdatedAt: timestamp(agent.UpdatedAt),
